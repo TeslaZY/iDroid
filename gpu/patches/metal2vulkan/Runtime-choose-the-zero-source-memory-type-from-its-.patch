@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Wed, 23 Dec 2026 20:59:39 +0800
+Subject: [PATCH] Runtime: choose the zero source memory type from its buffer
+
+The transfer-only buffer can exclude the Shared index chosen for general buffers. On the M367FC the masks are 0x3 and 0x4100. Use its own requirements, preferring Shared when allowed, then coherent host-visible memory. Map the full allocation and propagate a flush failure after unmapping.
+
+Test compatible and disjoint masks, a non-coherent fallback and the absence of a host-visible type.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/fill.rs       | 115 ++++++++++--------
+ .../metal2vulkan-runtime/src/tests/texture.rs |  21 ++++
+ 2 files changed, 83 insertions(+), 53 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/fill.rs b/crates/metal2vulkan-runtime/src/fill.rs
+index 0aa8325740c46c38dd8b308e3b6e12811cdcd326..85144c2b6ed1722e7ae26af5de2a58e06aad2109 100644
+--- a/crates/metal2vulkan-runtime/src/fill.rs
++++ b/crates/metal2vulkan-runtime/src/fill.rs
+@@ -2,7 +2,7 @@
+ //! fill and copy commands, recorded into the upload that goes ahead of later commits; and the
+ //! bytes outside whole words of a blit's fill of any value, copied from the same source.
+ 
+-use crate::counters::{Counters, Gauge, Metric, Site};
++use crate::counters::{Gauge, Metric, Site};
+ use crate::device::Core;
+ use crate::error::Error;
+ use crate::memory::{self, Internal};
+@@ -236,17 +236,7 @@ pub(crate) fn make(core: &Core) -> Result<(), Error> {
+     if core.filler.get().is_some() {
+         return Ok(());
+     }
+-    // SAFETY: the device is live; the Shared type is host-visible, and the floor chose it for
+-    // buffers of every usage.
+-    let filler = unsafe {
+-        Filler::new(
+-            &core.device,
+-            core.memory_types.shared,
+-            core.coherence.is_some(),
+-            &core.counters,
+-            core.max_allocations,
+-        )
+-    }?;
++    let filler = Filler::new(core)?;
+     if let Err(mut second) = core.filler.set(filler) {
+         // SAFETY: nothing used it.
+         if unsafe { second.destroy(&core.device) } {
+@@ -264,30 +254,45 @@ pub(crate) struct Filler {
+     zeros_memory: vk::DeviceMemory,
+ }
+ 
++/// A transfer-only buffer can list different memory types from the general-purpose
++/// addressable buffer used to choose Shared. Keep Shared when possible, otherwise
++/// prefer a coherent host-visible type. The returned flag requests a flush.
++pub(crate) fn source_type(
++    shared: u32,
++    allowed: u32,
++    visible: u32,
++    coherent: u32,
++) -> Result<(u32, bool), Error> {
++    let usable = allowed & visible;
++    let preferred = usable & (1 << shared);
++    let choices = if preferred != 0 {
++        preferred
++    } else if usable & coherent != 0 {
++        usable & coherent
++    } else if usable != 0 {
++        usable
++    } else {
++        return Err(Error::BelowFloor(crate::floor::BelowFloor {
++            missing: vec![crate::floor::Missing::MemoryType {
++                flags: "HOST_VISIBLE".into(),
++                offered: format!("zero source mask {allowed:#x}, host-visible mask {visible:#x}"),
++            }],
++        }));
++    };
++    let index = choices.trailing_zeros();
++    Ok((index, coherent & (1 << index) == 0))
++}
++
+ impl Filler {
+-    /// Makes the zero source, whose allocation counts against `max_allocations`, the device's
+-    /// `maxMemoryAllocationCount` ([`memory::allocate`]); `flush` where `host_type` is not
+-    /// host-coherent, so its zeros are flushed (`crate::coherence`).
+-    ///
+-    /// # Safety
+-    ///
+-    /// `device` is live; `host_type` is a host-visible memory type that buffers of every usage
+-    /// can use.
+-    pub(crate) unsafe fn new(
+-        device: &ash::Device,
+-        host_type: u32,
+-        flush: bool,
+-        counters: &Counters,
+-        max_allocations: u32,
+-    ) -> Result<Filler, Error> {
++    /// Makes the zero source, counting its allocation against the device's limit.
++    fn new(core: &Core) -> Result<Filler, Error> {
+         let mut filler = Filler::default();
+-        // SAFETY: the caller's contract.
+-        match unsafe { filler.make(device, host_type, flush, counters, max_allocations) } {
++        match filler.make(core) {
+             Ok(()) => Ok(filler),
+             Err(error) => {
+                 // SAFETY: nothing made is in use.
+-                if unsafe { filler.destroy(device) } {
+-                    counters.fall(Gauge::Blocks);
++                if unsafe { filler.destroy(&core.device) } {
++                    core.counters.fall(Gauge::Blocks);
+                 }
+                 Err(error)
+             }
+@@ -318,36 +323,34 @@ impl Filler {
+         allocated
+     }
+ 
+-    /// # Safety
+-    ///
+-    /// As [`Filler::new`]. What it made before an error stays in `self`, for
+-    /// [`Filler::destroy`].
+-    unsafe fn make(
+-        &mut self,
+-        device: &ash::Device,
+-        host_type: u32,
+-        flush: bool,
+-        counters: &Counters,
+-        max_allocations: u32,
+-    ) -> Result<(), Error> {
++    /// What was made before an error stays in `self` for [`Filler::destroy`].
++    fn make(&mut self, core: &Core) -> Result<(), Error> {
++        let device = &core.device;
++        let counters = &core.counters;
+         let zeros = vk::BufferCreateInfo::default()
+             .size(SOURCE)
+             .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+             .sharing_mode(vk::SharingMode::EXCLUSIVE);
+-        // SAFETY: the caller's contract; the buffer is made before it is bound, and the memory is
+-        // mapped only here.
++        // SAFETY: the device is live. The allocation covers the buffer and uses a
++        // host-visible type listed by this buffer. It is mapped only here.
+         unsafe {
+             self.zeros = device
+                 .create_buffer(&zeros, None)
+                 .map_err(Error::vulkan("vkCreateBuffer"))?;
+             let requirements = device.get_buffer_memory_requirements(self.zeros);
++            let (host_type, flush) = source_type(
++                core.memory_types.shared,
++                requirements.memory_type_bits,
++                core.imports.host_visible,
++                core.imports.coherent,
++            )?;
+             let allocate = vk::MemoryAllocateInfo::default()
+                 .allocation_size(requirements.size)
+                 .memory_type_index(host_type);
+             self.zeros_memory = memory::allocate(
+                 device,
+                 counters,
+-                max_allocations,
++                core.max_allocations,
+                 &allocate,
+                 Some(Site::ZeroSource),
+             )?;
+@@ -356,18 +359,20 @@ impl Filler {
+                 .bind_buffer_memory(self.zeros, self.zeros_memory, 0)
+                 .map_err(Error::vulkan("vkBindBufferMemory"))?;
+             let pointer = device
+-                .map_memory(self.zeros_memory, 0, SOURCE, vk::MemoryMapFlags::empty())
++                .map_memory(
++                    self.zeros_memory,
++                    0,
++                    vk::WHOLE_SIZE,
++                    vk::MemoryMapFlags::empty(),
++                )
+                 .map_err(Error::vulkan("vkMapMemory"))?;
+-            // A new allocation's contents are undefined. Where the Shared type is not
+-            // host-coherent, the bytes are flushed before the memory is unmapped
+-            // (`crate::coherence`): the mapping's end, a multiple of 256 bytes, is a multiple of
+-            // every atom, so the whole of it is named.
++            // Map the whole allocation so the flush includes any alignment padding.
+             let bytes = pointer.cast::<u8>();
+             bytes.write_bytes(0, ZEROS as usize);
+             for value in 1..=u8::MAX {
+                 (bytes.add(run_of(value) as usize)).write_bytes(value, RUN as usize);
+             }
+-            if flush {
++            let result = if flush {
+                 let zeros = [vk::MappedMemoryRange::default()
+                     .memory(self.zeros_memory)
+                     .offset(0)
+@@ -377,8 +382,12 @@ impl Filler {
+                 let nanos = crate::times::host_time().saturating_sub(called);
+                 let call = crate::coherence::Call::Flush(crate::coherence::Point::Staging);
+                 counters.coherence(call, SOURCE, nanos, flushed.is_err());
+-            }
++                flushed.map_err(Error::vulkan("vkFlushMappedMemoryRanges"))
++            } else {
++                Ok(())
++            };
+             device.unmap_memory(self.zeros_memory);
++            result?;
+         }
+         Ok(())
+     }
+diff --git a/crates/metal2vulkan-runtime/src/tests/texture.rs b/crates/metal2vulkan-runtime/src/tests/texture.rs
+index 2fc8a0af0994d0c528a62347b4a6a71ded42fec1..caed2df901b9694f2e23e1760105217911181a22 100644
+--- a/crates/metal2vulkan-runtime/src/tests/texture.rs
++++ b/crates/metal2vulkan-runtime/src/tests/texture.rs
+@@ -52,6 +52,27 @@ fn refused<T>(result: Result<T, Error>) -> Refusal {
+     }
+ }
+ 
++/// The source is a transfer-only buffer. Its allocation and flush follow the
++/// type it actually allows, including when the Shared index cannot be bound.
++#[test]
++fn the_zero_source_uses_its_own_memory_requirements() {
++    use crate::fill::source_type;
++
++    let shared = 14;
++    let visible = (1 << shared) | 3;
++    assert_eq!(source_type(shared, 3, visible, 1).unwrap(), (0, false));
++    assert_eq!(source_type(shared, 3, visible, 2).unwrap(), (1, false));
++    assert_eq!(source_type(shared, 2, visible, 1).unwrap(), (1, true));
++    assert_eq!(
++        source_type(shared, visible, visible, 1).unwrap(),
++        (shared, true)
++    );
++    assert!(matches!(
++        source_type(shared, 4, visible, 1),
++        Err(Error::BelowFloor(_))
++    ));
++}
++
+ /// The zero source's copies ([`crate::fill::zero_regions`]) over a block-compressed image write
+ /// each element of every level, layer and 3D slice once, each copy within the zero source and
+ /// its extent whole elements or reaching the level's edge: in bands of whole rows where a row fits
