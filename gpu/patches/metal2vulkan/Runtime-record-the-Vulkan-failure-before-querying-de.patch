@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Wed, 23 Dec 2026 20:59:44 +0800
+Subject: [PATCH] Runtime: record the Vulkan failure before querying device
+ faults
+
+A driver can abort in vkGetDeviceFaultInfoEXT, losing the reason for entering the query. Log the call, result and progress while the failure is still available. Ignore diagnostic write errors and preserve the existing query condition.
+
+Checked with the runtime library tests against the pinned iDroid series.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/fault.rs | 21 +++++++++++++++++----
+ 1 file changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/fault.rs b/crates/metal2vulkan-runtime/src/fault.rs
+index c8f496aa703b8606c65e26eb783d80e2368c115b..993c38649b0d730c630b3b0825a8f3b1d07425f0 100644
+--- a/crates/metal2vulkan-runtime/src/fault.rs
++++ b/crates/metal2vulkan-runtime/src/fault.rs
+@@ -764,10 +764,23 @@ impl fmt::Debug for FaultAddress {
+ /// lost, never comes here.
+ pub(crate) fn report(core: &Core, mut loss: DeviceLoss) -> DeviceLoss {
+     let first = !core.work.lock().lost();
+-    loss.fault = (first && loss.result == vk::Result::ERROR_DEVICE_LOST)
+-        .then(|| read(core))
+-        .flatten()
+-        .map(Box::new);
++    let query = first && loss.result == vk::Result::ERROR_DEVICE_LOST;
++    if first {
++        // The driver can abort in the fault query. Sample progress before taking
++        // the stderr lock and never let a failed write interrupt loss handling.
++        use std::io::Write;
++        let submitted = core.work.progress();
++        let completed = core.done.completed();
++        let _ = writeln!(
++            std::io::stderr().lock(),
++            "metal2vulkan: first device failure at {} ns: {} returned {:?}, submitted={submitted}, completed={completed}, query_fault={}",
++            crate::host_time(),
++            loss.call,
++            loss.result,
++            query && core.fault.is_some(),
++        );
++    }
++    loss.fault = query.then(|| read(core)).flatten().map(Box::new);
+     loss
+ }
+ 
