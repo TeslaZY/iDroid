@@ -10,12 +10,12 @@ Test compatible and disjoint masks, a non-coherent fallback and the absence of a
 Upstream-Status: Pending
 Signed-off-by: TeslaZY <TeslaZY@outlook.com>
 ---
- crates/metal2vulkan-runtime/src/fill.rs       | 115 ++++++++++--------
+ crates/metal2vulkan-runtime/src/fill.rs       | 117 ++++++++++--------
  .../metal2vulkan-runtime/src/tests/texture.rs |  21 ++++
- 2 files changed, 83 insertions(+), 53 deletions(-)
+ 2 files changed, 84 insertions(+), 54 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/fill.rs b/crates/metal2vulkan-runtime/src/fill.rs
-index 0aa8325740c46c38dd8b308e3b6e12811cdcd326..85144c2b6ed1722e7ae26af5de2a58e06aad2109 100644
+index 0aa8325740c46c38dd8b308e3b6e12811cdcd326..8e547489cd985469cc8912ee056cbbc460767177 100644
 --- a/crates/metal2vulkan-runtime/src/fill.rs
 +++ b/crates/metal2vulkan-runtime/src/fill.rs
 @@ -2,7 +2,7 @@
@@ -188,11 +188,13 @@ index 0aa8325740c46c38dd8b308e3b6e12811cdcd326..85144c2b6ed1722e7ae26af5de2a58e0
                  let zeros = [vk::MappedMemoryRange::default()
                      .memory(self.zeros_memory)
                      .offset(0)
-@@ -377,8 +382,12 @@ impl Filler {
+@@ -376,9 +381,13 @@ impl Filler {
+                 let flushed = device.flush_mapped_memory_ranges(&zeros);
                  let nanos = crate::times::host_time().saturating_sub(called);
                  let call = crate::coherence::Call::Flush(crate::coherence::Point::Staging);
-                 counters.coherence(call, SOURCE, nanos, flushed.is_err());
+-                counters.coherence(call, SOURCE, nanos, flushed.is_err());
 -            }
++                counters.coherence(call, requirements.size, nanos, flushed.is_err());
 +                flushed.map_err(Error::vulkan("vkFlushMappedMemoryRanges"))
 +            } else {
 +                Ok(())
