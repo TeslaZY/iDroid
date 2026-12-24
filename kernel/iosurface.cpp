@@ -497,8 +497,19 @@ bool pending_retirement() {
 }
 
 Surface* find(uint32_t id) {
+  // SurfacePin looks up the same id on entry and release. Keep only a
+  // process-local slot number, never a reference. Under g->lock recheck
+  // identity and retirement even on a hit: another process can reuse a slot.
+  static_assert(kMaxSurfaces <= UINT16_MAX);
+  static uint16_t slots[kMaxSurfaces];
+  auto& slot = slots[id % kMaxSurfaces];
+  auto& hit = g->s[slot];
+  if (hit.used && hit.id == id && !retiring(hit)) return &hit;
   for (auto& s : g->s)
-    if (s.used && s.id == id && !retiring(s)) return &s;
+    if (s.used && s.id == id && !retiring(s)) {
+      slot = static_cast<uint16_t>(&s - g->s);
+      return &s;
+    }
   return nullptr;
 }
 
@@ -521,12 +532,28 @@ bool ram_room(uint64_t len, uint64_t size, uint64_t* at) {
   return true;
 }
 
+// Under g_local_lock. Vector erases shift indices. A hint may also come from
+// before a fork or reset, so check both the bounds and the full id. Callers
+// decide whether they need a live reference or a busy, detached mapping.
+size_t local_index(uint32_t id) {
+  static uint16_t slots[kMaxSurfaces];
+  auto& slot = slots[id % kMaxSurfaces];
+  if (slot < g_local.size() && g_local[slot].id == id) return slot;
+  for (size_t i = 0; i < g_local.size(); ++i) {
+    if (g_local[i].id != id) continue;
+    slot = static_cast<uint16_t>(i);
+    return i;
+  }
+  return g_local.size();
+}
+
 // This process's mapping of surface id, as it is now.
 bool local(uint32_t id, Local* out) {
   std::lock_guard<std::mutex> hold(g_local_lock);
-  for (auto& l : g_local)
-    if (l.id == id && l.refs > 0) { *out = l; return true; }
-  return false;
+  const size_t i = local_index(id);
+  if (i == g_local.size() || g_local[i].refs <= 0) return false;
+  *out = g_local[i];
+  return true;
 }
 
 uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
@@ -689,8 +716,11 @@ bool layout_plane(Plane& pl, uint32_t pixel_format, uint32_t plane_index, uint64
 // its part of the surface RAM from `ram_at`.
 bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false, uint64_t ram_at = 0) {
   std::lock_guard<std::mutex> hold(g_local_lock);
-  for (auto& l : g_local)
-    if (l.id == id) { l.refs++; *out = l; return true; }
+  if (const size_t i = local_index(id); i < g_local.size()) {
+    ++g_local[i].refs;
+    *out = g_local[i];
+    return true;
+  }
   char f[path::kMax + 64];
   uint64_t len = kStatePage + alloc_size;
   int fd = -1;
@@ -728,51 +758,43 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
 
 bool detach(uint32_t id) {
   std::lock_guard<std::mutex> hold(g_local_lock);
-  for (size_t i = 0; i < g_local.size(); ++i) {
-    if (g_local[i].id != id || g_local[i].refs <= 0) continue;
-    if (--g_local[i].refs > 0 || g_local[i].busy > 0) return true;
-    vm::release(g_local[i].addr, g_local[i].len);
-    g_local.erase(g_local.begin() + static_cast<long>(i));
-    return true;
-  }
-  return false;
+  const size_t i = local_index(id);
+  if (i == g_local.size() || g_local[i].refs <= 0) return false;
+  if (--g_local[i].refs > 0 || g_local[i].busy > 0) return true;
+  vm::release(g_local[i].addr, g_local[i].len);
+  g_local.erase(g_local.begin() + static_cast<long>(i));
+  return true;
 }
 
 enum class Access { Attachment, Read, LockWrite, UnlockWrite };
 
 uint64_t pin_local(uint32_t id, Access access) {
   std::lock_guard<std::mutex> hold(g_local_lock);
-  for (auto& l : g_local) {
-    if (l.id != id) continue;
-    if (access != Access::Attachment && l.refs <= 0) return 0;
-    if (access == Access::LockWrite && l.writers != UINT32_MAX) ++l.writers;
-    if (access == Access::UnlockWrite && l.writers) --l.writers;
-    ++l.busy;
-    return l.addr;
-  }
-  return 0;
+  const size_t i = local_index(id);
+  if (i == g_local.size()) return 0;
+  auto& l = g_local[i];
+  if (access != Access::Attachment && l.refs <= 0) return 0;
+  if (access == Access::LockWrite && l.writers != UINT32_MAX) ++l.writers;
+  if (access == Access::UnlockWrite && l.writers) --l.writers;
+  ++l.busy;
+  return l.addr;
 }
 
 void unpin_local(uint32_t id) {
   std::lock_guard<std::mutex> hold(g_local_lock);
-  for (size_t i = 0; i < g_local.size(); ++i) {
-    if (g_local[i].id != id) continue;
-    if (g_local[i].busy > 0) --g_local[i].busy;
-    if (g_local[i].refs <= 0 && g_local[i].busy == 0) {
-      vm::release(g_local[i].addr, g_local[i].len);
-      g_local.erase(g_local.begin() + static_cast<long>(i));
-    }
-    return;
+  const size_t i = local_index(id);
+  if (i == g_local.size()) return;
+  if (g_local[i].busy > 0) --g_local[i].busy;
+  if (g_local[i].refs <= 0 && g_local[i].busy == 0) {
+    vm::release(g_local[i].addr, g_local[i].len);
+    g_local.erase(g_local.begin() + static_cast<long>(i));
   }
 }
 
 void undo_lock_write(uint32_t id) {
   std::lock_guard<std::mutex> hold(g_local_lock);
-  for (auto& l : g_local) {
-    if (l.id != id) continue;
-    if (l.writers) --l.writers;
-    return;
-  }
+  const size_t i = local_index(id);
+  if (i < g_local.size() && g_local[i].writers) --g_local[i].writers;
 }
 
 // Return its memory to the system and guarantee zeros for the next surface.
@@ -1716,23 +1738,22 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
   // has seen the request. A poll before the block is made would see a false
   // absence and could recycle the pixels while the request is in flight.
   std::lock_guard<std::mutex> hold(g_local_lock);
-  for (auto& l : g_local) {
-    if (l.id != id || l.refs <= 0) continue;
-    if (!l.in_ram || base != l.addr + kStatePage || length > l.len - kStatePage) return false;
-    {
-      shm::Hold h(g->lock);
-      Surface* s = find(id);
-      if (!s || !s->in_ram) return false;
-      ++s->refs;
-      s->on_gpu = true;
-    }
-    ++l.refs;
-    word(l, kStOnGpu)->store(1);
-    *at = l.ram_at + kStatePage;
-    *pages_length = l.len - kStatePage;
-    return true;
+  const size_t i = local_index(id);
+  if (i == g_local.size() || g_local[i].refs <= 0) return false;
+  auto& l = g_local[i];
+  if (!l.in_ram || base != l.addr + kStatePage || length > l.len - kStatePage) return false;
+  {
+    shm::Hold h(g->lock);
+    Surface* s = find(id);
+    if (!s || !s->in_ram) return false;
+    ++s->refs;
+    s->on_gpu = true;
   }
-  return false;
+  ++l.refs;
+  word(l, kStOnGpu)->store(1);
+  *at = l.ram_at + kStatePage;
+  *pages_length = l.len - kStatePage;
+  return true;
 }
 
 void registration_done(uint32_t id, uint64_t client) {

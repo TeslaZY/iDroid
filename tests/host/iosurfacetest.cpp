@@ -1300,6 +1300,43 @@ int main() {
       iosurface::trap(5, a);  // its last reference, and its files (ios-<id> and ios-<id>-kv)
     }
 
+    // Warm both lookup hints, shift local entries, then reuse a global slot.
+    // Neither a stale index nor an old id may name the replacement.
+    {
+      auto make = [&](uint32_t width) {
+        auto props = p;
+        props.width = width;
+        std::vector<uint8_t> reply;
+        uint32_t sid = 0;
+        if (!iosurface::method(0, {}, "", &props, out, reply) && reply.size() >= 0x1c)
+          memcpy(&sid, reply.data() + 0x18, sizeof sid);
+        return sid;
+      };
+      auto pixels = [](uint32_t sid, uint32_t expected) -> void* {
+        iosurface::Props props{};
+        void* base = nullptr;
+        if (!iosurface::hold(sid, &props, &base)) return nullptr;
+        iosurface::unhold(sid);
+        return props.width == expected ? base : nullptr;
+      };
+      const auto a = make(16), b = make(32), c = make(48);
+      void* pa = pixels(a, 16);
+      void* pb = pixels(b, 32);
+      void* pc = pixels(c, 48);
+      check(pa && pb && pc && pb != pc, "three distinct live IOSurfaces");
+      iosurface::unhold(a);
+      const auto d = make(64);
+      iosurface::Props stale{};
+      void* gone = nullptr;
+      check(d && d != a && !iosurface::hold(a, &stale, &gone) && pixels(d, 64),
+            "old surface id is rejected after global slot reuse");
+      check(pixels(b, 32) == pb && pixels(c, 48) == pc, "local shifts cannot redirect a surface hold");
+      iosurface::unhold(c);
+      check(!iosurface::hold(c, &stale, &gone) && pixels(d, 64), "releasing a shifted mapping preserves its neighbor");
+      iosurface::unhold(b);
+      iosurface::unhold(d);
+    }
+
     // method(35) failing to allocate a port must not leak a global surface reference.
     {
       iosurface::Props p{};
