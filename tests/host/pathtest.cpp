@@ -819,6 +819,107 @@ int main() {
     }
   }
 
+  // macOS BOMCopier SELinux linkat(2) fallback: same-directory ".BC.*" staged symlinks and
+  // single-link regular files only; arbitrary hard links, cross-directory links, and out-of-root
+  // destinations still return the original error.
+  {
+    darwin::g_macos_ssv = true;
+    char appdir[path::kMax], tmpdir[path::kMax], bc[path::kMax], dst[path::kMax];
+    char bc_reg[path::kMax], reg_dst[path::kMax], cross_bc[path::kMax], cross_dst[path::kMax];
+    char plain1[path::kMax], plain2[path::kMax];
+    at("/Applications", appdir); mkdir(appdir, 0755);
+    at("/tmp", tmpdir); mkdir(tmpdir, 0755);
+    at("/Applications/.BC.D_bBaj15", bc);
+    at("/Applications/Electron Framework", dst);
+    const char* want_target = "Versions/Current/Electron Framework";
+    (void)symlink(want_target, bc);
+    int r_sym = path::link_fallback(bc, dst, EACCES);
+    int r_sym_dup = path::link_fallback(bc, dst, EACCES);
+    struct stat lst{};
+    char got_target[path::kMax] = {};
+    ssize_t tlen = readlink(dst, got_target, sizeof got_target - 1);
+    bool ok_mac = (r_sym == 0 && r_sym_dup == EEXIST && lstat(dst, &lst) == 0 &&
+                   S_ISLNK(lst.st_mode) && tlen > 0 && strcmp(got_target, want_target) == 0);
+
+    at("/Applications/.BC.T_123456", bc_reg);
+    at("/Applications/tool", reg_dst);
+    int fd = open(bc_reg, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+      (void)write(fd, "bin", 3);
+      close(fd);
+    }
+    (void)darwin::set_guest_mode(bc_reg, -1, 0755);
+    (void)darwin::set_owner(bc_reg, -1, 501, 20);
+    static constexpr char kGuestAttr[] = "user.com.apple.quarantine";
+    static constexpr char kGuestVal[] = "0081;65a1b2c3;Safari;";
+    const bool xattr_seeded =
+        setxattr(bc_reg, kGuestAttr, kGuestVal, sizeof kGuestVal - 1, 0) == 0;
+    int r_reg = path::link_fallback(bc_reg, reg_dst, EACCES);
+    int r_reg_dup = path::link_fallback(bc_reg, reg_dst, EACCES);
+    // Simulate BOMCopier unlinking the staged source after publication.
+    unlink(bc_reg);
+    struct stat st2{};
+    if (ok_mac) {
+      ok_mac = (r_reg == 0 && r_reg_dup == EEXIST && stat(reg_dst, &st2) == 0);
+      if (ok_mac) {
+        darwin::apply_guest_mode(st2, reg_dst, -1);
+        ok_mac = ((st2.st_mode & 07777) == 0755 && st2.st_uid == 501 && st2.st_gid == 20 && st2.st_size == 3);
+      }
+      if (ok_mac && xattr_seeded) {
+        char got_val[64] = {};
+        ssize_t vlen = getxattr(reg_dst, kGuestAttr, got_val, sizeof got_val);
+        ok_mac = (vlen == static_cast<ssize_t>(sizeof kGuestVal - 1) &&
+                  memcmp(got_val, kGuestVal, sizeof kGuestVal - 1) == 0);
+      }
+    }
+
+    // Non-staged hard link in the same directory must NOT be converted to a copy.
+    at("/Applications/plain", plain1);
+    at("/Applications/plain-link", plain2);
+    fd = open(plain1, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) { (void)write(fd, "x", 1); close(fd); }
+    int r_plain = path::link_fallback(plain1, plain2, EACCES);
+
+    // Cross-directory ".BC.*" publication must NOT fall back to copying.
+    at("/tmp/.BC.T_cross", cross_bc);
+    at("/Applications/cross-dst", cross_dst);
+    fd = open(cross_bc, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) { (void)write(fd, "y", 1); close(fd); }
+    int r_cross = path::link_fallback(cross_bc, cross_dst, EACCES);
+
+    // Multi-link staged regular file (st_nlink > 1) must NOT be copied independently.
+    char bc_shared[path::kMax], bc_shared_alias[path::kMax], bc_shared_dst[path::kMax];
+    at("/Applications/.BC.T_shared", bc_shared);
+    at("/Applications/.BC.T_shared_alias", bc_shared_alias);
+    at("/Applications/shared-dst", bc_shared_dst);
+    fd = open(bc_shared, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) { (void)write(fd, "z", 1); close(fd); }
+    int r_shared = EACCES;
+    if (link(bc_shared, bc_shared_alias) == 0) {
+      r_shared = path::link_fallback(bc_shared, bc_shared_dst, EACCES);
+    }
+
+    char outside[path::kMax];
+    snprintf(outside, sizeof outside, "%s-outside", root);
+    ok_mac = ok_mac && r_plain == EACCES && r_cross == EACCES && r_shared == EACCES &&
+             (path::link_fallback(bc, outside, EACCES) == EACCES);
+    darwin::g_macos_ssv = false;
+    if (!ok_mac) {
+      fprintf(stderr,
+              "FAIL macOS link_fallback (r_sym=%d r_sym_dup=%d r_reg=%d r_reg_dup=%d r_plain=%d r_cross=%d r_shared=%d)\n",
+              r_sym, r_sym_dup, r_reg, r_reg_dup, r_plain, r_cross, r_shared);
+      ++failures;
+    } else {
+      printf("ok macOS link_fallback\n");
+    }
+    unlink(bc_shared_dst); unlink(bc_shared_alias); unlink(bc_shared);
+    unlink(cross_dst); unlink(cross_bc);
+    unlink(plain2); unlink(plain1);
+    unlink(reg_dst); unlink(bc_reg);
+    unlink(dst); unlink(bc);
+    rmdir(tmpdir); rmdir(appdir);
+  }
+
   {
     char stripped[path::kMax] = {};
     char sibling[path::kMax] = {};

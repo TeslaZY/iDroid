@@ -2356,10 +2356,30 @@ int main() {
       {"props", Val::dictOf({})},
       {"children", Val::arrOf({})},
   });
+  Val hidSystem = Val::dictOf({
+      {"name", Val("IOHIDSystem")},
+      {"class", Val("IOHIDSystem")},
+      {"chain", Val::arrOf({Val("IOHIDSystem"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+      {"id", Val(23)},
+      {"planes", Val(1)},
+      {"props", Val::dictOf({
+          {"IOClass", Val("IOHIDSystem")},
+          {"IOUserClientClass", Val("IOHIDParamUserClient")},
+          {"HIDClickTime", Val(uint64_t{500000000})},
+          {"HIDParameters", Val::dictOf({
+              {"HIDClickTime", Val(uint64_t{500000000})},
+              {"HIDPointerAcceleration", Val(uint64_t{0x10000})},
+              {"HIDScrollAcceleration", Val(uint64_t{0x10000})},
+              {"HIDTrackpadAcceleration", Val(uint64_t{0x10000})},
+          })},
+      })},
+      {"children", Val::arrOf({})},
+  });
   // Where the credential manager's service is published.
   Val resources = Val::dictOf({
       {"name", Val("IOResources")}, {"class", Val("IOResources")}, {"id", Val(12)}, {"planes", Val(1)},
       {"chain", Val::arrOf({Val("IOResources"), Val("IOService")})},
+      {"children", Val::arrOf({hidSystem})},
   });
   Val scaler = Val::dictOf({
       {"name", Val("AppleM2ScalerCSCDriver")}, {"class", Val("AppleM2ScalerCSCDriver")},
@@ -2368,7 +2388,7 @@ int main() {
       {"children", Val::arrOf({})},
   });
   // The APFS layers on the partition, as fwprep builds a Mac's: scheme, synthesized disk1,
-  // container, one Data volume.
+  // container, System volume (with legacy unmounted snapshot stub) and Data volume.
   auto apfs_node = [](const char* cls, uint64_t id, Val props, Val kids) {
     return Val::dictOf({{"name", Val(cls)}, {"class", Val(cls)}, {"chain", Val::arrOf({Val(cls), Val("IOService")})},
                         {"id", Val(id)}, {"planes", Val(1)}, {"props", props}, {"children", kids}});
@@ -2376,6 +2396,11 @@ int main() {
   Val apfsScheme = apfs_node("AppleAPFSContainerScheme", 40, Val::dictOf({}), Val::arrOf({
       apfs_node("AppleAPFSMedia", 41, Val::dictOf({{"BSD Name", Val("disk1")}, {"Whole", Val(true)}}), Val::arrOf({
           apfs_node("AppleAPFSContainer", 42, Val::dictOf({}), Val::arrOf({
+              apfs_node("AppleAPFSVolume", 44, Val::dictOf({{"BSD Name", Val("disk1s1")},
+                                                            {"RoleValue", Val(uint64_t{0x1})},
+                                                            {"UUID", Val("DAC03225-0000-4000-8000-00000000DA74")}}),
+                        Val::arrOf({apfs_node("AppleAPFSSnapshot", 45, Val::dictOf({{"BSD Name", Val("disk1s1s1")}}),
+                                              Val::arrOf({}))})),
               apfs_node("AppleAPFSVolume", 43, Val::dictOf({{"BSD Name", Val("disk1s2")}, {"RoleValue", Val(uint64_t{0x40})}}),
                         Val::arrOf({}))}))}))}));
   // Legacy physical disk fixture without an IOBlockStorageDevice wrapper: size_disk()
@@ -2517,6 +2542,79 @@ int main() {
     }
     int status = 0;
     expect("island product", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+  // macOS boot APFS volume group: size_disk() backfills matching VolGroupUUID on legacy
+  // registries' System (0x1) and Data (0x40) volumes and drops any unmounted snapshot stub.
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      g_test_mac = true;
+      auto find_bsd = [](const char* bsd) {
+        std::string m;
+        putCStr(m, (std::string("<dict><key>BSD Name</key><string>") + bsd + "</string></dict>").c_str());
+        return ask_port(2873, mig::Kobj::kIoMain, 0, m);
+      };
+      const uint64_t sys_vol = find_bsd("disk1s1");
+      const uint64_t data_vol = find_bsd("disk1s2");
+      const uint64_t snap = find_bsd("disk1s1s1");
+      std::string snap_cls_match;
+      putCStr(snap_cls_match, "<dict><key>IOProviderClass</key><string>AppleAPFSSnapshot</string></dict>");
+      const uint64_t snap_by_cls = ask_port(2873, mig::Kobj::kIoMain, 0, snap_cls_match);
+      expect("mac APFS System volume matched", sys_vol != ~0ull, 1);
+      expect("mac APFS Data volume matched", data_vol != ~0ull, 1);
+      expect("mac APFS unmounted snapshot stub removed", snap == ~0ull && snap_by_cls == ~0ull, 1);
+      const std::string want_vg("DAC03225-0000-4000-8000-00000000DA74\0", 37);
+      for (auto [label, vol] : {std::pair<const char*, uint64_t>{"System", sys_vol}, {"Data", data_vol}}) {
+        if (vol == ~0ull) continue;
+        std::string ask_key, reply;
+        putCStr(ask_key, "VolGroupUUID");
+        put32(ask_key, 64);
+        expect(label, ask(2812, static_cast<uint32_t>(vol), ask_key, &reply), 0);
+        if (reply.size() < 4 + want_vg.size() || u32At(reply, 0) != want_vg.size() ||
+            reply.substr(4, want_vg.size()) != want_vg) {
+          printf("FAIL mac VolGroupUUID on %s\n", label);
+          ++failures;
+        }
+      }
+      // AppleAPFSContainer selector 44 returns 0-based volume indices for a VolGroupUUID.
+      std::string cont_match;
+      putCStr(cont_match, "<dict><key>IOProviderClass</key><string>AppleAPFSContainer</string></dict>");
+      const uint64_t cont = ask_port(2873, mig::Kobj::kIoMain, 0, cont_match);
+      const uint64_t cont_conn = cont == ~0ull ? ~0ull : ask_port(2862, mig::Kobj::kIoObject, cont, std::string(4, 0));
+      expect("open AppleAPFSContainer", cont_conn != ~0ull, 1);
+      if (cont_conn != ~0ull) {
+        constexpr int32_t bad_arg = static_cast<int32_t>(0xe00002c2);
+        constexpr int32_t not_found = static_cast<int32_t>(0xe00002f0);
+        const uint8_t req[17] = {
+          0xda, 0xc0, 0x32, 0x25, 0x00, 0x00, 0x40, 0x00,
+          0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0xda, 0x74, 100
+        };
+        const auto r = call_method(cont_conn, 44, {}, req, sizeof req, 108);
+        expect("selector 44 VolGroupUUID lookup succeeds", r.ret, 0);
+        const bool ok_body = r.payload.size() >= 4 + 108 &&
+                             u32At(std::string(r.payload.begin(), r.payload.end()), 0) == 108 &&
+                             r.payload[4 + 0] == 2 && r.payload[4 + 8] == 0 && r.payload[4 + 9] == 1;
+        expect("selector 44 returns System(0) and Data(1)", ok_body, 1);
+        uint8_t capped_req[17];
+        memcpy(capped_req, req, sizeof req);
+        capped_req[16] = 1;
+        const auto rc = call_method(cont_conn, 44, {}, capped_req, sizeof capped_req, 108);
+        expect("selector 44 respects max_count=1",
+               rc.ret == 0 && rc.payload.size() >= 4 + 108 && rc.payload[4 + 0] == 1 && rc.payload[4 + 8] == 0, 1);
+        const uint8_t unknown[17] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 100};
+        expect("selector 44 unknown VolGroupUUID -> NotFound",
+               call_method(cont_conn, 44, {}, unknown, sizeof unknown, 108).ret, not_found);
+        expect("selector 44 short input -> BadArgument",
+               call_method(cont_conn, 44, {}, req, 16, 108).ret, bad_arg);
+        expect("selector 44 short output -> BadArgument",
+               call_method(cont_conn, 44, {}, req, sizeof req, 107).ret, bad_arg);
+      }
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect("mac APFS volume group", child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
   }
 
   // SpringBoard can query the firmware shape before any IOKit request.
@@ -3737,6 +3835,13 @@ auto test_compass_motion = []() {
     expect(label, ask(2812, static_cast<uint32_t>(node), req, &reply), 0);
     const uint32_t qsz = (reply.size() >= 8 && u32At(reply, 0) >= 4) ? u32At(reply, 4) : 0;
     expect((std::string("compass QueueSize ") + label).c_str(), qsz, 65496);
+    // Nobody asked for a rate yet: off, whatever the registry says.
+    std::string rate_req, rate_reply;
+    putCStr(rate_req, "ReportInterval");
+    put32(rate_req, 16);
+    expect(label, ask(2812, static_cast<uint32_t>(node), rate_req, &rate_reply), 0);
+    const uint32_t us = (rate_reply.size() >= 8 && u32At(rate_reply, 0) >= 4) ? u32At(rate_reply, 4) : 1;
+    expect((std::string("compass ReportInterval before a client's ") + label).c_str(), us, 0);
   }
 
   // Independent ReportInterval slots with 0-stop and min_nonzero aggregation.
@@ -4185,6 +4290,119 @@ auto test_compass_motion = []() {
       }
 
       munmap(buf, 2 * pg);
+    }
+  }
+
+  // IOHIDSystem / Apple Internal Trackpad acceleration parameter persistence (MIG 2821 & 2828).
+  {
+    std::string match_hidsys;
+    putCStr(match_hidsys, "<dict><key>IOProviderClass</key><string>IOHIDSystem</string></dict>");
+    const uint64_t hidsys_obj = ask_port(2873, mig::Kobj::kIoMain, 0, match_hidsys);
+    expect("IOHIDSystem found", hidsys_obj != ~0ull, 1);
+    std::string match_ptr;
+    putCStr(match_ptr, "<dict><key>IONameMatch</key><string>pointer</string></dict>");
+    const uint64_t ptr_obj = ask_port(2873, mig::Kobj::kIoMain, 0, match_ptr);
+    expect("pointer service found", ptr_obj != ~0ull, 1);
+
+    if (hidsys_obj != ~0ull && ptr_obj != ~0ull) {
+      auto opened = hid_request(2862, mig::Kobj::kIoObject, hidsys_obj, 1 /*kIOHIDParamConnectType*/);
+      expect("IOHIDSystem IOServiceOpen succeeds", opened.ret == 0 && opened.ports.size() == 1 ? 1 : 0, 1);
+      uint64_t hidsys_conn = ~0ull;
+      if (!opened.ret && opened.ports.size() == 1)
+        (void)ipc::kobject_of(opened.ports[0], &hidsys_conn);
+
+      auto set_props = [&](uint32_t mig_id, mig::Kobj kind, uint64_t obj, const std::string& blob) {
+        const uint64_t saved_hi = vm::g_guest_hi;
+        vm::g_guest_hi = UINT64_MAX;
+        uint8_t body[20] = {};
+        const uint32_t count = 1;
+        const uint64_t addr = reinterpret_cast<uint64_t>(blob.data());
+        const uint32_t sz = static_cast<uint32_t>(blob.size());
+        memcpy(body, &count, 4);
+        memcpy(body + 4, &addr, 8);
+        body[4 + 11] = 1;  // MACH_MSG_OOL_DESCRIPTOR
+        memcpy(body + 4 + 12, &sz, 4);
+        mig::Request rq{};
+        rq.id = mig_id;
+        rq.kobj_data = obj;
+        rq.bits = 0x80000000u;
+        rq.size = 24 + sizeof body;
+        rq.body = body;
+        mig::ReplySpec out;
+        int32_t rc = iokit::serve(kind, rq, out) ? out.ret : 0x7fffffff;
+        vm::g_guest_hi = saved_hi;
+        return rc;
+      };
+
+      auto get_xml_prop = [&](uint64_t obj, const char* name) {
+        std::string req, ool;
+        putCStr(req, name);
+        (void)ask(2805, static_cast<uint32_t>(obj), req, nullptr, mig::Kobj::kIoObject, nullptr, &ool);
+        return ool;
+      };
+
+      // 1. IOHIDSetParameter / IOHIDSetAccelerationWithKey sends a 4-byte LE int32 OSData
+      //    via io_connect_set_properties (2821) on IOHIDSystem (0x30000 = 3.0x).
+      const char fixed3[4] = {0x00, 0x00, 0x03, 0x00};  // 0x00030000 LE
+      Val data_req = Val::dictOf({
+          {"HIDTrackpadAcceleration", Val::data(std::string(fixed3, sizeof fixed3))},
+      });
+      std::string bin_req("\xd3\x00\x00\x00", 4);
+      encode(data_req, true, bin_req);
+      expect("IOHIDSystem 2821 OSData HIDTrackpadAcceleration",
+             set_props(2821, mig::Kobj::kIoConnect, hidsys_conn, bin_req), 0);
+
+      std::string params_xml = get_xml_prop(hidsys_obj, "HIDParameters");
+      expect("IOHIDSystem HIDParameters reflects updated HIDTrackpadAcceleration",
+             params_xml.find("<key>HIDTrackpadAcceleration</key><integer size=\"64\">0x30000</integer>") !=
+                 std::string::npos,
+             1);
+      expect("IOHIDSystem HIDParameters preserves existing HIDClickTime",
+             params_xml.find("<key>HIDClickTime</key>") != std::string::npos, 1);
+      std::string ptr_accel_xml = get_xml_prop(ptr_obj, "HIDTrackpadAcceleration");
+      expect("pointer service reflects updated HIDTrackpadAcceleration",
+             ptr_accel_xml.find("0x30000") != std::string::npos, 1);
+
+      // 2. Nested HIDParameters dict with float <real> and 32-bit negative OSNumber (-1.0 = -65536).
+      const std::string xml_nested =
+          "<dict><key>HIDParameters</key><dict>"
+          "<key>HIDPointerAcceleration</key><real>2.5</real>"
+          "<key>HIDTrackpadScrollAcceleration</key><integer>0x18000</integer>"
+          "</dict></dict>";
+      expect("IOHIDSystem 2828 nested HIDParameters",
+             set_props(2828, mig::Kobj::kIoObject, hidsys_obj, xml_nested), 0);
+      Val neg32 = Val(uint64_t{0xffff0000u});  // -65536 in 32-bit 16.16 fixed point
+      neg32.bits = 32;
+      Val neg_req = Val::dictOf({{"HIDMouseAcceleration", neg32}});
+      std::string bin_neg("\xd3\x00\x00\x00", 4);
+      encode(neg_req, true, bin_neg);
+      expect("IOHIDSystem 2821 signed 32-bit OSNumber HIDMouseAcceleration",
+             set_props(2821, mig::Kobj::kIoConnect, hidsys_conn, bin_neg), 0);
+      params_xml = get_xml_prop(hidsys_obj, "HIDParameters");
+      expect("IOHIDSystem HIDParameters reflects float HIDPointerAcceleration (2.5 -> 0x28000)",
+             params_xml.find("<key>HIDPointerAcceleration</key><integer size=\"64\">0x28000</integer>") !=
+                 std::string::npos,
+             1);
+      expect("IOHIDSystem HIDParameters reflects HIDTrackpadScrollAcceleration (0x18000)",
+             params_xml.find("<key>HIDTrackpadScrollAcceleration</key><integer size=\"64\">0x18000</integer>") !=
+                 std::string::npos,
+             1);
+      expect("IOHIDSystem HIDParameters sign-extends negative 32-bit HIDMouseAcceleration",
+             params_xml.find("<key>HIDMouseAcceleration</key><integer size=\"64\">0xffffffffffff0000</integer>") !=
+                 std::string::npos,
+             1);
+
+      // 3. Setting HIDTrackpadAcceleration directly on the pointer IOHIDEventService (2828)
+      //    also updates shared state visible via IOHIDSystem.
+      const std::string xml_ptr =
+          "<dict><key>HIDTrackpadAcceleration</key><integer>0x20000</integer></dict>";
+      expect("pointer service 2828 HIDTrackpadAcceleration",
+             set_props(2828, mig::Kobj::kIoObject, ptr_obj, xml_ptr), 0);
+      params_xml = get_xml_prop(hidsys_obj, "HIDParameters");
+      expect("IOHIDSystem HIDParameters sees update written via pointer service",
+             params_xml.find("<key>HIDTrackpadAcceleration</key><integer size=\"64\">0x20000</integer>") !=
+                 std::string::npos,
+             1);
     }
   }
 

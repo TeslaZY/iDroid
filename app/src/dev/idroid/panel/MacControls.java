@@ -852,12 +852,15 @@ final class MacControls extends FrameLayout {
                 return false;
             }
         }
-        for (int i = 0; i < text.length(); i++) typeChar(text.charAt(i));
+        for (int i = 0; i < text.length(); i++) tapCharKey(MacKeyMap.charKey(text, i));
         return true;
     }
 
     private void typeChar(char c) {
-        int key = MacKeyMap.charKey(c);
+        tapCharKey(MacKeyMap.charKey(c));
+    }
+
+    private void tapCharKey(int key) {
         if (key != 0) tapHid(MacKeyMap.charUsage(key), MacKeyMap.charShifted(key));
     }
 
