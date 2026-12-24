@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v39\n"
+const launchdPruneVersion = "p1-2-v40\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -237,7 +237,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.symptomsd.distributed",
 	"com.apple.symptomsd.helper",
 	"com.apple.pfd",
-	"com.apple.mediaanalysisd",
 
 	// Widgets / Spotlight / Accessibility / Background indexers.
 	"com.apple.AccessibilityUIServer",
@@ -313,6 +312,8 @@ var accountServiceLabels = []string{
 //	com.apple.corespeechd: keep the speech service available to dictation clients (#2861).
 //	com.apple.sirittsd: keep SiriTTSService available to Speak Selection, Maps guidance,
 //	and Siri speech synthesis clients (#3461).
+//	com.apple.mediaanalysisd: VisionKit asks MediaAnalysis for the subject mask when
+//	long-pressing a photo (#3703). Keep its Mach services without background analysis jobs.
 //	com.apple.photoanalysisd: the Photos widget asks it for featured photos and memories.
 //	Without this on-demand service the widget stays on its gray placeholder.
 //	com.apple.siriactionsd, com.apple.linkd: App Intents. A Control widget's extension makes
@@ -404,6 +405,7 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.liveactivitiesd",
 	"com.apple.corespeechd",
 	"com.apple.sirittsd",
+	"com.apple.mediaanalysisd",
 	"com.apple.photoanalysisd",
 	"com.apple.siriactionsd",
 	"com.apple.linkd",
@@ -832,6 +834,7 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex, tv bool) {
 const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
 const dnsJobKey = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 const locationJobKey = "/System/Library/LaunchDaemons/dev.idroid.location.plist"
+const cellularJobKey = "/System/Library/LaunchDaemons/dev.idroid.cellular.plist"
 const mdnsJobKey = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 
 func installerJob() map[string]any {
@@ -856,18 +859,30 @@ func locationJob() map[string]any {
 	}
 }
 
-// Bump whenever installerJob, locationJob, or the DNS job definition changes.
-const ownJobsStampVersion = "own-v1"
+func cellularJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.idroid.cellular",
+		"ProgramArguments": []any{"/usr/libexec/idroid-cellular"},
+		"UserName":         "root",
+		"RunAtLoad":        true,
+		"KeepAlive":        map[string]any{"SuccessfulExit": false},
+		"ProcessType":      "Background",
+	}
+}
+
+// Bump whenever installerJob, locationJob, cellularJob, or the DNS job definition changes.
+const ownJobsStampVersion = "own-v2"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
 	_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
 	_, locErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
+	_, cellErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-cellular"))
 	var ino uint64
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 		ino = sys.Ino
 	}
-	return fmt.Sprintf("%s dns=%t loc=%t size=%d mtime=%d ino=%d\n",
-		ownJobsStampVersion, dnsErr == nil, locErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
+	return fmt.Sprintf("%s dns=%t loc=%t cell=%t size=%d mtime=%d ino=%d\n",
+		ownJobsStampVersion, dnsErr == nil, locErr == nil, cellErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
 }
 
 // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
@@ -962,6 +977,16 @@ func ownJobs(root string, lds map[string]any) bool {
 		delete(lds, locationJobKey)
 		changed = true
 	}
+	// The daemon that shows the phone's SIM cards (guest/cellular), while its setting is on.
+	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-cellular"))
+	if err == nil {
+		job := cellularJob()
+		changed = changed || !reflect.DeepEqual(lds[cellularJobKey], job)
+		lds[cellularJobKey] = job
+	} else if os.IsNotExist(err) && lds[cellularJobKey] != nil {
+		delete(lds, cellularJobKey)
+		changed = true
+	}
 	return changed
 }
 
@@ -1036,6 +1061,9 @@ func jobCmd(args []string) (result error) {
 		}
 		if err := ensureMacDisplayOverride(*root); err != nil {
 			return err
+		}
+		if err := ensureMacPictures(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot prepare macOS Pictures directory: %v\n", err)
 		}
 		if err := enableMacApps(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot enable macOS Apps: %v\n", err)

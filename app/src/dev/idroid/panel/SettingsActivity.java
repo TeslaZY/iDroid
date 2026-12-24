@@ -73,7 +73,7 @@ public final class SettingsActivity extends Activity {
     private String hint;       // a choice just made, said under the card it belongs to
     private boolean showDesktopSetup;
     private boolean resumedOnce;
-    private boolean micEnabled;
+    private boolean micEnabled, cellularGranted;
     private boolean restartingMac;
     private android.animation.ValueAnimator revealAnim;
     private View revealTarget;
@@ -174,7 +174,7 @@ public final class SettingsActivity extends Activity {
         if (rebuildIcons != null && rebuildIcons.isChecked() != panelPrefs.getBoolean(
                 IconCache.REBUILD + Device.current(this).model, false)) render();
         if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
-                && micEnabled != MicLink.enabled(this)) render();
+                && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this))) render();
         // The preference listener is unregistered on stop: a routing changed from the panel
         // while this task was away is not replayed, so re-read it here.
         if (resumedOnce && page == Page.CONTROLS && Device.current(this) == Device.PAD
@@ -545,20 +545,22 @@ public final class SettingsActivity extends Activity {
                     results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
             MicLink.toggle(this, granted);
             render();
-            if (!granted && results.length > 0 && !isFinishing() && !isDestroyed()
-                    && !shouldShowRequestPermissionRationale(android.Manifest.permission.RECORD_AUDIO)) {
-                Dialogs.builder(this).setTitle(R.string.mic_input).setMessage(R.string.mic_denied)
-                        .setNegativeButton(android.R.string.cancel, null)
-                        .setPositiveButton(R.string.settings_title, (dialog, which) -> {
-                            try {
-                                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                        android.net.Uri.fromParts("package", getPackageName(), null)));
-                            } catch (ActivityNotFoundException e) {
-                                openSettingsAction(Settings.ACTION_SETTINGS);
-                            }
-                        }).show();
-            }
+            if (!granted) permissionDenied(permissions, R.string.mic_input, R.string.mic_denied);
+        } else if (request == CellularLink.REQUEST) {
+            if (CellularLink.granted(this)) CellularLink.toggle(this, true);
+            else permissionDenied(permissions, R.string.cellular_status, R.string.cellular_status_denied);
+            render();
         }
+    }
+
+    /** Android asks no more for a permission denied for good: only its settings can still allow it. */
+    private void permissionDenied(String[] permissions, int title, int message) {
+        if (permissions.length == 0 || isFinishing() || isDestroyed()
+                || shouldShowRequestPermissionRationale(permissions[0])) return;
+        Dialogs.builder(this).setTitle(title).setMessage(message)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.settings_title, (dialog, which) -> appPermissions())
+                .show();
     }
 
     /** Whether a page has anything to show for the device that runs: asked before a row leads to it, and of a page restored. */
@@ -1084,6 +1086,17 @@ public final class SettingsActivity extends Activity {
                     R.drawable.ic_ui_home_display, indigo);
         }
         if (current == Device.MAC) {
+            indexSetting(R.string.settings_mac_orientation,
+                    "display orientation portrait landscape vertical horizontal " +
+                            searchTranslations(R.string.settings_mac_orientation_portrait,
+                                    R.string.settings_mac_orientation_landscape),
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+            String orientationTitle = getString(R.string.settings_mac_orientation);
+            for (Device.MacOrientation orientation : Device.MacOrientation.values()) {
+                indexOption(getString(orientation.label), Page.DISPLAY, orientationTitle,
+                        "display orientation " + searchTranslations(orientation.label),
+                        R.drawable.ic_ui_home_display, indigo);
+            }
             indexSetting(R.string.settings_mac_resolution,
                     "display resolution scale dpi 1920 1600 1440 1280 gpu 分辨率 缩放 显示",
                     Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
@@ -1259,6 +1272,11 @@ public final class SettingsActivity extends Activity {
                         R.drawable.ic_ui_home_hardware, blue);
                 indexSetting(R.string.location_access,
                         "location gps permission 位置 定位 权限", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
+            }
+            if (CellularLink.supported(this)) {
+                indexSetting(R.string.cellular_status,
+                        "cellular signal sim carrier phone permission 蜂窝 信号 双卡 运营商 电话 权限", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
             }
             if (Build.VERSION.SDK_INT >= 37) {
@@ -1632,9 +1650,20 @@ public final class SettingsActivity extends Activity {
         LinearLayout rate = group(null);
         if (current == Device.MAC) {
             boolean desktopOverride = MacDesktopPrefs.load(this).enabled;
+            Device.MacOrientation macOrientation = Device.MacOrientation.current(this);
+            boolean portrait = macOrientation == Device.MacOrientation.PORTRAIT;
+            TextView orientDetailView = ui.row(rate, getString(R.string.settings_mac_orientation),
+                    desktopOverride ? getString(R.string.settings_mac_resolution_desktop_override)
+                            : getString(macOrientation.label),
+                    desktopOverride ? null : v -> chooseMacOrientation(macOrientation));
+            if (desktopOverride && orientDetailView != null) {
+                LinearLayout rowView = (LinearLayout) orientDetailView.getParent().getParent();
+                rowView.setAlpha(0.55f);
+                if (rowView.getChildCount() > 1) rowView.getChildAt(1).setVisibility(View.GONE);
+            }
             Device.MacResolutionCap cap = Device.MacResolutionCap.current(this);
             int[] dm = Device.macLocalDisplayMetrics(this);
-            int[] geom = MacDesktop.resolveLocalGeometry(cap.maxWidth, dm[0], dm[1], dm[2]);
+            int[] geom = MacDesktop.resolveLocalGeometry(cap.maxWidth, dm[0], dm[1], dm[2], portrait);
             String dims = geom[0] + "\u00d7" + geom[1];
             String detail = desktopOverride
                     ? getString(R.string.settings_mac_resolution_desktop_override)
@@ -1642,7 +1671,7 @@ public final class SettingsActivity extends Activity {
                             ? getString(R.string.settings_mac_resolution_auto_detail, dims) : dims;
             TextView detailView = ui.row(rate, getString(R.string.settings_mac_resolution), detail,
                     R.string.settings_mac_resolution_help,
-                    desktopOverride ? null : v -> chooseMacResolution(cap, dm));
+                    desktopOverride ? null : v -> chooseMacResolution(cap, dm, portrait));
             if (desktopOverride && detailView != null) {
                 LinearLayout rowView = (LinearLayout) detailView.getParent().getParent();
                 rowView.setAlpha(0.55f);
@@ -1867,6 +1896,17 @@ public final class SettingsActivity extends Activity {
         if (current.ios())
             locationDetail = row(g, getString(R.string.location_access), getString(locationSummary()),
                     v -> appPermissions());
+        cellularGranted = CellularLink.granted(this);
+        if (CellularLink.supported(this)) {
+            boolean optedIn = CellularLink.optedIn(this);
+            ui.switchRow(g, getString(R.string.cellular_status),
+                    getString(optedIn && !cellularGranted ? R.string.cellular_status_revoked
+                            : R.string.cellular_status_detail), optedIn,
+                    (button, checked) -> {
+                        CellularLink.toggle(this, checked);
+                        button.post(this::render);
+                    });
+        }
         if (Build.VERSION.SDK_INT >= 37) {
             lanDetail = row(g, getString(R.string.net_lan), getString(lanSummary()), v -> manageLan());
         }
@@ -2112,14 +2152,24 @@ public final class SettingsActivity extends Activity {
         }
     }
 
-    private void chooseMacResolution(Device.MacResolutionCap current, int[] dm) {
+    private void chooseMacOrientation(Device.MacOrientation current) {
+        Device.MacOrientation[] orientations = Device.MacOrientation.values();
+        String[] labels = new String[orientations.length];
+        for (int i = 0; i < orientations.length; i++) labels[i] = getString(orientations[i].label);
+        ui.choose(getString(R.string.settings_mac_orientation), labels, current.ordinal(), which -> {
+            orientations[which].save(this);
+            render();
+        });
+    }
+
+    private void chooseMacResolution(Device.MacResolutionCap current, int[] dm, boolean portrait) {
         Device.MacResolutionCap[] all = Device.MacResolutionCap.values();
         int[] allCaps = new int[all.length];
         for (int i = 0; i < all.length; i++) allCaps[i] = all[i].maxWidth;
         int[] choiceCaps = MacDesktop.localResolutionChoiceCaps(allCaps, dm[0], dm[1], dm[2]);
         String[] labels = new String[choiceCaps.length];
         for (int i = 0; i < choiceCaps.length; i++) {
-            int[] g = MacDesktop.resolveLocalGeometry(choiceCaps[i], dm[0], dm[1], dm[2]);
+            int[] g = MacDesktop.resolveLocalGeometry(choiceCaps[i], dm[0], dm[1], dm[2], portrait);
             String dims = g[0] + "\u00d7" + g[1];
             labels[i] = choiceCaps[i] == 0
                     ? getString(R.string.settings_mac_resolution_auto_detail, dims) : dims;

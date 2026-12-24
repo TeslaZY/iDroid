@@ -3,19 +3,20 @@ From: TeslaZY <TeslaZY@outlook.com>
 Date: Wed, 23 Dec 2026 20:59:39 +0800
 Subject: [PATCH] Runtime: choose the zero source memory type from its buffer
 
-The transfer-only buffer can exclude the Shared index chosen for general buffers. On the M367FC the masks are 0x3 and 0x4100. Use its own requirements, preferring Shared when allowed, then coherent host-visible memory. Map the full allocation and propagate a flush failure after unmapping.
+The transfer-only buffer can exclude the Shared index chosen for general buffers. On the M367FC the masks are 0x3 and 0x4100. Use its own requirements, preferring the parameter ring type when allowed, then coherent host-visible memory. Map the full allocation and propagate a flush failure after unmapping.
 
-Test compatible and disjoint masks, a non-coherent fallback and the absence of a host-visible type.
+Test compatible and disjoint ring masks, a non-coherent fallback and the absence of a host-visible type.
 
 Upstream-Status: Pending
 Signed-off-by: TeslaZY <TeslaZY@outlook.com>
 ---
- crates/metal2vulkan-runtime/src/fill.rs       | 117 ++++++++++--------
- .../metal2vulkan-runtime/src/tests/texture.rs |  21 ++++
- 2 files changed, 84 insertions(+), 54 deletions(-)
+ crates/metal2vulkan-runtime/src/fill.rs       | 118 +++++++++++-------
+ .../metal2vulkan-runtime/src/tests/ahead.rs   |  51 ++++++--
+ .../metal2vulkan-runtime/src/tests/texture.rs |  29 ++++-
+ 3 files changed, 136 insertions(+), 62 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/fill.rs b/crates/metal2vulkan-runtime/src/fill.rs
-index 0aa8325740c46c38dd8b308e3b6e12811cdcd326..8e547489cd985469cc8912ee056cbbc460767177 100644
+index dde919ed26195fb2749b838ba74f8db6019a8edc..3250da742010e4b4ad208462aeebcc546e6c9dc9 100644
 --- a/crates/metal2vulkan-runtime/src/fill.rs
 +++ b/crates/metal2vulkan-runtime/src/fill.rs
 @@ -2,7 +2,7 @@
@@ -27,17 +28,26 @@ index 0aa8325740c46c38dd8b308e3b6e12811cdcd326..8e547489cd985469cc8912ee056cbbc4
  use crate::device::Core;
  use crate::error::Error;
  use crate::memory::{self, Internal};
-@@ -236,17 +236,7 @@ pub(crate) fn make(core: &Core) -> Result<(), Error> {
+@@ -228,24 +228,15 @@ pub(crate) fn made(core: &Core) -> vk::Buffer {
+ /// call's own thread where that thread made none. One made while another call's was kept first is
+ /// destroyed.
+ ///
+-/// Its memory is the parameter ring's type: device-local, so a copy of it crosses no host link on a
+-/// discrete GPU, and host-visible and host-coherent, so the host writes it in place with no flush.
++/// Prefer the parameter ring's type when the buffer supports it. That keeps copies device-local
++/// on discrete GPUs and avoids a host flush. Otherwise use an allowed host-visible type.
+ ///
+ /// Err: what [`Filler::new`] returns.
+ pub(crate) fn make(core: &Core) -> Result<(), Error> {
      if core.filler.get().is_some() {
          return Ok(());
      }
--    // SAFETY: the device is live; the Shared type is host-visible, and the floor chose it for
--    // buffers of every usage.
+-    // SAFETY: the device is live; the ring's type is host-visible and host-coherent, and the
+-    // floor chose it for buffers of every usage.
 -    let filler = unsafe {
 -        Filler::new(
 -            &core.device,
--            core.memory_types.shared,
--            core.coherence.is_some(),
+-            core.memory_types.ring,
 -            &core.counters,
 -            core.max_allocations,
 -        )
@@ -46,21 +56,21 @@ index 0aa8325740c46c38dd8b308e3b6e12811cdcd326..8e547489cd985469cc8912ee056cbbc4
      if let Err(mut second) = core.filler.set(filler) {
          // SAFETY: nothing used it.
          if unsafe { second.destroy(&core.device) } {
-@@ -264,30 +254,45 @@ pub(crate) struct Filler {
-     zeros_memory: vk::DeviceMemory,
+@@ -266,28 +257,45 @@ pub(crate) struct Filler {
+     pub(crate) memory_type: u32,
  }
  
-+/// A transfer-only buffer can list different memory types from the general-purpose
-+/// addressable buffer used to choose Shared. Keep Shared when possible, otherwise
-+/// prefer a coherent host-visible type. The returned flag requests a flush.
++/// A transfer-only buffer can list different memory types from the buffer used to choose the
++/// ring's type. Keep the ring's type when possible, otherwise prefer a coherent host-visible
++/// type. The returned flag requests a flush.
 +pub(crate) fn source_type(
-+    shared: u32,
++    ring: u32,
 +    allowed: u32,
 +    visible: u32,
 +    coherent: u32,
 +) -> Result<(u32, bool), Error> {
 +    let usable = allowed & visible;
-+    let preferred = usable & (1 << shared);
++    let preferred = usable & (1 << ring);
 +    let choices = if preferred != 0 {
 +        preferred
 +    } else if usable & coherent != 0 {
@@ -81,17 +91,15 @@ index 0aa8325740c46c38dd8b308e3b6e12811cdcd326..8e547489cd985469cc8912ee056cbbc4
 +
  impl Filler {
 -    /// Makes the zero source, whose allocation counts against `max_allocations`, the device's
--    /// `maxMemoryAllocationCount` ([`memory::allocate`]); `flush` where `host_type` is not
--    /// host-coherent, so its zeros are flushed (`crate::coherence`).
+-    /// `maxMemoryAllocationCount` ([`memory::allocate`]).
 -    ///
 -    /// # Safety
 -    ///
--    /// `device` is live; `host_type` is a host-visible memory type that buffers of every usage
--    /// can use.
+-    /// `device` is live; `host_type` is a host-visible, host-coherent memory type that buffers of
+-    /// every usage can use.
 -    pub(crate) unsafe fn new(
 -        device: &ash::Device,
 -        host_type: u32,
--        flush: bool,
 -        counters: &Counters,
 -        max_allocations: u32,
 -    ) -> Result<Filler, Error> {
@@ -99,7 +107,7 @@ index 0aa8325740c46c38dd8b308e3b6e12811cdcd326..8e547489cd985469cc8912ee056cbbc4
 +    fn new(core: &Core) -> Result<Filler, Error> {
          let mut filler = Filler::default();
 -        // SAFETY: the caller's contract.
--        match unsafe { filler.make(device, host_type, flush, counters, max_allocations) } {
+-        match unsafe { filler.make(device, host_type, counters, max_allocations) } {
 +        match filler.make(core) {
              Ok(()) => Ok(filler),
              Err(error) => {
@@ -111,7 +119,7 @@ index 0aa8325740c46c38dd8b308e3b6e12811cdcd326..8e547489cd985469cc8912ee056cbbc4
                  }
                  Err(error)
              }
-@@ -318,36 +323,34 @@ impl Filler {
+@@ -318,35 +326,34 @@ impl Filler {
          allocated
      }
  
@@ -123,7 +131,6 @@ index 0aa8325740c46c38dd8b308e3b6e12811cdcd326..8e547489cd985469cc8912ee056cbbc4
 -        &mut self,
 -        device: &ash::Device,
 -        host_type: u32,
--        flush: bool,
 -        counters: &Counters,
 -        max_allocations: u32,
 -    ) -> Result<(), Error> {
@@ -145,7 +152,7 @@ index 0aa8325740c46c38dd8b308e3b6e12811cdcd326..8e547489cd985469cc8912ee056cbbc4
                  .map_err(Error::vulkan("vkCreateBuffer"))?;
              let requirements = device.get_buffer_memory_requirements(self.zeros);
 +            let (host_type, flush) = source_type(
-+                core.memory_types.shared,
++                core.memory_types.ring,
 +                requirements.memory_type_bits,
 +                core.imports.host_visible,
 +                core.imports.coherent,
@@ -161,9 +168,11 @@ index 0aa8325740c46c38dd8b308e3b6e12811cdcd326..8e547489cd985469cc8912ee056cbbc4
                  &allocate,
                  Some(Site::ZeroSource),
              )?;
-@@ -356,18 +359,20 @@ impl Filler {
+@@ -358,8 +365,14 @@ impl Filler {
+             device
                  .bind_buffer_memory(self.zeros, self.zeros_memory, 0)
                  .map_err(Error::vulkan("vkBindBufferMemory"))?;
++            // Map the whole allocation so the flush includes any alignment padding.
              let pointer = device
 -                .map_memory(self.zeros_memory, 0, SOURCE, vk::MemoryMapFlags::empty())
 +                .map_memory(
@@ -173,27 +182,21 @@ index 0aa8325740c46c38dd8b308e3b6e12811cdcd326..8e547489cd985469cc8912ee056cbbc4
 +                    vk::MemoryMapFlags::empty(),
 +                )
                  .map_err(Error::vulkan("vkMapMemory"))?;
--            // A new allocation's contents are undefined. Where the Shared type is not
--            // host-coherent, the bytes are flushed before the memory is unmapped
--            // (`crate::coherence`): the mapping's end, a multiple of 256 bytes, is a multiple of
--            // every atom, so the whole of it is named.
-+            // Map the whole allocation so the flush includes any alignment padding.
+             // A new allocation's contents are undefined.
              let bytes = pointer.cast::<u8>();
-             bytes.write_bytes(0, ZEROS as usize);
+@@ -367,7 +380,22 @@ impl Filler {
              for value in 1..=u8::MAX {
                  (bytes.add(run_of(value) as usize)).write_bytes(value, RUN as usize);
              }
--            if flush {
 +            let result = if flush {
-                 let zeros = [vk::MappedMemoryRange::default()
-                     .memory(self.zeros_memory)
-                     .offset(0)
-@@ -376,9 +381,13 @@ impl Filler {
-                 let flushed = device.flush_mapped_memory_ranges(&zeros);
-                 let nanos = crate::times::host_time().saturating_sub(called);
-                 let call = crate::coherence::Call::Flush(crate::coherence::Point::Staging);
--                counters.coherence(call, SOURCE, nanos, flushed.is_err());
--            }
++                let zeros = [vk::MappedMemoryRange::default()
++                    .memory(self.zeros_memory)
++                    .offset(0)
++                    .size(vk::WHOLE_SIZE)];
++                let called = crate::times::host_time();
++                let flushed = device.flush_mapped_memory_ranges(&zeros);
++                let nanos = crate::times::host_time().saturating_sub(called);
++                let call = crate::coherence::Call::Flush(crate::coherence::Point::Staging);
 +                counters.coherence(call, requirements.size, nanos, flushed.is_err());
 +                flushed.map_err(Error::vulkan("vkFlushMappedMemoryRanges"))
 +            } else {
@@ -204,31 +207,117 @@ index 0aa8325740c46c38dd8b308e3b6e12811cdcd326..8e547489cd985469cc8912ee056cbbc4
          }
          Ok(())
      }
+diff --git a/crates/metal2vulkan-runtime/src/tests/ahead.rs b/crates/metal2vulkan-runtime/src/tests/ahead.rs
+index 921640c3a15c6235b491a857f45cdc0b3a02124c..a9f15996ba049ab913f081d9688d85d5fc347197 100644
+--- a/crates/metal2vulkan-runtime/src/tests/ahead.rs
++++ b/crates/metal2vulkan-runtime/src/tests/ahead.rs
+@@ -6,7 +6,7 @@
+ //! such call made before the block-maker thread's make waits for it, allocates nothing and is
+ //! counted in `Metrics::maker_waits`; and a device dropped before the block-maker thread made
+ //! them, or while it makes one, frees what it made, every gauge at zero. The zero source, which the
+-//! host writes once and the GPU's copies read, lies in device-local memory.
++//! host writes once and the GPU's copies read, prefers the ring's device-local memory type.
+ 
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod on_device {
+@@ -14,9 +14,9 @@ mod on_device {
+     use crate::memory::MakerTest;
+     use crate::staging::REGION_LEN;
+     use crate::tests::command::on_device::{
+-        each_device, finished, on_each_device, within, Arena, Release,
++        Arena, Release, each_device, finished, on_each_device, within,
+     };
+-    use crate::tests::compute::on_device::{add, WORDS};
++    use crate::tests::compute::on_device::{WORDS, add};
+     use crate::tests::devices_of_the_cfgs_kind;
+     use crate::tests::labels::Label;
+     use crate::{
+@@ -177,12 +177,10 @@ mod on_device {
+         });
+     }
+ 
+-    /// The zero source lies in the parameter ring's memory type, device-local and host-coherent, so
+-    /// the copies that zero a block-compressed texture cross no host link on a discrete GPU, and its
+-    /// make flushes nothing. Where a device's Shared type is that type too (lavapipe's one type),
+-    /// the two cannot be told apart.
++    /// The transfer buffer uses the ring's device-local, coherent type when the buffer supports it.
++    /// A driver can exclude that type, so also verify the host-visible fallback.
+     #[test]
+-    fn every_device_keeps_the_zero_source_in_device_local_memory() {
++    fn every_device_binds_the_zero_source_to_a_compatible_memory_type() {
+         use ash::vk::MemoryPropertyFlags as F;
+         let instance = crate::tests::validation::instance(&[]);
+         let (_, vk_instance) = instance.raw();
+@@ -202,12 +200,39 @@ mod on_device {
+                 types.shared,
+                 types.ring
+             );
+-            assert!(
+-                flags.contains(F::DEVICE_LOCAL | F::HOST_COHERENT),
+-                "{name}: the zero source's memory type {}",
+-                crate::floor::flag_names(flags)
++            // SAFETY: the filler holds the live transfer buffer on this device.
++            let allowed = unsafe {
++                device
++                    .core()
++                    .device
++                    .get_buffer_memory_requirements(filler.zeros())
++            }
++            .memory_type_bits;
++            assert_ne!(
++                allowed & (1 << filler.memory_type),
++                0,
++                "{name}: allowed type"
+             );
+-            assert_eq!(filler.memory_type, types.ring, "{name}: the ring's type");
++            assert!(flags.contains(F::HOST_VISIBLE), "{name}: host-visible type");
++            if allowed & (1 << types.ring) != 0 {
++                assert_eq!(filler.memory_type, types.ring, "{name}: the ring's type");
++                assert!(flags.contains(F::DEVICE_LOCAL | F::HOST_COHERENT));
++            } else if memory
++                .memory_types_as_slice()
++                .iter()
++                .enumerate()
++                .any(|(i, ty)| {
++                    allowed & (1 << i) != 0
++                        && ty
++                            .property_flags
++                            .contains(F::HOST_VISIBLE | F::HOST_COHERENT)
++                })
++            {
++                assert!(
++                    flags.contains(F::HOST_COHERENT),
++                    "{name}: coherent fallback"
++                );
++            }
+         });
+     }
+ 
 diff --git a/crates/metal2vulkan-runtime/src/tests/texture.rs b/crates/metal2vulkan-runtime/src/tests/texture.rs
-index 2fc8a0af0994d0c528a62347b4a6a71ded42fec1..caed2df901b9694f2e23e1760105217911181a22 100644
+index b86078ce50e8b77924508a94045635e2362950d9..dbb61654246b34777f33b1f636a95b56c354bcd7 100644
 --- a/crates/metal2vulkan-runtime/src/tests/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/texture.rs
-@@ -52,6 +52,27 @@ fn refused<T>(result: Result<T, Error>) -> Refusal {
+@@ -55,6 +55,27 @@ fn refused<T>(result: Result<T, Error>) -> Refusal {
      }
  }
  
 +/// The source is a transfer-only buffer. Its allocation and flush follow the
-+/// type it actually allows, including when the Shared index cannot be bound.
++/// type it actually allows, including when the ring index cannot be bound.
 +#[test]
 +fn the_zero_source_uses_its_own_memory_requirements() {
 +    use crate::fill::source_type;
 +
-+    let shared = 14;
-+    let visible = (1 << shared) | 3;
-+    assert_eq!(source_type(shared, 3, visible, 1).unwrap(), (0, false));
-+    assert_eq!(source_type(shared, 3, visible, 2).unwrap(), (1, false));
-+    assert_eq!(source_type(shared, 2, visible, 1).unwrap(), (1, true));
++    let ring = 14;
++    let visible = (1 << ring) | 3;
++    assert_eq!(source_type(ring, 3, visible, 1).unwrap(), (0, false));
++    assert_eq!(source_type(ring, 3, visible, 2).unwrap(), (1, false));
++    assert_eq!(source_type(ring, 2, visible, 1).unwrap(), (1, true));
 +    assert_eq!(
-+        source_type(shared, visible, visible, 1).unwrap(),
-+        (shared, true)
++        source_type(ring, visible, visible, visible).unwrap(),
++        (ring, false)
 +    );
 +    assert!(matches!(
-+        source_type(shared, 4, visible, 1),
++        source_type(ring, 4, visible, 1),
 +        Err(Error::BelowFloor(_))
 +    ));
 +}
@@ -236,3 +325,44 @@ index 2fc8a0af0994d0c528a62347b4a6a71ded42fec1..caed2df901b9694f2e23e17601052179
  /// The zero source's copies ([`crate::fill::zero_regions`]) over a block-compressed image write
  /// each element of every level, layer and 3D slice once, each copy within the zero source and
  /// its extent whole elements or reaching the level's edge: in bands of whole rows where a row fits
+@@ -62,7 +83,7 @@ fn refused<T>(result: Result<T, Error>) -> Refusal {
+ /// 32,768 texels wide, as BC7's).
+ #[test]
+ fn the_zero_source_s_copies_write_every_element_once() {
+-    use crate::fill::{zero_regions, ZEROS};
++    use crate::fill::{ZEROS, zero_regions};
+     use crate::texture::CopyUnit;
+     use std::collections::HashMap;
+     let unit = CopyUnit {
+@@ -387,8 +408,8 @@ mod on_device {
+         Refusal, Region, StorageMode, Texture, TextureDescriptor, TexturePlace, TextureType,
+         TextureUsage,
+     };
+-    use metal2vulkan::metal::resource_word::TextureWord;
+     use metal2vulkan::metal::TextureSwizzleChannels;
++    use metal2vulkan::metal::resource_word::TextureWord;
+ 
+     /// A byte pattern of `len` bytes, different at every offset of one call and between calls.
+     fn pattern(len: usize, seed: u8) -> Vec<u8> {
+@@ -680,9 +701,9 @@ mod on_device {
+     /// refused by name of the device, of a heap and by the heap's size query, as Metal has it.
+     #[test]
+     fn every_device_refuses_a_depth_or_stencil_texture_of_a_1d_or_3d_type() {
++        use crate::HeapRange;
+         use crate::tests::command::on_device::each_device;
+         use crate::tests::labels::Label;
+-        use crate::HeapRange;
+         use TextureType as T;
+         const LEN: u64 = 1 << 20;
+         each_device(Label::TextureDepthStencilTypes, |name, _, device| {
+@@ -747,9 +768,9 @@ mod on_device {
+     /// never covers with a slice, and copies the region's bytes once, at the call.
+     #[test]
+     fn every_device_reads_replace_region_bytes_in_place_once() {
++        use crate::HostBytes;
+         use crate::tests::command::on_device::each_device;
+         use crate::tests::labels::Label;
+-        use crate::HostBytes;
+         use std::alloc::Layout;
+         // Five texels of four bytes in each of three rows, the rows 32 bytes apart.
+         const ROW: usize = 32;

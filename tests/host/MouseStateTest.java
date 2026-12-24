@@ -22,6 +22,21 @@ public final class MouseStateTest implements MouseState.Output {
         if (!condition) throw new AssertionError(message);
     }
 
+    static MouseState.Device pen(int id) {
+        return MouseState.Device.pen(id, 1, 2, "pen descriptor", "S Pen");
+    }
+
+    /** An iPhone's pen joins as a mouse of its own: iOS draws a pointer only for a connected one. */
+    void penSlot() {
+        check(devices[0] != null && devices[0].id == 10, "the mouse keeps the first slot");
+        check(devices[1] != null && devices[1].id == 50, "the pen takes a slot of its own");
+        check(mouse.shouldCapture(), "the mouse still captures beside the pen");
+        mouse.devicesChanged(Arrays.asList(device(10), pen(50)));
+        expect();
+        mouse.devicesChanged(Collections.singletonList(device(10)));
+        expect("1 detach");
+    }
+
     static MouseState.Device device(int id) {
         // Two composite receivers can have identical names, VID/PID and even descriptors.
         return new MouseState.Device(id, 123, 456, "shared descriptor", "Wireless Keyboard",
@@ -259,6 +274,10 @@ public final class MouseStateTest implements MouseState.Output {
         check(boot.shouldCapture() && !boot.active(), "capture before panel handshake, without input");
         boot.devicesChanged(Collections.emptyList());
         check(!boot.shouldCapture(), "last device removed");
+        boot.devicesChanged(Collections.singletonList(pen(50)));
+        check(!boot.shouldCapture(), "a pen as a mouse takes no capture: its events are the view's");
+        boot.devicesChanged(Collections.emptyList());
+        new MouseStateTest(device(10), pen(50)).penSlot();
         new MouseStateTest(keyboard(12)).composite();
         new MouseStateTest(device(10), device(11)).hotplug();
         new MouseStateTest(device(10)).relative();

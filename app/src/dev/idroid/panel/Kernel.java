@@ -671,6 +671,12 @@ final class Kernel {
         return BootStats.resolvePanelSpec(MacDesktop.panelSpec(Device.macPanelGeometry(c)), extra);
     }
 
+    /** Active panel geometry from a local boot or successful reattach, without probing sockets on the UI thread. */
+    static String cachedMacPanelSpec() {
+        Process p = process;
+        return p != null && !p.isAlive() ? null : activeMacPanelSpec;
+    }
+
     /** Returns the active macOS panel spec if this process booted macOS and it is still alive. */
     static String runningMacPanelSpec() {
         Process p = process;
