@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "../../kernel/gpu.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/iokit.h"
 #include "../../kernel/memobj.h"
@@ -75,6 +76,10 @@ void logf(const char* fmt, ...) {
 }
 
 // Stubs for unused subsystems referenced by other switch arms in mig.cpp / signals.cpp.
+namespace gpu {
+uint64_t task_gpu_ns(int) { return 0; }
+}  // namespace gpu
+
 namespace vm {
 int map_anon(uint64_t*, uint64_t, uint64_t, uint32_t, int) { return 1; }
 int protect(uint64_t, uint64_t, int) { return 0; }

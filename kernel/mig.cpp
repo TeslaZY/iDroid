@@ -18,6 +18,7 @@
 #include <mutex>
 #include <vector>
 
+#include "gpu.h"
 #include "identity.h"
 #include "log.h"
 #include "maps_reader.h"
@@ -679,6 +680,11 @@ uint32_t task_info(int32_t pid, int32_t flavor, int32_t* out, uint32_t cap) {
       memcpy(out, counters + 16, count < 4 ? count * 4 : 16);
       if (flavor == 1 && count >= 8)
         memcpy(out + 4, counters + 16, 16);  // threads_user, threads_system
+      if (flavor == 26 && count >= 14) {
+        // mach/task_info.h, task_power_info_v2.gpu_energy.task_gpu_utilisation.
+        const uint64_t gpu_ns = gpu::task_gpu_ns(hp);
+        memcpy(out + 12, &gpu_ns, sizeof gpu_ns);
+      }
       if (flavor == 26 && count >= 22) {
         uint64_t u = 0, s = 0;
         memcpy(&u, counters + 16, 8);

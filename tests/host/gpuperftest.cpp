@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "../../gpu/host/gpu_perf.hpp"
+#include "../../kernel/gpu_activity.h"
 
 static int failures;
 
@@ -1719,7 +1720,43 @@ void test_mt6899_no_import_worker_placement() {
 
 }  // namespace
 
+static void test_activity() {
+  using idroid::gpulink::Activity;
+  constexpr uint64_t ms = 1000000;
+  Activity gpu{};
+  const unsigned a = gpu.attach(101), b = gpu.attach(102);
+  gpu.completed(a, 0, 1500 * ms);
+  gpu.completed(a, 1500 * ms, 1400 * ms);
+  check(gpu.task_ns(101) == 0 && gpu.percent(2000 * ms) == 0, "invalid times ignored");
+  gpu.completed(a, 1400 * ms, 1800 * ms);
+  gpu.completed(b, 1100 * ms, 1600 * ms);
+  gpu.completed(b, 1550 * ms, 1570 * ms);
+  gpu.completed(a, 900 * ms, 1050 * ms);
+  gpu.completed(a, 1950 * ms, 2100 * ms);
+  check(gpu.percent(2000 * ms) == 80, "busy time merges overlaps and clips both boundaries");
+  check(gpu.task_ns(101) == 700 * ms && gpu.task_ns(102) == 520 * ms, "task times stay separate");
+  auto keys = gpu.client_keys();
+  check(keys.size() == 2, "one registry entry per live GPU client");
+  if (keys.size() != 2) return;
+  const auto time = gpu.usage(keys[0]);
+  check(time.pid == 101 && time.ns == 700 * ms && time.last_start == 1950 * ms,
+        "client usage carries cumulative time and latest start");
+  gpu.completed(a, 100 * ms, 110 * ms);
+  check(gpu.usage(keys[0]).last_start == time.last_start, "late completion does not regress timestamp");
+  check(gpu.percent(3100 * ms) == 0, "idle expires all runs");
+  gpu.detach(a);
+  check(gpu.client_keys().size() == 1 && !gpu.usage(keys[0]).pid, "disconnected client disappears");
+  check(gpu.attach(103) == a && gpu.task_ns(101) == 0 && gpu.task_ns(103) == 0, "slot reuse");
+  check(!gpu.usage(keys[0]).pid && gpu.usage(keys[1]).pid == 102, "stale registry handle stays dead");
+  gpu.detach(a);
+  check(gpu.attach(101) == a && !gpu.usage(keys[0]).pid, "reopening with the same PID gets a new key");
+  for (unsigned i = 0; i < Activity::kIntervals; ++i)
+    gpu.completed(b, 1200 * ms, 1600 * ms);
+  check(gpu.percent(2000 * ms) == 40, "overwritten slots and duplicate runs");
+}
+
 int main() {
+  test_activity();
   test_parse_cpulist();
   test_plan_of_the_phone();
   test_no_plan();

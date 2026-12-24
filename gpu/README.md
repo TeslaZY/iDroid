@@ -501,6 +501,24 @@ the runtime's record from the same boot. A split submission can have several
 records for one buffer. The runtime queue index and guest queue ID have different
 namespaces. A partial summary can omit later draws from a large command buffer.
 
+On hosts without KGSL's `gpubusy`, Activity Monitor's GPU History samples the
+virtual GPU. The optional `kHello` statistics mapping carries successful
+completion timestamps. Each sample measures the union of their intervals in
+the preceding second, excluding other Android apps and work still in flight.
+The host's SIGUSR1 dump reports the same estimate. Split submissions pack their
+durations together starting at the first part. A full ring retains the last
+8192 intervals. Use Android's GPU work periods to compare against hardware
+accounting.
+
+On macOS, Activity Monitor obtains its process columns separately. It walks
+the accelerator's IOService children, reads each live user client's
+`IOUserClientCreator` and `AppUsage`, and queries `kern.proc.pid` with the
+guest PID. `accumulatedGPUTime` sums successful command buffer durations for
+that connection, including overlapping work. `lastSubmittedTime` uses the
+latest completed buffer's start as an estimate. Disconnect discards the
+counter and invalidates its registry key. The process columns can therefore
+differ from the history graph and from Android's per-UID GPU work periods.
+
 `--trace-draws` is `--trace` with each render pass opened up: the fragment function of
 every pipeline the pass sets, with `*N` for the draws made with it, the scissors, the
 fragment textures and every colour attachment. A pass reads
