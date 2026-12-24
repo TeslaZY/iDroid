@@ -3079,6 +3079,7 @@ public final class SettingsActivity extends Activity {
         for (int i = 0; i < presets.length; i++) {
             if (presets[i] == MacDesktop.Preset.AUTO) {
                 MacDesktop.Config autoCfg = new MacDesktop.Config();
+                autoCfg.mode = cfg.mode;
                 autoCfg.preset = MacDesktop.Preset.AUTO;
                 labels[i] = getString(R.string.mac_desktop_resolution_auto_detail,
                         MacDesktop.resolutionSummary(autoCfg, dm[0], dm[1], dm[2]));
