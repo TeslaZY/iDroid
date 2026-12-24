@@ -569,7 +569,7 @@ public final class SettingsActivity extends Activity {
         switch (p) {
             case CONTROLS: return current.ios() || current == Device.MAC;
             case APPS: return current.ios() || current == Device.MAC;
-            case HARDWARE: return current.ios() || Build.VERSION.SDK_INT >= 37;
+            case HARDWARE: return current.ios() || current == Device.MAC || Build.VERSION.SDK_INT >= 37;
             case MAC_DESKTOP: return current == Device.MAC;
             default: return true;
         }
@@ -1254,6 +1254,14 @@ public final class SettingsActivity extends Activity {
 
         // HARDWARE
         if (available(Page.HARDWARE)) {
+            if (current == Device.MAC) {
+                indexSetting(R.string.settings_mac_host_wifi,
+                        "wifi wi-fi network hotspot 无线 网络 热点", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
+                indexSetting(R.string.settings_mac_host_bluetooth,
+                        "bluetooth pair headphones keyboard mouse 蓝牙 配对 耳机 键盘 鼠标", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
+            }
             if (phone) {
                 indexSetting(R.string.settings_camera,
                         "camera gpu permission 相机 摄像头 权限", Page.HARDWARE,
@@ -1872,6 +1880,15 @@ public final class SettingsActivity extends Activity {
     private void hardware() {
         title.setText(R.string.settings_cat_hardware);
         Device current = Device.current(this);
+        if (current == Device.MAC) {
+            LinearLayout wireless = group(null);
+            row(wireless, getString(R.string.settings_mac_host_wifi),
+                    getString(R.string.settings_mac_host_wifi_detail),
+                    v -> openSettingsAction(Settings.ACTION_WIFI_SETTINGS));
+            row(wireless, getString(R.string.settings_mac_host_bluetooth),
+                    getString(R.string.settings_mac_host_bluetooth_detail),
+                    v -> openSettingsAction(Settings.ACTION_BLUETOOTH_SETTINGS));
+        }
         android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
         LinearLayout g = current.ios() ? group(null) : null;
         if (current == Device.PHONE) {
