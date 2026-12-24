@@ -112,9 +112,11 @@ int main() {
     tick = UINT64_MAX - 16;
     FrameTrace trace(say, now, "present", UINT32_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX);
     trace.seqno = UINT64_MAX;
+    trace.swap = UINT32_MAX;
     for (int i = FrameTrace::Ready; i < FrameTrace::End; ++i)
       trace.mark(static_cast<FrameTrace::Stage>(i));
     trace.finish(UINT64_MAX);
+    check(lines.back().find(" swap=4294967295") != std::string::npos, "preserve the guest swap ID");
     check(lines.back().find("seq=18446744073709551615") != std::string::npos,
           "full sequence identity fits the host log buffer");
     check(lines.back().find("ns=18446744073709551600,18446744073709551601") != std::string::npos,

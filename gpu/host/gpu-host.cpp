@@ -689,6 +689,7 @@ class Host {
           if (g_trace_frames)
             frame.emplace(say, record_now_ns, "swap", static_cast<uint32_t>(rq.in[0]), rq.in[1],
                           rq.in[3], rq.in[4], rq.in[6], rq.in[7]);
+          if (frame && rq.scalars_in == 10) frame->swap = static_cast<uint32_t>(rq.in[8]);
           rp.scalars_out = 1;
           bool unwaited = false;
           const auto epoch = hide_epoch_.load(std::memory_order_relaxed);
@@ -749,6 +750,7 @@ class Host {
           if (g_trace_frames) {
             frame.emplace(say, record_now_ns, "present", static_cast<uint32_t>(rq.in[0]),
                           rq.scalars_in > 1 ? rq.in[1] : 0);
+            if (rq.scalars_in > 3) frame->swap = static_cast<uint32_t>(rq.in[3]);
             frame->mark(FrameTrace::Ready);  // no producer wait in this request
           }
           rp.scalars_out = 1;
@@ -4599,7 +4601,7 @@ int main(int argc, char** argv) {
   threads::install();
   start_binder_pool();
   static Host host;
-  static DisplayOut display(say);
+  static DisplayOut display(say, g_trace_frames);
   host.set_present_drawn_ms(present_wait_ms);
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
