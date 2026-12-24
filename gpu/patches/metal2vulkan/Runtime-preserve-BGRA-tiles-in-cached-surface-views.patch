@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Tue, 22 Dec 2026 08:44:15 +0800
+Subject: [PATCH] Runtime: preserve BGRA tiles in cached surface views
+
+A cached IOSurface reaches the compositor as a Private view with no copied buffer. On the affected r56p0 driver the Shared path alone left black strips behind moving windows. Seed single-layer, single-level views of unindexed images under the same driver and pass checks. Test the distinction from an ordinary texture on device.
+
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/render_encoder.rs  | 14 +++++++++++---
+ .../src/tests/bind_without_index.rs                |  4 ++++
+ crates/metal2vulkan-runtime/src/texture.rs         | 13 +++++++++++++
+ docs/MALI-R56P0-LOAD.md                            | 14 ++++++++++++++
+ 4 files changed, 42 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 70ab73c2c9ce9c77afcbbaf757370a42280deda6..bc7643d7aa6de2d625ae039899f6548cfb8e81b8 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -8524,7 +8524,7 @@ impl RenderCommandEncoder {
+         }
+     }
+ 
+-    /// A LOAD on an affected shared colour attachment can lose the untouched
++    /// A LOAD on an affected BGRA colour attachment can lose the untouched
+     /// part of a tile. Snapshot the exact current region into its existing
+     /// shadow before beginning the pass. No earlier frame is consulted.
+     fn stage_preload(&mut self) -> Result<Option<(vk::Pipeline, vk::Rect2D, u64)>, Error> {
+@@ -8554,8 +8554,6 @@ impl RenderCommandEncoder {
+             || a.format != vk::Format::B8G8R8A8_UNORM
+             || t.load != vk::AttachmentLoadOp::LOAD
+             || t.store != vk::AttachmentStoreOp::STORE
+-            || tex.descriptor().storage_mode != crate::StorageMode::Shared
+-            || tex.copied_over().is_none()
+             || tex.descriptor().pixel_format != crate::PixelFormat::BGRA8Unorm
+             || tex.swizzled()
+             || t.layout != vk::ImageLayout::GENERAL
+@@ -8565,6 +8563,16 @@ impl RenderCommandEncoder {
+         {
+             return Ok(None);
+         }
++        // A copied surface uses a Shared buffer. The device cache uses a
++        // Private image with a separate view for each guest texture instead.
++        let eligible = match tex.descriptor().storage_mode {
++            crate::StorageMode::Shared => tex.copied_over().is_some(),
++            crate::StorageMode::Private => tex.surface_view(),
++            _ => false,
++        };
++        if !eligible {
++            return Ok(None);
++        }
+         let index = tex.second_resource_id().index;
+         if index == 0 {
+             return Ok(None);
+diff --git a/crates/metal2vulkan-runtime/src/tests/bind_without_index.rs b/crates/metal2vulkan-runtime/src/tests/bind_without_index.rs
+index 8d544f1f9740a1487687d05942341e496e2de83b..189b71aeaf321347277affa7cefffd0508d7b8fc 100644
+--- a/crates/metal2vulkan-runtime/src/tests/bind_without_index.rs
++++ b/crates/metal2vulkan-runtime/src/tests/bind_without_index.rs
+@@ -13,6 +13,7 @@ mod on_device {
+     use crate::tests::command::on_device::each_device;
+     use crate::tests::draw::on_device::{pass, run, target};
+     use crate::tests::labels::Label;
++    use crate::texture::TextureObject;
+     use crate::{
+         DispatchType, IndexClass, PixelFormat, StorageMode, TextureDescriptor, TextureType,
+         TextureUsage,
+@@ -46,6 +47,9 @@ mod on_device {
+             .unwrap_or_else(|error| panic!("{name}: {error}"));
+             let indexed =
+                 (device.new_texture(&d, Some(4097))).unwrap_or_else(|e| panic!("{name}: {e}"));
++            assert!(view.surface_view());
++            assert!(!unindexed.surface_view());
++            assert!(!indexed.surface_view());
+             let mut dd =
+                 TextureDescriptor::new(TextureType::Type2D, PixelFormat::Depth32Float, 4, 4);
+             dd.usage = TextureUsage::RENDER_TARGET;
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 6c54549b13dac8056b237fcc6494bcad0cba55e8..3052fae21706331999bbd8311af2d9cbc03e7df9 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -10009,6 +10009,19 @@ pub(crate) trait TextureObject {
+         self.object().index.is_none() && reached(d.pixel_format, usage_taken(d))
+     }
+ 
++    /// A view over a whole, single-plane 2D image made for views alone,
++    /// the representation used by the device cache for a surface plane.
++    fn surface_view(&self) -> bool {
++        self.object().view.as_ref().is_some_and(|view| {
++            let d = &view.parent.descriptor;
++            view.parent.views_alone()
++                && d.texture_type == TextureType::Type2D
++                && d.mipmap_level_count == 1
++                && d.array_length == 1
++                && self.base() == [0, 0]
++        })
++    }
++
+     /// Its image. A texture buffer has none: every call that reaches this refuses one first
+     /// ([`texels`](Self::texels)).
+     fn image(&self) -> vk::Image {
+diff --git a/docs/MALI-R56P0-LOAD.md b/docs/MALI-R56P0-LOAD.md
+index b3f2a7c6a3319e06ca6162ef3b776a759e3e464c..867db12aedbd518ceb113df57306c7ce398d6c9d 100644
+--- a/docs/MALI-R56P0-LOAD.md
++++ b/docs/MALI-R56P0-LOAD.md
+@@ -24,3 +24,17 @@ snapshot before application draws. A first draw reading the same attachment
+ as an input instead produced larger holes. Restrict this extra copy and draw
+ to the observed build. They cost bandwidth, especially on full-area passes.
+ Retest the original path before extending the match to any other driver.
++
++For the cached-surface case use the default surface RAM (1024 MiB) and
++repeat with a Finder window over Photos. Check the edges of the windows
++behind it, including the stationary frames. The display attachment is now
++a Private BGRA8 view of a 2560 by 1706 image made for views alone, with no
++copied buffer. The Shared-only fix misses it. On the same driver an 18 s
++screen recording had 10 of 624 frames with long black runs, including a
++broken window edge. Seeding these views as well removed the symptom in
++the same test. This observation does not isolate a fault inside the driver.
++
++Limit this case to views of a single-level, single-layer 2D parent without
++its own shader index. An ordinary indexed texture and the parent itself
++stay on the existing path. Check the distinction with the on-device
++bind_without_index test and repeat the drag after a cold boot.
