@@ -1,7 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-# 玄戒 O3 内屏 HiDPI 120 Hz 修复与实测
+# 玄戒 O3 已实现 macOS 内屏 HiDPI 120 Hz
 
-小米平板 9 Pro Max（M367FC / yingtian）使用原厂 Mali Vulkan 驱动运行 macOS 27.2.1（26B131）。内屏实际渲染为 3408×2272，对应 macOS 1704×1136 HiDPI。修复后，同一拖窗场景在 60 Hz 下从 33.05 恢复到 60.00 FPS，固定 120 Hz 时连续 66 秒平均实显 116.74 FPS。
+我们已在小米平板 9 Pro Max（M367FC / yingtian，玄戒 O3）上实现 **macOS 内屏 1704×1136 HiDPI、固定 120 Hz 输出**。内屏以原生 3408×2272 渲染，使用原厂 Mali Vulkan 驱动和 macOS 27.2.1（26B131）。
+
+## 120 Hz 真机实测
+
+本地测试版 K229 带着下文的 WindowServer 修复，以 `--refresh 120` 启动客体。测试确认内屏全程运行在 **120 Hz**。连续拖动暂停的 QQ 音乐唱片窗口 66 秒，SurfaceFlinger 实际上屏 **7,705 个新缓冲区，平均 116.74 FPS，最快连续一秒 120.00 FPS**，帧间隔 P95 为 8.49 ms。
+
+该轮保留透明、阴影和模糊，采样窗口内没有 GPU 设备丢失。外屏与长期负载需单独验证。[上游讨论 #4723](https://github.com/tiann/iDroid/discussions/4723)
 
 ## 掉帧原因
 
@@ -15,7 +21,7 @@
 
 当前分支的 `fwprep` 会填入这项默认值，并保留用户已显式设置的值。设置仅作用于 WindowServer。[实现](../../tools/fwprep/macos.go#L2158) · [提交 650b6f95](https://github.com/TeslaZY/iDroid/commit/650b6f95128398ea73f65631fde367bc6ecc7f17)
 
-## 真机验证
+## 60 Hz 修复对照
 
 60 Hz 对照使用同一 K226 安装包，两组均读回 `chip-id = 0x8103`，只切换 WindowServer 偏好。暂停 QQ 音乐唱片页并重放同一拖窗轨迹，预拖 7 秒后计时 22 秒。
 
@@ -24,10 +30,6 @@
 | 实显 FPS | 33.05 | **60.00** |
 | 帧间隔 P95 | 50.00 ms | 16.68 ms |
 | 独立全屏清除次数 | 732 | **0** |
-
-K229 保留上述修复并以 `--refresh 120` 启动客体，确认内屏实际运行在 120 Hz。相同的暂停唱片拖窗场景中，66 秒实显 **7,705 帧**，平均 **116.74 FPS**，最快连续一秒 **120.00 FPS**，帧间隔 P95 为 **8.49 ms**。测试保留透明、阴影和模糊，采样窗口内没有 GPU 设备丢失。
-
-实显帧按 SurfaceFlinger 上屏的新缓冲区计数。结果来自 M367FC 的内屏和本地测试构建，外屏与长期负载需单独验证。[上游讨论 #4723](https://github.com/tiann/iDroid/discussions/4723)
 
 ## 旧包和当前代码
 
