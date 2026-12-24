@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Thu, 24 Dec 2026 14:13:20 +0800
+Subject: [PATCH] Runtime: allow default layout for indexed 4096x2176 BGRA
+ targets
+
+On M367FC the Apps grid repeatedly preloads 1920x1408 regions of two larger private images. The guarded default layout reduced median GPU time around those copies from 169 to 97 us in a warm diagnostic run. Select by backing extent, not render area. Retain the exact usage, reach and allocation checks, snapshot, ordered refill and fallback. Cover adjacent extents, non-indexed and storage images in the predicate test.
+
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 24 +++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index f844f1487471db6ea9d4d4aa50f534b349f1a339..5a5cfe7c0138263d9192c9996a4bd0b85d36eda7 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1295,7 +1295,8 @@ fn guarded_color_compression(
+         && storage == StorageMode::Private
+         && matches!(
+             (reach, extent),
+-            (Reach::Views, [3840, 2160, 1]) | (Reach::Index(Some(_)), [2624, 1792, 1])
++            (Reach::Views, [3840, 2160, 1])
++                | (Reach::Index(Some(_)), [2624, 1792, 1] | [4096, 2176, 1])
+         )
+ }
+ 
+@@ -1317,6 +1318,27 @@ fn strided_color_is_only_the_sampled_private_intermediate() {
+     };
+     let sampled = || Reach::Index(Some(1));
+     assert!(check(sampled(), usage, size));
++    // The 1920 x 1408 passes use a subregion of the 4096 x 2176 allocation.
++    // Select the layout by the backing image, never by the framebuffer.
++    let atlas = [4096, 2176, 1];
++    assert!(check(sampled(), usage, atlas));
++    assert!(!check(Reach::Views, usage, atlas));
++    assert!(!check(Reach::Index(None), usage, atlas));
++    assert!(!check(sampled(), usage, [1920, 1408, 1]));
++    assert!(!check(sampled(), usage, [4096, 2160, 1]));
++    assert!(!check(sampled(), usage, [4096, 2176, 2]));
++    assert!(!check(
++        sampled(),
++        usage | vk::ImageUsageFlags::STORAGE,
++        atlas
++    ));
++    assert!(!guarded_color_compression(
++        &sampled(),
++        usage,
++        vk::Format::B8G8R8A8_UNORM,
++        atlas,
++        StorageMode::Shared,
++    ));
+     assert!(!check(Reach::Views, usage, size));
+     assert!(!check(Reach::Index(None), usage, size));
+     assert!(!check(sampled(), usage, [3840, 2160, 1]));
