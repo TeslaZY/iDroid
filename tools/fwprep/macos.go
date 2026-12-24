@@ -2439,21 +2439,21 @@ func preferMacLoginJPEG(root string) error {
 	return os.Rename(heic, backup)
 }
 
-// Photos and photolibraryd both link Data/Pictures to ~/Pictures. A dangling
-// link prevents the default library from being created and the Photos widget
-// exits before providing a timeline. Leave existing entries, including links,
-// alone. Photos itself owns the library inside the directory.
-func ensureMacPictures(root string) error {
+// Photos needs a real Pictures directory for its library. Foundation uses
+// ~/.Trash when resolving the home volume's Trash. Prepare both before login
+// and leave existing entries, including links, alone.
+func ensureMacHomeDirectories(root string) error {
 	r, err := os.OpenRoot(root)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
-	err = r.Mkdir(filepath.Join("Users", macDefaultUser, "Pictures"), 0o700)
-	if os.IsExist(err) {
-		return nil
+	for _, name := range []string{"Pictures", ".Trash"} {
+		if err := r.Mkdir(filepath.Join("Users", macDefaultUser, name), 0o700); err != nil && !os.IsExist(err) {
+			return err
+		}
 	}
-	return err
+	return nil
 }
 
 // prepareMacOSData initializes a macOS root extracted from an IPSW so it boots directly to the
@@ -2512,7 +2512,7 @@ func prepareMacOSData(root string) error {
 			return err
 		}
 	}
-	if err := ensureMacPictures(root); err != nil {
+	if err := ensureMacHomeDirectories(root); err != nil {
 		return err
 	}
 	if _, err := ensureDeviceIdentity(root); err != nil {

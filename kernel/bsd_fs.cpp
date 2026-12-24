@@ -43,6 +43,7 @@
 #include "sem.h"
 #include "shm.h"
 #include "signals.h"
+#include "sysctl_reply.h"
 #include "threads.h"
 #include "vm.h"
 #include "gen/trap_names.inc"
@@ -67,6 +68,10 @@ struct Mount {
   uint32_t flags;
   int32_t fsid;
 };
+constexpr int32_t kApfsType = 0x1a, kDevfsType = 0x13;
+int32_t mount_type(const Mount& m) {
+  return !strcmp(m.type, "apfs") ? kApfsType : kDevfsType;
+}
 // MNT_RDONLY 0x1, NOSUID 0x8, NODEV 0x10, LOCAL 0x1000, ROOTFS 0x4000, DOVOLFS 0x8000,
 // DONTBROWSE 0x100000, JOURNALED 0x800000, SNAPSHOT 0x40000000
 const Mount kMounts[] = {
@@ -297,6 +302,12 @@ uint64_t dir_tree_size_fd(int root_fd, uint64_t* count_out, bool* incomplete_out
   return total;
 }
 
+uint32_t mount_extended_flags(const Mount& m) {
+  // The writable Mac Data volume belongs to the root volume group, including
+  // when reached through a firmlink such as /private/var.
+  return d::g_macos_ssv && m.fsid == kMacData.fsid ? 1u /*MNT_EXT_ROOT_DATA_VOL*/ : 0u;
+}
+
 void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   memset(out, 0, 2168);
   struct statfs hs{};
@@ -324,7 +335,7 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   memcpy(out + 24, &bavail, 8);
   memcpy(out + 32, &files, 8);
   memcpy(out + 40, &ffree, 8);
-  int32_t fsid[2] = {m.fsid, strcmp(m.type, "apfs") == 0 ? 0x1a : 0x13};
+  int32_t fsid[2] = {m.fsid, mount_type(m)};
   memcpy(out + 48, fsid, 8);
   uint32_t type = static_cast<uint32_t>(fsid[1]), flags = m.flags;
   memcpy(out + 60, &type, 4);
@@ -332,6 +343,8 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   strncpy(reinterpret_cast<char*>(out + 72), m.type, 15);
   strncpy(reinterpret_cast<char*>(out + 88), m.on, 1023);
   strncpy(reinterpret_cast<char*>(out + 1112), m.from, 1023);
+  uint32_t extended_flags = mount_extended_flags(m);
+  memcpy(out + 2136, &extended_flags, sizeof extended_flags);  // struct statfs::f_flags_ext
 }
 
 using path::fd_guest_path;
@@ -1034,7 +1047,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           break;
         }
         case 0x40000: { uint8_t u[16] = {static_cast<uint8_t>(mnt.fsid)}; o.put(u, 16); break; }
-        case 0x80000: o.put32(0); break;                 // MOUNTEXTFLAGS
+        case 0x80000: o.put32(mount_extended_flags(mnt)); break;  // ATTR_VOL_MOUNTEXTFLAGS
         case 0x100000: o.ref("apfs", 5); break;          // FSTYPENAME
         case 0x200000: o.put32(0); break;                // FSSUBTYPE
         case 0x400000: o.put32(0); break;                // OWNER: root
@@ -1133,7 +1146,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   }
   if (ext & kCmnExtRealDev) o.put32(mnt.fsid);
   if (ext & kCmnExtRealFsid) {
-    int32_t fs[2] = {mnt.fsid, !strcmp(mnt.type, "apfs") ? 0x1a : 0x13};
+    int32_t fs[2] = {mnt.fsid, mount_type(mnt)};
     o.put(fs, sizeof fs);
   }
   uint32_t total = o.var;
@@ -1225,6 +1238,41 @@ Sys change_flags(int held, uint64_t arg, bool cas) {
 }
 
 }  // namespace
+
+// CTL_VFS / VFS_GENERIC: describe the guest's implemented filesystems using
+// Darwin arm64's public sys/mount.h vfsconf layout.
+Sys vfs_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
+  if (n < 3 || name[1] != 0) return Sys::fail(d::ENOENT_);
+  if (newp) return Sys::fail(d::EPERM_);
+  auto reply = [&](const void* data, size_t size) {
+    const sysctl_detail::Piece piece{data, size};
+    int error = sysctl_detail::write_pieces(oldp, oldlenp, &piece, 1, copy_in, copy_out);
+    return error ? Sys::fail(error) : Sys::ok();
+  };
+  if (n == 3 && name[2] == 1) {  // VFS_MAXTYPENUM: exclusive upper bound
+    constexpr int32_t limit = kApfsType + 1;
+    return reply(&limit, sizeof limit);
+  }
+  if (n != 4 || name[2] != 2) return Sys::fail(d::ENOENT_);  // VFS_CONF
+  const int32_t type = name[3];
+  if (type != kApfsType && type != kDevfsType) return Sys::fail(d::ENOTSUP_);
+
+  struct VfsConf {
+    uint32_t reserved1;
+    char name[16];
+    int32_t type, mounts, flags;
+    uint32_t reserved2, reserved3;
+  } conf{};
+  static_assert(sizeof(VfsConf) == 40);
+  const bool apfs = type == kApfsType;
+  strcpy(conf.name, apfs ? "apfs" : "devfs");
+  conf.type = type;
+  conf.flags = apfs ? 0x1000 : 0;  // MNT_LOCAL
+  int count;
+  const Mount* mounts = active_mounts(&count);
+  conf.mounts = std::count_if(mounts, mounts + count, [&](const Mount& m) { return mount_type(m) == type; });
+  return reply(&conf, sizeof conf);
+}
 
 // clonefile: dst becomes a copy of src, a file, a symbolic link or a whole directory tree,
 // with the guest's modes, extended attributes and (unless the caller is to own the copy)

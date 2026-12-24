@@ -39,6 +39,7 @@ namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
 Sys dns4(const uint64_t* a);
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
+Sys vfs_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp, uint64_t newp);
 namespace {
 
 namespace d = idroid::darwin;
@@ -863,6 +864,8 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       return kern_procargs2(name[2], a[2], a[3], a[4]);
     if (n >= 2 && name[0] == 4 && (name[1] == 17 || name[1] == 18))
       return net_mib(name, n, a[2], a[3]);
+    if (n >= 3 && name[0] == 3)  // CTL_VFS
+      return vfs_mib(name, n, a[2], a[3], a[4]);
     if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID
       return kern_proc_pid(name[3], a[2], a[3]);
     if (n >= 3 && name[0] == 1 && name[1] == 14)  // KERN_PROC: the list of a selection
