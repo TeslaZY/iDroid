@@ -14,6 +14,58 @@ constexpr bool admitted(uint8_t reply, unsigned codec) {
   return (codec & kVideo) && (reply & ~(kVideo | kAerial | kSurfaces)) == 0x80 &&
          (reply & codec) == codec;
 }
+
+// CoreMedia format descriptions and CoreVideo buffers share these color keys.
+// Copy just the values that describe the pixels, since the video link only
+// transports planes and the output pool is created independently of the source.
+struct ColorAttachments {
+  using Ref = const void*;
+  using TypeId = unsigned long;
+  struct Key { const char* symbol; unsigned dataBytes; };  // 0 means CFString.
+  static constexpr Key kKeys[] = {
+      {"kCVImageBufferColorPrimariesKey", 0},
+      {"kCVImageBufferTransferFunctionKey", 0},
+      {"kCVImageBufferYCbCrMatrixKey", 0},
+      {"kCVImageBufferMasteringDisplayColorVolumeKey", 24},
+      {"kCVImageBufferContentLightLevelInfoKey", 4},
+  };
+  const Ref* keys[sizeof kKeys / sizeof kKeys[0]]{};
+  Ref (*extension)(Ref, Ref) = nullptr;
+  void (*set)(void*, Ref, Ref, uint32_t) = nullptr;
+  void (*remove)(void*, Ref) = nullptr;
+  TypeId (*type)(Ref) = nullptr;
+  long (*dataLength)(Ref) = nullptr;
+  TypeId stringType = 0, dataType = 0;
+
+  template <class Resolver>
+  void load(Resolver resolve) {
+    extension = reinterpret_cast<decltype(extension)>(resolve("CMFormatDescriptionGetExtension"));
+    set = reinterpret_cast<decltype(set)>(resolve("CVBufferSetAttachment"));
+    remove = reinterpret_cast<decltype(remove)>(resolve("CVBufferRemoveAttachment"));
+    type = reinterpret_cast<decltype(type)>(resolve("CFGetTypeID"));
+    dataLength = reinterpret_cast<decltype(dataLength)>(resolve("CFDataGetLength"));
+    auto string = reinterpret_cast<TypeId (*)()>(resolve("CFStringGetTypeID"));
+    auto data = reinterpret_cast<TypeId (*)()>(resolve("CFDataGetTypeID"));
+    if (!extension || !set || !remove || !type || !dataLength || !string || !data) return;
+    stringType = string();
+    dataType = data();
+    for (unsigned i = 0; i < sizeof kKeys / sizeof kKeys[0]; ++i)
+      keys[i] = reinterpret_cast<const Ref*>(resolve(kKeys[i].symbol));
+  }
+
+  void copy(Ref format, void* buffer) const {
+    for (unsigned i = 0; i < sizeof kKeys / sizeof kKeys[0]; ++i) {
+      if (!keys[i] || !*keys[i]) continue;
+      Ref value = extension(format, *keys[i]);
+      const unsigned bytes = kKeys[i].dataBytes;
+      const bool valid = value && (bytes ? type(value) == dataType && dataLength(value) == bytes
+                                        : type(value) == stringType);
+      if (valid) set(buffer, *keys[i], value, 1);  // kCVAttachmentMode_ShouldPropagate
+      else remove(buffer, *keys[i]);  // A recycled buffer may retain the preceding format's tags.
+    }
+  }
+};
+
 inline unsigned requested = 0;
 inline std::atomic<unsigned> registered{0};
 inline std::atomic<int> mac_reg_state{0};  // 0 = uninit, 1 = registering, 2 = done
