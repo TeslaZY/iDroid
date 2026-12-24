@@ -89,8 +89,39 @@ public final class MacKeyMapTest {
         checkEq(MacKeyMap.swapAltCmdUsage(MacKeyMap.HID_RALT), MacKeyMap.HID_RGUI, "swap RALT");
         checkEq(MacKeyMap.swapAltCmdUsage(MacKeyMap.HID_RGUI), MacKeyMap.HID_RALT, "swap RGUI");
         checkEq(MacKeyMap.swapAltCmdUsage(MacKeyMap.HID_LCTRL), MacKeyMap.HID_LCTRL, "unchanged LCTRL");
+        testShiftTap();
         testKeyboardRemoval();
         testOneShotCommand();
+    }
+
+    private static void testShiftTap() {
+        MacKeyMap.ShiftTap tap = new MacKeyMap.ShiftTap();
+        int left = MacKeyMap.HID_LSHIFT, right = MacKeyMap.HID_RSHIFT;
+        tap.press(left, 2, 100, true);
+        check(tap.release(left, 2, 190, 400, false), "short left Shift");
+        check(!tap.release(left, 2, 200, 400, false), "duplicate release");
+        tap.press(right, 2, 200, true);
+        check(tap.release(right, 2, 290, 400, false), "short right Shift");
+        tap.press(left, 2, 300, true);
+        check(!tap.release(left, 2, 700, 400, false), "long press");
+        tap.press(left, 2, 710, false);
+        check(!tap.release(left, 2, 760, 400, false), "another key already held");
+        tap.press(left, 2, 800, true);
+        tap.cancel();
+        check(!tap.release(left, 2, 850, 400, false), "focus loss or pointer gesture");
+        tap.press(left, 2, 900, true);
+        check(!tap.release(left, 2, 950, 400, true), "canceled Android key");
+        tap.press(left, 2, 1000, true);
+        check(!tap.release(left, 3, 1050, 400, false), "release on another keyboard");
+        tap.press(left, 2, 1100, true);
+        tap.press(right, 2, 1150, false);
+        check(!tap.release(right, 2, 1200, 400, false), "both Shift keys in a chord");
+        tap.press(left, 2, 1300, true);
+        tap.cancelFromDevice(3);
+        check(tap.release(left, 2, 1350, 400, false), "unrelated device disconnect");
+        tap.press(left, 2, 1400, true);
+        tap.cancelFromDevice(2);
+        check(!tap.release(left, 2, 1450, 400, false), "own device disconnect");
     }
 
     private static void testKeyboardRemoval() {
