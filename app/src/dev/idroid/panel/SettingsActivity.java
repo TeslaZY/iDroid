@@ -862,6 +862,8 @@ public final class SettingsActivity extends Activity {
             summaryRes = R.string.settings_mac_keyboard_button_detail;
         else if (titleRes == R.string.settings_mac_top_handle)
             summaryRes = R.string.settings_mac_top_handle_detail;
+        else if (titleRes == R.string.settings_mac_shift_input_source)
+            summaryRes = R.string.settings_mac_shift_input_source_detail;
         else if (titleRes == R.string.folder_title) summaryRes = R.string.folder_detail;
         else if (titleRes == R.string.share_install)
             summaryRes = Device.current(this) == Device.PAD
@@ -1217,6 +1219,9 @@ public final class SettingsActivity extends Activity {
                         R.drawable.ic_ui_home_controls, purple);
                 indexSetting(R.string.settings_mac_keyboard_button,
                         "keyboard ime input modifier 键盘 输入法 按键", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.settings_mac_shift_input_source,
+                        "shift language keyboard 输入源 输入法 中英文", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
                 indexSetting(R.string.settings_mac_top_handle,
                         "top handle dock keyboard 顶部 下拉条 快捷栏 键盘", Page.CONTROLS,
@@ -1845,6 +1850,10 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(input, getString(R.string.settings_mac_keyboard_button),
                     getString(R.string.settings_mac_keyboard_button_detail), kbButton,
                     (button, checked) -> prefs.edit().putBoolean(MacControls.PREF_KEYBOARD_BUTTON, checked).apply());
+            ui.switchRow(input, getString(R.string.settings_mac_shift_input_source),
+                    getString(R.string.settings_mac_shift_input_source_detail),
+                    prefs.getBoolean(MacControls.PREF_SHIFT_INPUT_SOURCE, false),
+                    (button, checked) -> prefs.edit().putBoolean(MacControls.PREF_SHIFT_INPUT_SOURCE, checked).apply());
             boolean topHandle = prefs.getBoolean(MacControls.PREF_TOP_HANDLE, true);
             ui.switchRow(input, getString(R.string.settings_mac_top_handle),
                     getString(R.string.settings_mac_top_handle_detail), topHandle,

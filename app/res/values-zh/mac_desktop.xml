@@ -2,6 +2,8 @@
 <resources>
     <string name="settings_mac_mouse">触屏模拟鼠标</string>
     <string name="settings_mac_mouse_detail">模拟鼠标时，单指点按或拖动，双指轻点右击、滑动滚动。长按键盘栏的指针按钮可切换触控方式。</string>
+    <string name="settings_mac_shift_input_source">轻按 Shift 切换输入源</string>
+    <string name="settings_mac_shift_input_source_detail">轻按实体 Shift 键相当于向 macOS 发送 Control+空格。长按或使用组合键时，Shift 照常工作。</string>
     <string name="mac_command_key">Command 键和 Mac 快捷操作</string>
     <string name="mac_shortcut_undo">撤销</string>
     <string name="mac_shortcut_redo">重做</string>

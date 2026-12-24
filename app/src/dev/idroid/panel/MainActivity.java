@@ -9,6 +9,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -259,7 +260,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onFocus(boolean focused) {
-                if (!focused) scheduleKeyRelease();
+                if (!focused) scheduleMacInputRelease();
             }
         });
         macControls = newMacControls();
@@ -354,20 +355,20 @@ public class MainActivity extends Activity {
         if (external != null) external.refreshState();
     }
 
-    private final Runnable releaseKeysIfUnfocused = () -> {
-        if (macControls == null) return;
-        if (!hasWindowFocus() && (external == null || !external.hasWindowFocus())) {
+    private final Runnable releaseMacInputIfUnfocused = () -> {
+        if (macControls != null && !panelHasFocus()) {
             macControls.releaseAllKeys();
+            if (panel != null) panel.cancelTouches();
         }
     };
 
-    private void scheduleKeyRelease() {
+    private void scheduleMacInputRelease() {
         View decor = getWindow().peekDecorView();
         if (decor != null) {
-            decor.removeCallbacks(releaseKeysIfUnfocused);
-            decor.post(releaseKeysIfUnfocused);
+            decor.removeCallbacks(releaseMacInputIfUnfocused);
+            decor.post(releaseMacInputIfUnfocused);
         } else {
-            releaseKeysIfUnfocused.run();
+            releaseMacInputIfUnfocused.run();
         }
     }
 
@@ -683,6 +684,7 @@ public class MainActivity extends Activity {
         // Android can offer a chord here instead of dispatchKeyEvent. System-reserved
         // shortcuts that never reach this window remain Android's.
         if (!watch && !mac && link != null && (gamepad.key(e) || panel.mouseKey(e) || link.keyboard.key(e))) return true;
+        if (macControls != null) macControls.cancelShiftTap();
         return super.dispatchKeyShortcutEvent(e);
     }
 
@@ -760,6 +762,10 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
+        int action = e.getActionMasked();
+        if (macControls != null && (action == MotionEvent.ACTION_SCROLL
+                || action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE))
+            macControls.cancelShiftTap();
         if (!watch && !mac && ((e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e))
                 || gamepad.motion(e))) return true;
         return super.dispatchGenericMotionEvent(e);
@@ -773,7 +779,10 @@ public class MainActivity extends Activity {
             new android.hardware.input.InputManager.InputDeviceListener() {
                 @Override public void onInputDeviceAdded(int id) { inputDevicesChanged(); }
                 @Override public void onInputDeviceRemoved(int id) {
-                    if (macControls != null) macControls.inputDeviceRemoved(id);
+                    if (macControls != null) {
+                        macControls.inputDeviceRemoved(id);
+                        if (panel != null) panel.macMouseDeviceRemoved(id);
+                    }
                     inputDevicesChanged();
                 }
                 @Override public void onInputDeviceChanged(int id) { inputDevicesChanged(); }
@@ -1246,13 +1255,13 @@ public class MainActivity extends Activity {
         if (link != null) link.refreshDisplayRotation();
         if (motionLink != null) motionLink.refreshDisplay(this);
         syncGuestDisplay();
+        if (mac && macControls != null) macControls.updateHardwareKeyboard(newConfig);
         if (newConfig.densityDpi != lastDensityDpi) {
             lastDensityDpi = newConfig.densityDpi;
             if (panel != null) panel.onDensityChanged();
             if (watchCase != null) watchCase.onDensityChanged();
             if (mac && macRoot != null && macControls != null) rebuildMacControls();
         }
-        if (mac && macControls != null) macControls.updateHardwareKeyboard(newConfig);
         if (panel != null && !mac && !watch) panel.syncRotation();
     }
 
@@ -1363,6 +1372,7 @@ public class MainActivity extends Activity {
         bluetooth.focus(false);
         returnKey.cancel();
         inputFocus(false);
+        if (mac && panel != null) panel.cancelTouches();
         volumeKeys.cancel();
         if (bootHelp != null) bootHelp.hide();
         if (performance != null) performance.stop();
@@ -1394,7 +1404,7 @@ public class MainActivity extends Activity {
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         inputFocus(panelHasFocus() && resumed && !isInPictureInPictureMode());
         if (hasFocus) {
-            if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
+            if (decor != null) decor.removeCallbacks(releaseMacInputIfUnfocused);
             applyPanelBrightness();
             if (pendingQuickActions) {
                 pendingQuickActions = false;
@@ -1412,7 +1422,7 @@ public class MainActivity extends Activity {
         } else {
             returnKey.cancel();
             volumeKeys.cancel();
-            if (macControls != null) scheduleKeyRelease();
+            if (macControls != null) scheduleMacInputRelease();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
         }
     }
@@ -1836,7 +1846,7 @@ public class MainActivity extends Activity {
         bluetooth.stop();
         if (mic != null) { mic.focus(false); mic = null; }
         View decor = getWindow().peekDecorView();
-        if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
+        if (decor != null) decor.removeCallbacks(releaseMacInputIfUnfocused);
         if (macControls != null) macControls.releaseAllKeys();
         volumeKeys.cancel();
         if (motionLink != null) { motionLink.release(); motionLink = null; }
