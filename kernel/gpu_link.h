@@ -20,6 +20,8 @@ inline constexpr uint32_t kStructMax = 64 * 1024;
 
 enum Op : uint32_t {
   // The device, before any client: the reply's bytes are a device record (kernel/gpu.cpp).
+  // One input scalar equal to Activity::kVersion requests an optional statistics
+  // fd in the reply. The device record and the zero-input handshake are unchanged.
   kHello = 1,
   // A new client. The reply carries its number and key, and the region's file as SCM_RIGHTS.
   kOpen = 2,
