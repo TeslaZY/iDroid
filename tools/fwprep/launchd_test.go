@@ -1806,7 +1806,7 @@ func TestLskddDisabled(t *testing.T) {
 	}
 }
 
-func TestMacPicturesForExistingHome(t *testing.T) {
+func TestMacHomeDirectoriesForExistingHome(t *testing.T) {
 	root := t.TempDir()
 	home := filepath.Join(root, "Users", macDefaultUser)
 	data := filepath.Join(home, "Library/Containers/com.apple.photolibraryd/Data")
@@ -1817,36 +1817,46 @@ func TestMacPicturesForExistingHome(t *testing.T) {
 	if err := os.Symlink("../../../../Pictures", pictures); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureMacPictures(root); err != nil {
+	if err := ensureMacHomeDirectories(root); err != nil {
 		t.Fatal(err)
 	}
 	library := filepath.Join(pictures, "Photos Library.photoslibrary")
 	if err := os.Mkdir(library, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureMacPictures(root); err != nil {
+	trashed := filepath.Join(home, ".Trash", "Existing.txt")
+	if err := os.WriteFile(trashed, []byte("existing Trash contents"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureMacHomeDirectories(root); err != nil {
 		t.Fatal(err)
 	}
 	if info, err := os.Stat(library); err != nil || !info.IsDir() {
 		t.Fatalf("existing library lost: %v", err)
 	}
+	if got, err := os.ReadFile(trashed); err != nil || string(got) != "existing Trash contents" {
+		t.Fatalf("existing Trash contents changed: %q, %v", got, err)
+	}
 }
 
-func TestMacPicturesKeepsUserLink(t *testing.T) {
+func TestMacHomeDirectoriesKeepUserLinks(t *testing.T) {
 	root := t.TempDir()
 	home := filepath.Join(root, "Users", macDefaultUser)
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	pictures := filepath.Join(home, "Pictures")
-	if err := os.Symlink("Offline", pictures); err != nil {
+	for _, name := range []string{"Pictures", ".Trash"} {
+		if err := os.Symlink("Offline", filepath.Join(home, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ensureMacHomeDirectories(root); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureMacPictures(root); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := os.Readlink(pictures); err != nil || got != "Offline" {
-		t.Fatalf("Pictures link changed: %q, %v", got, err)
+	for _, name := range []string{"Pictures", ".Trash"} {
+		if got, err := os.Readlink(filepath.Join(home, name)); err != nil || got != "Offline" {
+			t.Fatalf("%s link changed: %q, %v", name, got, err)
+		}
 	}
 }
 
@@ -1907,8 +1917,11 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	if err := prepareMacOSData(root); err != nil {
 		t.Fatalf("prepareMacOSData: %v", err)
 	}
-	if info, err := os.Stat(filepath.Join(root, "Users", macDefaultUser, "Pictures")); err != nil || !info.IsDir() {
-		t.Fatalf("missing Pictures directory: %v", err)
+	for _, name := range []string{"Pictures", ".Trash"} {
+		info, err := os.Stat(filepath.Join(root, "Users", macDefaultUser, name))
+		if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+			t.Fatalf("%s must be a private directory: %v (%v)", name, info, err)
+		}
 	}
 
 	// Verify /.resolve/33 -> .. symlink and non-0700/0600 permissions.

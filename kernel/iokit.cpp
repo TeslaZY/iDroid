@@ -1277,6 +1277,16 @@ void size_disk() {
     if (n.cls != "IOMedia" && n.cls != "AppleAPFSMedia" && n.cls != "AppleAPFSVolume") continue;
     if (n.cls == "IOMedia" && conforms(n, "AppleAPFSMedia") && identity::homeview() && !formatted_container())
       std::erase(n.chain, "AppleAPFSMedia");
+    // fwprep's Mac APFS volumes are slices of disk0. Disk Arbitration needs the
+    // unit to publish a disk and matches the filesystem on Content Hint and Leaf.
+    // Complete installed registries too, without changing an explicit property.
+    if (identity::mac() && n.cls == "AppleAPFSVolume") {
+      const Value* bsd = n.props.get("BSD Name");
+      if (bsd && bsd->s.starts_with("disk0s") && !n.props.get("BSD Unit"))
+        set_prop(n.props, "BSD Unit", make_num(0, 32));
+      if (const Value* content = n.props.get("Content"); content && !n.props.get("Content Hint"))
+        set_prop(n.props, "Content Hint", *content);
+    }
     for (auto& kv : n.props.dict)
       if (kv.first == "Size") kv.second.num = size;
     if (whole_disk < 0 && n.cls == "IOMedia") {
@@ -1290,6 +1300,16 @@ void size_disk() {
   // in IOService for an IOBlockStorageDevice and then down to its child IOMedia ("Size").
   // Ensure existing registries also sit the whole physical disk beneath one.
   if (whole_disk >= 0) {
+    // Disk Arbitration searches the IOService parents for the media icon.
+    // Reference the guest's own internal-drive resource on the whole disk.
+    if (identity::mac() && !g_nodes[whole_disk].props.get("IOMediaIcon")) {
+      auto str = [](const char* s) { Value v; v.t = Value::kString; v.s = s; return v; };
+      Value icon;
+      icon.t = Value::kDict;
+      icon.dict = {{"CFBundleIdentifier", str("com.apple.iokit.IOStorageFamily")},
+                   {"IOBundleResourceFile", str("Internal.icns")}};
+      set_prop(g_nodes[whole_disk].props, "IOMediaIcon", std::move(icon));
+    }
     bool has_blk = false;
     for (int p = g_nodes[whole_disk].parent; p >= 0; p = g_nodes[p].parent) {
       if (conforms(g_nodes[p], "IOBlockStorageDevice")) { has_blk = true; break; }

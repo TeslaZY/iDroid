@@ -1071,8 +1071,8 @@ func jobCmd(args []string) (result error) {
 		if err := ensureMacDisplayOverride(*root); err != nil {
 			return err
 		}
-		if err := ensureMacPictures(*root); err != nil {
-			fmt.Fprintf(os.Stderr, "fwprep: cannot prepare macOS Pictures directory: %v\n", err)
+		if err := ensureMacHomeDirectories(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot prepare macOS home directories: %v\n", err)
 		}
 		if err := enableMacApps(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot enable macOS Apps: %v\n", err)
