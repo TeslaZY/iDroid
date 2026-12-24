@@ -1046,6 +1046,8 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   }
   if (fd >= 0 && narrow && creating) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
+  if (fd >= 0 && creating) fsevents::publish(fsevents::Type::Create, host_path);
+  else if (fd >= 0 && (lflags & O_TRUNC)) fsevents::modified(fd);
   // A new pair: its number may be one a closed pair had, whose grant is not this one's.
   if (unsigned ptn = 0; fd >= 0 && !strcmp(host_path, "/dev/ptmx") && ioctl(fd, 0x80045430u, &ptn) == 0)
     proc::forget_pty_owner(ptn);
@@ -1351,7 +1353,6 @@ Sys duplicated(int from, int to, bool clofork = false) {
   if (to >= 0) {
     kevent::fd_duplicated(from, to);
     necp_duplicated(from, to, clofork);
-    fsevents::fd_duplicated(from, to);
     dev_synth_duplicated(from, to);
   }
   return host(to);
@@ -2797,7 +2798,6 @@ void close_exec_pipes() {
         !anonymous_pipe(fd) || fileport::is_internal_fd(fd)) continue;
     int flags = fcntl(fd, F_GETFD);
     if (flags >= 0 && (flags & FD_CLOEXEC)) {
-      fsevents::forget(fd);
       close_guest_slot(fd);
     }
   }
@@ -2965,7 +2965,9 @@ static bool is_loopback_darwin_addr(uint64_t addr, uint64_t len) {
 // estimated from byte lengths using a 1460-byte MSS; loopback transfers are charged
 // to lo0 rather than en0.
 static Sys transfer(int fd, bool write, Sys result, uint64_t darwin_peer = 0, uint64_t darwin_peer_len = 0) {
-  if (result.err || !result.v0 || !identity::mac()) return result;
+  if (result.err || !result.v0) return result;
+  if (write) fsevents::modified(fd);
+  if (!identity::mac()) return result;
   struct stat st{};
   if (fstat(fd, &st)) return result;
   if (S_ISREG(st.st_mode)) {
@@ -3194,7 +3196,8 @@ static int copy_guest_iovecs(uint64_t addr, int count, iovec* out, int max_count
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   if (static_cast<int>(a[0]) >= fileport::kPrivate && takes_fd(n) &&
-      (is_open_receiver(a[0]) || gpu::is_host_pidfd(static_cast<int>(a[0]))))
+      (is_open_receiver(a[0]) || fsevents::internal_fd(static_cast<int>(a[0])) ||
+       gpu::is_host_pidfd(static_cast<int>(a[0]))))
     return Sys::fail(d::EBADF_);
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
@@ -3361,7 +3364,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
         net_fd_closed(fd);
-        fsevents::forget(fd);  // the number can be another file's again
         dev_synth_drop(fd);
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
@@ -3467,7 +3469,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_dup: return duplicated(static_cast<int>(a[0]), dup(static_cast<int>(a[0])));
     case B_dup2: {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), lo = -1;
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to)) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || fileport::is_endpoint(to) || fsevents::internal_fd(to) ||
+          proc::is_image_fd(to) || gpu::is_host_pidfd(to)) return Sys::fail(d::EBADF_);
       bool replacing = from != to && to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
       if (replacing) {
@@ -3483,7 +3486,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]), lo = -1;
       if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
       if (from == to) return Sys::fail(d::EINVAL_);
-      if (to == kLogFd || fileport::is_endpoint(to) || proc::is_image_fd(to) || gpu::is_host_pidfd(to)) return Sys::fail(d::EBADF_);
+      if (to == kLogFd || fileport::is_endpoint(to) || fsevents::internal_fd(to) ||
+          proc::is_image_fd(to) || gpu::is_host_pidfd(to)) return Sys::fail(d::EBADF_);
       bool replacing = to >= 0 && fcntl(from, F_GETFD) >= 0;
       kevent::FdReplacement reserve(replacing ? to : -1);
       if (replacing) {
@@ -3779,6 +3783,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return host(ioctl(fd, 0x5410u, &hpgrp));
       }
       Sys net_res;
+      if (fsevents::ioctl(fd, req, a[2], net_res)) return net_res;
       if (wifi::handle_ioctl(fd, req, a[2], &net_res)) return net_res;
       if (net_ioctl(fd, req, a[2], &net_res)) return net_res;
       switch (req) {
@@ -3792,32 +3797,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
             return Sys::fail(d::EFAULT_);
           uint32_t id = !strncmp(name, "com.apple.network.statistics", sizeof name) ? 2u : 1u;
           return copy_out(a[2], &id, sizeof id) ? Sys::ok() : Sys::fail(d::EFAULT_);
-        }
-        case 0x80187301u: {  // FSEVENTS_CLONE: struct fsevent_clone_args { list, n, depth, int32_t *fd }
-          uint64_t out_fd_ptr = 0;
-          if (!a[2] || a[2] > UINT64_MAX - 24 || !copy_in(&out_fd_ptr, a[2] + 16, sizeof out_fd_ptr))
-            return Sys::fail(d::EFAULT_);
-          if (!out_fd_ptr) return Sys::fail(d::EINVAL_);
-          int pfd[2];
-          if (pipe2(pfd, O_CLOEXEC) != 0) return Sys::fail(d::err(errno));
-          int32_t rfd = pfd[0];
-          if (!copy_out(out_fd_ptr, &rfd, sizeof rfd)) {
-            close(pfd[0]);
-            close(pfd[1]);
-            return Sys::fail(d::EFAULT_);
-          }
-          // Keep the write end open so the fsevents reader thread blocks idle instead of spinning on EOF.
-          static int g_fsevents_wr[8];
-          static int g_fsevents_n = 0;
-          if (g_fsevents_n < 8) g_fsevents_wr[g_fsevents_n++] = pfd[1];
-          fsevents::note(rfd);  // the descriptor the guest reads events from is a watcher
-          return Sys::ok();
-        }
-        case fsevents::kGetCurrentId: {  // FSEVENTS_GET_CURRENT_ID: the id of the descriptor's last event
-          // Only the descriptors FSEVENTS_CLONE handed out are watchers, so every other
-          // descriptor keeps the ENOTTY it had before.
-          if (int e = fsevents::current_id(static_cast<int>(a[0]), a[2], copy_out)) return Sys::fail(e);
-          return Sys::ok();
         }
         case 0x8004667eu: {  // FIONBIO
           int fd = static_cast<int>(a[0]), on = 0;
@@ -4725,7 +4704,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       char cached[path::kMax], local[path::kMax];
       // APFS object 2 names the mount itself. Don't walk its contents.
       const char* known = a[3] == 2 ? mount_point(dev) : loader::known_path(fsid[0], a[3]);
-      if (!known && lookup_inode_path(dev, a[3], cached, sizeof cached)) {
+      const bool have_cached = !known && lookup_inode_path(dev, a[3], cached, sizeof cached);
+      if (have_cached) {
         if (matches_live(cached)) {
           known = cached;
         } else if (lookup_local_inode_path(dev, a[3], local, sizeof local) &&
@@ -4733,12 +4713,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           known = local;
         }
       }
-      // A file the cache has not seen: the volume's own tree is walked for the inode, once,
-      // near the bottom of the volume (the containers an app works in are three levels down).
-      // Foundation asks for a path by inode before replacing a file in place, and the answer
-      // decides whether the replacement happens at all.
+      // As with openbyid_np, a stale path can still locate a renamed file in its
+      // former directory, including directories outside the bounded fallback walk.
       char walked[path::kMax];
-      if (!known && find_inode_path(static_cast<int32_t>(fsid[0]), a[3], walked, sizeof walked)) {
+      if (!known && find_inode_path(dev, a[3], walked, sizeof walked, have_cached ? cached : nullptr)) {
         known = walked;
       }
       if (!known) {

@@ -26,6 +26,7 @@
 #include "device_id.h"
 #include "diskimage.h"
 #include "fileport.h"
+#include "fsevents.h"
 #include "sensors.h"
 #include "gpu.h"
 #include "home_cores.h"
@@ -353,6 +354,7 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
+  fsevents::init();
   if (home_placement && cpu_topo::info().heterogeneous && cpu_topo::info().p_cpus >= 2)
     home_cores::until = shm::make<std::atomic<uint32_t>>();
   sandbox::init();

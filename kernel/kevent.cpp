@@ -25,6 +25,7 @@
 #include <climits>
 #include <cstring>
 #include <ctime>
+#include <unordered_map>
 #include <vector>
 
 #include "commpage.h"
@@ -37,6 +38,7 @@
 #include "signals.h"
 #include "threads.h"
 #include "vm.h"
+#include "vnode_watch.h"
 
 namespace idroid::kevent {
 namespace {
@@ -91,6 +93,9 @@ struct Knote {
   int edge_fd = -1;
   uint64_t watch_key;  // edge token or Mach port identity, depending on filter
   uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
+  int vnode_watch = -1;
+  vnode::State vnode_state;
+  uint32_t vnode_pending;
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   proc::ExitWatch* exit_watch;
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
@@ -179,6 +184,14 @@ std::vector<int> g_replacing;  // one entry per concurrent dup2/dup3, under g_lo
 Lock g_edge_lock;
 int g_edge_fds[kMaxKnotes];
 int g_edge_fd_count = 0;
+// One inotify receiver per process. The kernel reuses a watch number for
+// multiple opens of the same inode, so each number can feed several knotes.
+struct VnodeWatch {
+  std::vector<int> knotes;
+  uint32_t masks = 0;
+};
+int g_vnode_fd = -1;
+std::unordered_map<int, VnodeWatch> g_vnode_watches;
 
 void track_edge_fd_locked(int fd) {
   if (g_edge_fd_count < kMaxKnotes) g_edge_fds[g_edge_fd_count++] = fd;
@@ -645,7 +658,8 @@ int register_edge(int i, int fd) {
 
 int watch_edge(int i, int replace_fd = -1) {
   Hold eh(g_edge_lock);
-  int fd = fcntl(static_cast<int>(g_knotes[i].kev.ident), F_DUPFD_CLOEXEC, kEdgeFdMin);
+  int source = replace_fd >= 0 ? replace_fd : static_cast<int>(g_knotes[i].kev.ident);
+  int fd = fcntl(source, F_DUPFD_CLOEXEC, kEdgeFdMin);
   if (fd < 0) return d::err(errno);
   int err = register_edge(i, fd);
   if (err) {
@@ -672,6 +686,101 @@ void unwatch_edge(Knote& k) {
 
 // Ordinary registration data is a nonnegative fd. Edge registrations set bit 63.
 constexpr uint64_t kNetworkEvent = 1ull << 62;
+constexpr uint64_t kVnodeEvent = 1ull << 61;
+
+void harvest_vnodes(bool all_pending = false) {
+  if (g_vnode_fd < 0) return;
+  alignas(inotify_event) char bytes[4096];
+  int pending = 0;
+  if (all_pending) ioctl(g_vnode_fd, FIONREAD, &pending);
+  do {
+    ssize_t size;
+    do size = read(g_vnode_fd, bytes, sizeof(bytes)); while (size < 0 && errno == EINTR);
+    if (size <= 0) break;
+    for (ssize_t offset = 0; offset < size;) {
+      const auto& event = *reinterpret_cast<const inotify_event*>(bytes + offset);
+      auto watch = g_vnode_watches.find(event.wd);
+      if (watch != g_vnode_watches.end()) watch->second.masks |= vnode::event_mask(event);
+      offset += sizeof(event) + event.len;
+    }
+    pending -= static_cast<int>(size);
+  } while (pending > 0);
+  for (auto& entry : g_vnode_watches) {
+    VnodeWatch& watch = entry.second;
+    if (!watch.masks) continue;
+    for (int i : watch.knotes) {
+      Knote& k = g_knotes[i];
+      uint32_t changes = vnode::changes(static_cast<int>(k.kev.ident), k.vnode_state, watch.masks);
+      k.vnode_pending |= changes & k.kev.fflags;
+      if (k.vnode_pending) activate(i);
+    }
+    watch.masks = 0;
+  }
+}
+
+// Reserve the receiver above ordinary guest fds, including when close/dup2
+// moves it. The old fd remains open until the caller completes that syscall.
+int install_vnode_receiver(int source) {
+  int fd = fcntl(source, F_DUPFD_CLOEXEC, kEdgeFdMin);
+  if (fd < 0) return d::err(errno);
+  epoll_event ev{};
+  ev.data.u64 = kVnodeEvent;
+  ev.events = EPOLLIN;
+  if (epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev) < 0) {
+    int err = d::err(errno);
+    close(fd);
+    return err;
+  }
+  if (g_vnode_fd >= 0) epoll_ctl(g_epoll, EPOLL_CTL_DEL, g_vnode_fd, nullptr);
+  g_vnode_fd = fd;
+  return 0;
+}
+
+void close_vnode_receiver(bool detach) {
+  if (g_vnode_fd < 0) return;
+  if (detach) epoll_ctl(g_epoll, EPOLL_CTL_DEL, g_vnode_fd, nullptr);
+  close(g_vnode_fd);
+  g_vnode_fd = -1;
+}
+
+int watch_vnode(int i) {
+  Knote& k = g_knotes[i];
+  int source = static_cast<int>(k.kev.ident);
+  if (fcntl(source, F_GETFD) < 0) return d::err(errno);
+  // Deliver records queued for an existing watch before another knote joins it.
+  harvest_vnodes(true);
+  Hold eh(g_edge_lock);
+  if (g_vnode_fd < 0) {
+    int receiver = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    if (receiver < 0) return d::err(errno);
+    int err = install_vnode_receiver(receiver);
+    close(receiver);
+    if (err) return err;
+  }
+  int watch = vnode::attach(source, g_vnode_fd, k.vnode_state);
+  if (watch < 0) {
+    int err = d::err(errno);
+    if (g_vnode_watches.empty()) close_vnode_receiver(true);
+    return err;
+  }
+  g_vnode_watches[watch].knotes.push_back(i);
+  k.vnode_watch = watch;
+  mark_tracked_fd(source);
+  return 0;
+}
+
+void unwatch_vnode(int i) {
+  Hold eh(g_edge_lock);
+  Knote& k = g_knotes[i];
+  auto watch = g_vnode_watches.find(k.vnode_watch);
+  std::erase(watch->second.knotes, i);
+  if (watch->second.knotes.empty()) {
+    inotify_rm_watch(g_vnode_fd, watch->first);
+    g_vnode_watches.erase(watch);
+  }
+  k.vnode_watch = -1;
+  if (g_vnode_watches.empty()) close_vnode_receiver(true);
+}
 
 void* epoll_main(void*) {
   epoll_event evs[64];
@@ -685,6 +794,10 @@ void* epoll_main(void*) {
         temp_unlock();
         trap::necp_route_event();
         g_lock.lock();
+        continue;
+      }
+      if (evs[i].data.u64 == kVnodeEvent) {
+        harvest_vnodes();
         continue;
       }
       int fd = evs[i].data.fd;
@@ -1160,6 +1273,7 @@ int find(int kq, uint64_t ident, int16_t filter, uint64_t udata, bool udata_spec
 void drop(int i) {
   Knote& k = g_knotes[i];
   if (k.edge_fd >= 0) unwatch_edge(k);
+  if (k.vnode_watch >= 0) unwatch_vnode(i);
   // Out of service before g_lock is dropped below: no collector may produce it then.
   k.enabled = false;
   k.active = false;
@@ -1353,6 +1467,11 @@ int apply(int kq, const Kev& c) {
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
         if (is_sock_connecting(static_cast<int>(c.ident))) epoll_arm(i);
         break;
+      case EVFILT_VNODE: {
+        int err = c.ident > INT_MAX ? d::EBADF_ : watch_vnode(i);
+        if (err) detach_knote(i);
+        return err;
+      }
       case EVFILT_SIGNAL:
         // XNU (filt_sigattach): the ident is the signal number, EV_CLEAR is set by the kernel
         // and the registration's data is ignored. The count lives in the shared process entry
@@ -1398,11 +1517,18 @@ int apply(int kq, const Kev& c) {
   }
   // Modify an existing knote.
   Knote& k = g_knotes[i];
+  // Updates replace vnode interest even without EV_ADD. Queued notes keep
+  // their original flags. Disabled notes accumulate only the new interest.
+  if (c.filter == EVFILT_VNODE) {
+    harvest_vnodes(true);
+    k.kev.fflags = c.fflags;
+  }
   // XNU samples readiness again on an explicit enable or re-add, even
   // after EV_CLEAR consumed the last edge. Re-poll only this filter's
   // duplicate and retire any event already in flight under the old token.
   bool recheck = (c.flags & EV_ENABLE) || (k.enabled && (c.flags & EV_ADD));
-  if (recheck && !(c.flags & EV_DISABLE) && k.edge_fd >= 0 && k.watch_key && !k.active) {
+  if (k.kev.filter != EVFILT_VNODE && recheck && !(c.flags & EV_DISABLE) &&
+      k.edge_fd >= 0 && k.watch_key && !k.active) {
     if (int err = arm_edge(i, k.edge_fd, EPOLL_CTL_MOD)) return err;
   }
   if (!(k.kev.flags & EV_UDATA_SPECIFIC)) k.kev.udata = c.udata;
@@ -1410,7 +1536,8 @@ int apply(int kq, const Kev& c) {
     // XNU keeps the original delivery mode on a descriptor re-add (kqrearm).
     // Keep its epoll registration too, including an EV_CLEAR private duplicate.
     uint16_t keep = c.filter == EVFILT_USER ? EV_CLEAR : 0;
-    if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE) keep = EV_CLEAR | EV_ONESHOT | EV_DISPATCH;
+    if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_VNODE)
+      keep = EV_CLEAR | EV_ONESHOT | EV_DISPATCH;
     k.kev.flags = static_cast<uint16_t>((k.kev.flags & (EV_EOF | keep)) | (c.flags & ~keep));
     if (c.filter == EVFILT_SOCK && k.kev.fflags != c.fflags) {
       // Re-enabling the same watch does not replay a FIN. Subscribing anew to
@@ -1520,6 +1647,14 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
   out->flags = static_cast<uint16_t>(k.kev.flags & (EV_EOF | EV_ONESHOT | EV_CLEAR | EV_DISPATCH | EV_UDATA_SPECIFIC));
   out->data = 0;
   switch (k.kev.filter) {
+    case EVFILT_VNODE:
+      out->flags |= EV_ADD;
+      out->fflags = k.vnode_pending;
+      if (k.kev.flags & EV_CLEAR) {
+        k.vnode_pending = 0;
+        k.active = false;
+      }
+      break;
     case EVFILT_TIMER:
       out->data = k.fired;
       k.fired = 0;
@@ -1843,6 +1978,7 @@ void release_queue_fd(int fd) {
           k.dying = true;
           active_list_remove(i);
           if (k.edge_fd >= 0) unwatch_edge(k);
+          if (k.vnode_watch >= 0) unwatch_vnode(i);
           if (k.in_epoll) {
             k.in_epoll = false;
             update_epoll(static_cast<int>(k.kev.ident));
@@ -2376,7 +2512,10 @@ int fd_closed(int fd) {
   KevHold h;
   // A guest close or dup2 can target the private duplicate. Move the watch
   // while fd is still occupied, then leave fd itself to the caller.
-  if (fd >= kEdgeFdMin) {
+  if (fd == g_vnode_fd) {
+    Hold eh(g_edge_lock);
+    if (int err = install_vnode_receiver(fd)) return err;
+  } else if (fd >= kEdgeFdMin) {
     for (int i = 0; i < g_knote_end; ++i) {
       auto& k = g_knotes[i];
       if (!k.used || k.edge_fd != fd) continue;
@@ -2390,7 +2529,8 @@ int fd_closed(int fd) {
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
     if (!k.used || k.dying || k.kev.ident != uint64_t(fd)) continue;
-    if (k.kev.filter != EVFILT_READ && k.kev.filter != EVFILT_WRITE && k.kev.filter != EVFILT_SOCK) continue;
+    if (k.kev.filter != EVFILT_READ && k.kev.filter != EVFILT_WRITE && k.kev.filter != EVFILT_SOCK &&
+        k.kev.filter != EVFILT_VNODE) continue;
     if (k.busy) {
       k.enabled = false;
       k.active = false;
@@ -2438,6 +2578,11 @@ static void reset_queues(bool exec) {
       if (k.in_epoll) epoll_ctl(g_epoll, EPOLL_CTL_DEL, static_cast<int>(k.kev.ident), nullptr);
       if (k.edge_fd >= 0) unwatch_edge(k);
     }
+  }
+  {
+    Hold eh(g_edge_lock);
+    close_vnode_receiver(exec);
+    g_vnode_watches.clear();
   }
   for (int i = 0; i < g_edge_fd_count; ++i) close(g_edge_fds[i]);
   g_edge_fd_count = 0;
@@ -2572,7 +2717,7 @@ trap::Sys kqueue_create() {
 bool is_internal_fd(int fd) {
   if (fd < 0) return false;
   KevHold h;
-  if (fd == g_epoll) return true;
+  if (fd == g_epoll || fd == g_vnode_fd) return true;
   if (fd >= kEdgeFdMin) {
     for (int i = 0; i < g_knote_end; ++i)
       if (g_knotes[i].used && g_knotes[i].edge_fd == fd) return true;
