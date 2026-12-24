@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Tue, 22 Dec 2026 08:54:14 +0800
+Subject: [PATCH] Runtime: accept the SPIR-V diagnostic directory at device
+ creation
+
+Keep compilation independent of process environment and remove the obsolete device diagnostic exception from the one_path allowlist. Leave failed-pipeline descriptions unconditional.
+
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs         | 8 +++++++-
+ crates/metal2vulkan-runtime/src/render.rs         | 9 ++++-----
+ crates/metal2vulkan-runtime/src/tests/one_path.rs | 4 ----
+ 3 files changed, 11 insertions(+), 10 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 3a0dfba681b79d9ac3b9e805ade2cb49cf8be871..c61e6560218a80c8123c98dee99e066e2fcc652a 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -252,6 +252,8 @@ type FormatFeatures = (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2);
+ /// The device itself: what the runtime's threads, every block and every object a command buffer
+ /// keeps hold.
+ pub(crate) struct Core {
++    /// Consumer-supplied diagnostic sink, fixed for this device's lifetime.
++    pub(crate) render_dump_dir: Option<PathBuf>,
+     pub(crate) instance: Instance,
+     pub(crate) physical: vk::PhysicalDevice,
+     pub(crate) device: ash::Device,
+@@ -840,6 +842,9 @@ pub struct DeviceOptions {
+     ///
+     /// [`Metrics::translations_loaded`]: crate::Metrics::translations_loaded
+     pub pipeline_cache_dir: Option<PathBuf>,
++    /// Optional directory for diagnostic render SPIR-V dumps. The caller
++    /// owns the directory. This never changes translation or compilation.
++    pub render_dump_dir: Option<PathBuf>,
+     /// The most bytes the lowerings in [`pipeline_cache_dir`](Self::pipeline_cache_dir) take;
+     /// `None` is 128 MiB. The pipeline cache's file, at most 256 MiB per kind of device, is beside
+     /// them. Half of the cap is what the directory is sure to keep: a lowering stays for at least
+@@ -1517,7 +1522,7 @@ impl Device {
+             .contains(&DriverBug::InputAttachmentReads);
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         let separate_input_stores = separate_input_stores || options.separate_input_stores;
+-        if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
++        if options.render_dump_dir.is_some() {
+             eprintln!(
+                 "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} adreno_two_subpasses={} driver_bugs={} ({:?})",
+                 driver_id,
+@@ -1537,6 +1542,7 @@ impl Device {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         let drawless_resolve = drawless_resolve || options.drawless_resolve;
+         let core = Arc::new(Core {
++            render_dump_dir: options.render_dump_dir,
+             instance,
+             physical: raw,
+             device,
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 2755daa7224e2b17183a01ff06dc3094e5fa8c95..97646160c75c5d1e148744bc46f42cb917593fc0 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -4272,7 +4272,7 @@ impl RenderCompiled {
+             ),
+         });
+         // What the driver is asked to compile, said where it fails, or for every pipeline where
+-        // the modules' words are kept (`M2V_DUMP_SPIRV`, a directory).
++        // the consumer requested the modules' words.
+         let described = || {
+             use ash::vk::Handle as _;
+             let modules: Vec<String> = (stages.iter())
+@@ -4288,8 +4288,7 @@ impl RenderCompiled {
+                 pass.is_some(),
+             )
+         };
+-        let kept = std::env::var_os("M2V_DUMP_SPIRV").is_some();
+-        if kept {
++        if core.render_dump_dir.is_some() {
+             eprintln!("metal2vulkan: pipeline: {}", described());
+         }
+         let made = if subset.is_empty() {
+@@ -4374,11 +4373,11 @@ fn stage_module(
+     let module = unsafe { core.device.create_shader_module(&info, None) }
+         .map_err(Error::vulkan("vkCreateShaderModule"))?;
+     // The module's words, by its handle, where a directory is named to keep them in.
+-    if let Some(dir) = std::env::var_os("M2V_DUMP_SPIRV") {
++    if let Some(dir) = &core.render_dump_dir {
+         use ash::vk::Handle as _;
+         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+         let name = format!("{:x}.spv", module.as_raw());
+-        let _ = std::fs::write(std::path::Path::new(&dir).join(name), bytes);
++        let _ = std::fs::write(dir.join(name), bytes);
+     }
+     Ok(Module {
+         module,
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 19f3de36c7e98a5a9926e50357e86a3e6e440621..5214cd5c5d1a8d6f44e25e0cc0b96e4e82407529 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -99,10 +99,6 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/device.rs",
+         "properties.properties.device_type,",
+     ),
+-    (
+-        "metal2vulkan-runtime/src/device.rs",
+-        "if std::env::var_os(\"M2V_DUMP_SPIRV\").is_some() {",
+-    ),
+     (
+         "metal2vulkan-runtime/src/device.rs",
+         "let driver_version = properties.properties.driver_version;",

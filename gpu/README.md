@@ -909,11 +909,11 @@ compiles by itself (`cargo check` of metal2vulkan's translator and runtime and o
 Vulkan and graphics crates, on a Linux host). The `GPU patches` workflow runs it where the
 patches, the pins or these scripts change.
 
-The runtime's `one_path` source check also runs under `cargo test`. In this series
-it reports the existing Qualcomm and ARM driver checks and the `M2V_DUMP_SPIRV`
-diagnostic in pipeline creation. Upstream requires a single path selected by
-Vulkan capabilities. Keep the driver workarounds separate from changes submitted
-upstream. The device-specific reasons are recorded in [GPU notes](../docs/gpu/README.md).
+The runtime's `one_path` source check also runs under `cargo test`. Select paths
+by Vulkan capabilities and record driver exceptions in the runtime's driver bug
+table. The host reads `M2V_DUMP_SPIRV` when building device options, so pipeline
+creation needs no environment lookup. See [GPU notes](../docs/gpu/README.md)
+for the device-specific reasons.
 
 ## Licenses
 
