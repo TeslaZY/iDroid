@@ -1,0 +1,203 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Thu, 24 Dec 2026 05:06:47 +0800
+Subject: [PATCH] Runtime: allow default layout for guarded 4K BGRA cache
+ parents
+
+Reuse the existing shadow layout and allocation retry policy for ordinary pooled private 4K view parents with the exact sampled, transfer and attachment usages tested on the separate BGRA load path. Retain all copies, seed draws and barriers. Heap and external memory contracts are unchanged.
+
+With the clipped preload change on M367FC, four 13 s drags presented 3111 frames with 8 gaps over 25 ms. The previous shadow-only control had 2974 frames with 142 such gaps. Both drag windows ran on a 60 Hz panel timeline.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 114 ++++++++++++++++-----
+ 1 file changed, 87 insertions(+), 27 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index e8c64369946d86374ec75923d9ef0a3167f028ec..c369801c6d4990e778aadde153b1aef2330c08d1 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1263,7 +1263,7 @@ const SHADOW_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+ 
+ // The cached surface's snapshot is never loaded as an attachment. Full draws
+ // replace it with DONT_CARE + STORE, and partial copies remain transfers.
+-// Keep the workaround on the original surface and all untested shapes.
++// Decide the policy of the original surface independently below.
+ fn snapshot_compression(
+     usage: vk::ImageUsageFlags,
+     format: vk::Format,
+@@ -1276,6 +1276,45 @@ fn snapshot_compression(
+         && storage == StorageMode::Private
+ }
+ 
++// The cache parent also carries transfer-source and input-attachment usage.
++// Limit this exception to the tested 4K layout. In particular, a storage image
++// can be modified outside the render pass protected by stage_preload.
++fn cached_color_compression(
++    usage: vk::ImageUsageFlags,
++    format: vk::Format,
++    extent: [u32; 3],
++    storage: StorageMode,
++) -> bool {
++    let extra = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::INPUT_ATTACHMENT;
++    usage.contains(extra) && snapshot_compression(usage & !extra, format, extent, storage)
++}
++
++#[test]
++fn cached_color_requires_the_complete_tested_usage() {
++    let usage = SHADOW_USAGE
++        | vk::ImageUsageFlags::COLOR_ATTACHMENT
++        | vk::ImageUsageFlags::INPUT_ATTACHMENT
++        | vk::ImageUsageFlags::TRANSFER_SRC;
++    let test = |flags| {
++        cached_color_compression(
++            flags,
++            vk::Format::B8G8R8A8_UNORM,
++            [3840, 2160, 1],
++            StorageMode::Private,
++        )
++    };
++    assert!(test(usage));
++    assert!(!test(usage | vk::ImageUsageFlags::STORAGE));
++    assert!(!test(usage & !vk::ImageUsageFlags::INPUT_ATTACHMENT));
++    assert!(!test(usage & !vk::ImageUsageFlags::TRANSFER_SRC));
++    assert!(!cached_color_compression(
++        usage,
++        vk::Format::B8G8R8A8_UNORM,
++        [3840, 2160, 1],
++        StorageMode::Shared
++    ));
++}
++
+ #[test]
+ fn only_the_tested_private_renderable_snapshot_can_use_default_compression() {
+     let usage = SHADOW_USAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+@@ -1993,27 +2032,19 @@ impl Image {
+         }
+         let core = &self.core;
+         let (d, shape, plan) = &shadowing.made;
+-        // SAFETY: the device is live, and the texture's plan checked the shadow's usage against
+-        // its image format query for the shape (`plan`).
+         let default_compression = core.separate_bgra_load
+             && core.avoid_optimal_color_afbc_via_ext
+-            && snapshot_compression(plan.usage, plan.image_format(), shape.extent, d.storage_mode);
+-        // SAFETY: same shape, format, usage and pooled binding as the uncompressed shadow.
+-        let result = unsafe {
+-            make_image(core, d, shape, plan, Bind::Pooled, default_compression)
+-        };
+-        let (image, backing, bytes, usage, _, _) = match result {
+-            Err(Unmade::Failed(Error::Vulkan {
+-                result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_FORMAT_NOT_SUPPORTED,
+-                ..
+-            })) if default_compression => {
+-                // SAFETY: the unsuccessful attempt released its objects. A compressed layout
+-                // may need extra metadata space. Retry the original allocation policy once.
+-                unsafe { make(core, d, shape, plan, Bind::Pooled) }
+-            }
+-            other => other,
+-        }
+-        .map_err(|unmade| unmade.error(d))?;
++            && snapshot_compression(
++                plan.usage,
++                plan.image_format(),
++                shape.extent,
++                d.storage_mode,
++            );
++        // SAFETY: the device is live, and the texture's plan checked the shadow's usage against
++        // its image format query for the shape (`plan`).
++        let (image, backing, bytes, usage, _, _) =
++            unsafe { make_image(core, d, shape, plan, Bind::Pooled, default_compression) }
++                .map_err(|unmade| unmade.error(d))?;
+         core.counters.rise(Gauge::Shadows);
+         core.counters.rise_by(Gauge::ShadowBytes, bytes);
+         let made = Arc::new(Image {
+@@ -3319,10 +3350,29 @@ impl Device {
+                 Err(error) => Err(error),
+             },
+             None => fit_linear(&mut plan, bind, |plan, bind| {
++                // Only ordinary, pooled cache parents with a separate shadow.
++                // Heap sizing and every external memory contract stay unchanged.
++                let default_compression = core.separate_bgra_load
++                    && core.avoid_optimal_color_afbc_via_ext
++                    && placed
++                    && matches!(reach, Reach::Views)
++                    && matches!(bind, Bind::Pooled)
++                    && plan.attachment_reads
++                    && !core.feedback_loop
++                    && d.texture_type == TextureType::Type2D
++                    && d.mipmap_level_count == 1
++                    && d.array_length == 1
++                    && plan.samples == vk::SampleCountFlags::TYPE_1
++                    && cached_color_compression(
++                        plan.usage,
++                        plan.image_format(),
++                        shape.extent,
++                        d.storage_mode,
++                    );
+                 // SAFETY: the device is live, and `plan` was checked against its image format query
+                 // (a retry's without the usages its query was asked with first); a heap's or a
+                 // buffer's block is the device's, and the texture holds it.
+-                unsafe { make(core, &d, &shape, plan, bind) }
++                unsafe { make_image(core, &d, &shape, plan, bind, default_compression) }
+             }),
+         };
+         // Where the device's linear image does not take the texture's layout, an image of its own
+@@ -6391,17 +6441,17 @@ unsafe fn make(
+ }
+ 
+ // # Safety
+-// As for make. Only a renderable snapshot owned by Image::shadow may opt in.
++// As for make. Only a pooled cached colour target or its snapshot may opt in.
+ unsafe fn make_image(
+     core: &Core,
+     d: &TextureDescriptor,
+     shape: &Shape,
+     plan: &Plan,
+     bind: Bind,
+-    default_shadow_compression: bool,
++    default_compression: bool,
+ ) -> Result<Objects, Unmade> {
+     let mut made = Made {
+-        default_shadow_compression,
++        default_compression,
+         ..Made::default()
+     };
+     // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
+@@ -6410,7 +6460,17 @@ unsafe fn make_image(
+         // SAFETY: nothing else holds what was made: no descriptor and no command names it.
+         unsafe { made.destroy(core) };
+     }
+-    objects
++    match objects {
++        Err(Unmade::Failed(Error::Vulkan {
++            result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_FORMAT_NOT_SUPPORTED,
++            ..
++        })) if default_compression => {
++            // SAFETY: the failed attempt released its objects above. A default layout
++            // may need extra metadata. Retry once with compression disabled.
++            unsafe { make(core, d, shape, plan, bind) }
++        }
++        other => other,
++    }
+ }
+ 
+ /// Whether a texture of `d` and `plan` that holds a second plane ([`Plan::second_of`]) and that
+@@ -7498,7 +7558,7 @@ fn heap_place(
+ /// What [`make`] has made so far.
+ #[derive(Default)]
+ struct Made {
+-    default_shadow_compression: bool,
++    default_compression: bool,
+     image: Option<vk::Image>,
+     backing: Option<Backing>,
+     views: Vec<vk::ImageView>,
+@@ -7522,7 +7582,7 @@ impl Made {
+             vk::ImageCompressionControlEXT::default().flags(vk::ImageCompressionFlagsEXT::DISABLED);
+         let mut info = image_info(d, shape, plan, &mut list);
+         if core.avoid_optimal_color_afbc
+-            && !self.default_shadow_compression
++            && !self.default_compression
+             && matches!(bind, Bind::Pooled | Bind::Heap { .. })
+             && info.tiling == vk::ImageTiling::OPTIMAL
+             && info.image_type == vk::ImageType::TYPE_2D
