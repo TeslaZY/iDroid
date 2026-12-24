@@ -33,6 +33,6 @@
 
 ## 旧包和当前代码
 
-[早期 4K／60 Hz 基线](xring-o3-4k60-baseline.md)以归档 APK 为准。归档内核与 pace1 产物的哈希一致，保留的内核源码对应 `1b5a7c5f` 加 `308098a6` 的交换节奏改动。该记录与本页的内屏原生 HiDPI 测试采用不同渲染尺寸。
+早期 4K／60 Hz 基线以归档 APK 为准。归档内核与 pace1 产物的哈希一致，保留的内核源码对应 `1b5a7c5f` 加 `308098a6` 的交换节奏改动。该记录与本页的内屏原生 HiDPI 测试采用不同渲染尺寸。
 
 [完整实验记录与复核步骤](https://github.com/TeslaZY/iDroid/blob/b42cdd24d52744f4c301fa65b3376212b43ba637/docs/gpu/xring-o3-60fps-regression.md)
