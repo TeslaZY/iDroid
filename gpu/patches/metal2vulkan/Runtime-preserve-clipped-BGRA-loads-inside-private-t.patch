@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Thu, 24 Dec 2026 05:06:47 +0800
+Subject: [PATCH] Runtime: preserve clipped BGRA loads inside private targets
+
+A narrowed framebuffer can occupy only part of the backing image. On the separate-load path, snapshot the aligned region at its actual offset and seed it before blending. Reserve the full snapshot draw for coverage of the entire backing. Exclude heaps, aliases and views of other levels.
+
+M367FC traces showed 383x82 damage rounded to 384x96 with an inverted patch of matching size in separate screen captures. This is a preservation measure, not attribution of the corrupting instruction.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../src/render_encoder.rs                     | 51 ++++++++++++++++---
+ 1 file changed, 45 insertions(+), 6 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 545aca43a857ee7e1b2d5dae207a222965a15cd1..c5833f357fe4a6489d90304650ce8358250abc5d 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2382,6 +2382,28 @@ fn full_snapshot(area: vk::Rect2D, reach: [u32; 2]) -> bool {
+     area.offset == vk::Offset2D::default() && [area.extent.width, area.extent.height] == reach
+ }
+ 
++// An atlas pass can name a smaller framebuffer than the backing image.
++// Only extend the workaround to narrowed draws, never a whole framebuffer.
++fn clipped_update(area: vk::Rect2D, reach: [u32; 2], extent: [u32; 2]) -> bool {
++    reach != extent && reach[0] <= extent[0] && reach[1] <= extent[1] && !full_snapshot(area, reach)
++}
++
++#[test]
++fn clipped_update_is_relative_to_the_framebuffer() {
++    let area = vk::Rect2D::default().extent(vk::Extent2D {
++        width: 384,
++        height: 96,
++    });
++    let reach = [1056, 960];
++    let larger = [2048, 1024];
++    assert!(clipped_update(area, reach, larger));
++    assert!(!clipped_update(area, reach, reach));
++    assert!(!clipped_update(area, reach, [1024, 1024]));
++    assert!(!clipped_update(area, [384, 96], larger));
++    // Alignment can cover the framebuffer without covering the backing image.
++    assert!(!full_snapshot(area, larger));
++}
++
+ /// Renders `attachments` over `[0, extent)`, a clear alone or a fullscreen draw
+ /// with its parameter block (plane conversion or BGRA snapshot). The draw leaves the
+ /// graphics pipeline bound, so the encoder's next draw binds its own, and its vertex strides
+@@ -8555,7 +8577,6 @@ impl RenderCommandEncoder {
+         let a = &t.attachment;
+         if a.level != 0
+             || a.layer != 0
+-            || a.extent != pass.reach
+             || a.format != vk::Format::B8G8R8A8_UNORM
+             || t.load != vk::AttachmentLoadOp::LOAD
+             || t.store != vk::AttachmentStoreOp::STORE
+@@ -8570,10 +8591,28 @@ impl RenderCommandEncoder {
+         }
+         // A copied surface uses a Shared buffer. The device cache uses a
+         // Private image with a separate view for each guest texture instead.
+-        let eligible = match tex.descriptor().storage_mode {
+-            crate::StorageMode::Shared => tex.copied_over().is_some(),
+-            crate::StorageMode::Private => tex.surface_view(),
+-            _ => false,
++        let eligible = if a.extent == pass.reach {
++            match tex.descriptor().storage_mode {
++                crate::StorageMode::Shared => tex.copied_over().is_some(),
++                crate::StorageMode::Private => tex.surface_view(),
++                _ => false,
++            }
++        } else {
++            // Damage inside a private scratch image still loads untouched tile
++            // contents. Copy the aligned rectangle at its absolute offset.
++            let d = tex.descriptor();
++            clipped_update(pass.render_area, pass.reach, a.extent)
++                && d.storage_mode == crate::StorageMode::Private
++                && d.mipmap_level_count == 1
++                && d.array_length == 1
++                && tex.base() == [0, 0]
++                && tex.shadow_base_extent() == a.extent
++                && tex.has_sampled_element()
++                && tex.shadow_format() == Some(a.format)
++                && TextureObject::object(tex).heap_block().is_none()
++                && TextureObject::object(tex).placement().is_none()
++                && tex.copied_over().is_none()
++                && tex.managed_over().is_none()
+         };
+         if !eligible {
+             return Ok(None);
+@@ -8596,7 +8635,7 @@ impl RenderCommandEncoder {
+         // On this driver a full-surface transfer is slower than sampling the
+         // same texels into the shadow. Preserve the copy for partial areas
+         // and for textures that lack either a source slot or a renderable view.
+-        let target = if full_snapshot(area, pass.reach) {
++        let target = if full_snapshot(area, a.extent) {
+             tex.shadow_color_view()
+         } else {
+             None

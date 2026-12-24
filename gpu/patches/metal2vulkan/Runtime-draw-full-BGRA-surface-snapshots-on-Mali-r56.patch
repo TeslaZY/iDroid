@@ -1,0 +1,337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Wed, 23 Dec 2026 17:55:16 +0800
+Subject: [PATCH] Runtime: draw full BGRA surface snapshots on Mali r56p0
+
+The M367FC compositor repeatedly snapshots a 4K target while drawing blurred backdrops. Sampling the source at home into its existing shadow costs less than the full transfer on this driver. Retain the separate seed draw since blending in place corrupts window edges. Keep transfers for partial snapshots, shared buffers and unsupported views.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/own.rs        | 11 ++-
+ .../src/render_encoder.rs                     | 94 ++++++++++++++++---
+ .../src/tests/pass_barriers.rs                |  3 +-
+ crates/metal2vulkan-runtime/src/texture.rs    | 66 ++++++++++++-
+ 4 files changed, 155 insertions(+), 19 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/own.rs b/crates/metal2vulkan-runtime/src/own.rs
+index 2d356eaaca78cffa41128914ac5679a39ce6c3b1..9e03252395e9ad536c734e88c0a48569336258e9 100644
+--- a/crates/metal2vulkan-runtime/src/own.rs
++++ b/crates/metal2vulkan-runtime/src/own.rs
+@@ -109,6 +109,7 @@ enum ColorDraw {
+     Planes(YCbCrDraw),
+     // All eligible passes have the same compatible subpass on the device.
+     BgraLoad,
++    BgraSnapshot,
+ }
+ 
+ /// A device's own kernels and draws made so far: each with its modules and its pipeline.
+@@ -509,6 +510,10 @@ impl OwnKernels {
+         self.color_draw(core, ColorDraw::BgraLoad, Some(pass))
+     }
+ 
++    pub(crate) fn bgra_snapshot(&self, core: &Core) -> Result<vk::Pipeline, Error> {
++        self.color_draw(core, ColorDraw::BgraSnapshot, None)
++    }
++
+     fn color_draw(
+         &self,
+         core: &Core,
+@@ -522,7 +527,9 @@ impl OwnKernels {
+         let profile = core.translator.profile();
+         let words = match draw {
+             ColorDraw::Planes(kind) => own_ycbcr_draw(kind, profile),
+-            ColorDraw::BgraLoad => metal2vulkan::pipeline::own_color_load(profile),
++            ColorDraw::BgraLoad | ColorDraw::BgraSnapshot => {
++                metal2vulkan::pipeline::own_color_load(profile)
++            }
+         }
+         .map_err(Error::translation)?;
+         let vertex = module(core, &words.vertex)?;
+@@ -562,6 +569,7 @@ impl OwnKernels {
+             .color_write_mask(vk::ColorComponentFlags::RGBA);
+         let blends_store = [att_blend, att_blend];
+         let blends_load = [att_blend];
++        let bgra = [vk::Format::B8G8R8A8_UNORM];
+         let formats_store = [vk::Format::R8_UNORM, vk::Format::R8G8_UNORM];
+         let formats_load = [vk::Format::R16G16B16A16_SFLOAT];
+         let formats_luma = [vk::Format::R8_UNORM];
+@@ -571,6 +579,7 @@ impl OwnKernels {
+             &[vk::Format],
+             vk::PipelineLayout,
+         ) = match draw {
++            ColorDraw::BgraSnapshot => (&blends_load, &bgra, core.layout),
+             ColorDraw::BgraLoad => (&blends_load, &[], core.layout),
+             ColorDraw::Planes(draw) => match draw {
+                 YCbCrDraw::StoreRgb84442p => (&blends_store, &formats_store, core.layout),
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index bc7643d7aa6de2d625ae039899f6548cfb8e81b8..545aca43a857ee7e1b2d5dae207a222965a15cd1 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2287,7 +2287,7 @@ fn begin(
+             // renders it in, the planes at home, set 2 bound for a load. The reach fits the
+             // image and the barrier orders the writes before the main rendering.
+             unsafe {
+-                record_ycbcr_rendering(core, building, command, draw, &[image], y.reach);
++                record_color_rendering(core, building, command, draw, &[image], y.reach);
+                 device.cmd_pipeline_barrier2(
+                     command,
+                     &vk::DependencyInfo::default().memory_barriers(&written),
+@@ -2377,8 +2377,13 @@ unsafe fn loop_ends(core: &Core, building: &mut Building, command: vk::CommandBu
+     }
+ }
+ 
++/// The snapshot draw covers the attachment from the origin, with no clipping.
++fn full_snapshot(area: vk::Rect2D, reach: [u32; 2]) -> bool {
++    area.offset == vk::Offset2D::default() && [area.extent.width, area.extent.height] == reach
++}
++
+ /// Renders `attachments` over `[0, extent)`, a clear alone or a fullscreen draw
+-/// (`metal2vulkan::pipeline::YCbCrDraw`) with its parameter block. The draw leaves the
++/// with its parameter block (plane conversion or BGRA snapshot). The draw leaves the
+ /// graphics pipeline bound, so the encoder's next draw binds its own, and its vertex strides
+ /// forgotten.
+ ///
+@@ -2387,7 +2392,7 @@ unsafe fn loop_ends(core: &Core, building: &mut Building, command: vk::CommandBu
+ /// `command` records outside any rendering; each attachment is in the layout it names; the
+ /// elements the block names hold their images in the layouts their views were written with; set
+ /// 2 is bound where `pipeline` reads it.
+-unsafe fn record_ycbcr_rendering(
++unsafe fn record_color_rendering(
+     core: &Core,
+     building: &mut Building,
+     command: vk::CommandBuffer,
+@@ -8585,14 +8590,31 @@ impl RenderCommandEncoder {
+             .as_ref()
+             .expect("own inputs have a render pass");
+         let (p, area) = objects.bgra_load(pass)?;
+-        let block = self
+-            .building
+-            .as_mut()
+-            .expect("recording an encoder")
+-            .write_ring(&index.to_le_bytes())?;
++        let building = self.building.as_mut().expect("recording an encoder");
++        let block = building.write_ring(&index.to_le_bytes())?;
+         let core = &self.core;
+-        let src = core.home(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+-        let dst = core.home(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
++        // On this driver a full-surface transfer is slower than sampling the
++        // same texels into the shadow. Preserve the copy for partial areas
++        // and for textures that lack either a source slot or a renderable view.
++        let target = if full_snapshot(area, pass.reach) {
++            tex.shadow_color_view()
++        } else {
++            None
++        };
++        let paint = if let Some((view, element)) = target {
++            let pipeline = core.own.bgra_snapshot(core)?;
++            let args = building.write_ring(&element.to_le_bytes())?;
++            Some((view, pipeline, args))
++        } else {
++            None
++        };
++        let (src, dst) = match paint {
++            Some(_) => (a.home, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
++            None => (
++                core.home(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
++                core.home(vk::ImageLayout::TRANSFER_DST_OPTIMAL),
++            ),
++        };
+         let read = core.home(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+         let range = t.range();
+         let pre = [
+@@ -8625,14 +8647,33 @@ impl RenderCommandEncoder {
+         let dev = &core.device;
+         // SAFETY: the command is outside rendering. The kept texture owns its
+         // shadow. Both cover this level and layer and return to their layouts
+-        // before any draw reads them. The copied texels are identical, so
+-        // existing clean ranges in the shadow tracker stay valid.
++        // before the seed draw. The optional snapshot draw samples the source
++        // at home, writing all four channels of the distinct BGRA8 shadow
++        // through its identity view, without filtering, blending or sRGB.
++        // Existing clean ranges in the shadow tracker stay valid.
+         unsafe {
+             dev.cmd_pipeline_barrier2(
+                 self.command,
+                 &vk::DependencyInfo::default().image_memory_barriers(&pre),
+             );
+-            dev.cmd_copy_image(self.command, a.image, src, shadow, dst, &[copy]);
++            if let Some((view, pipeline, args)) = paint {
++                let color = vk::RenderingAttachmentInfo::default()
++                    .image_view(view)
++                    .image_layout(dst)
++                    .load_op(vk::AttachmentLoadOp::DONT_CARE)
++                    .store_op(vk::AttachmentStoreOp::STORE);
++                record_color_rendering(
++                    core,
++                    building,
++                    self.command,
++                    Some((pipeline, args)),
++                    &[color],
++                    pass.reach,
++                );
++            } else {
++                dev.cmd_copy_image(self.command, a.image, src, shadow, dst, &[copy]);
++                building.wrote_memory();
++            }
+             dev.cmd_pipeline_barrier2(
+                 self.command,
+                 &vk::DependencyInfo::default().image_memory_barriers(&post),
+@@ -9251,7 +9292,7 @@ impl RenderCommandEncoder {
+                         );
+                         building.count(Metric::OtherBarriers);
+                     }
+-                    record_ycbcr_rendering(
++                    record_color_rendering(
+                         core,
+                         &mut building,
+                         self.command,
+@@ -9260,7 +9301,7 @@ impl RenderCommandEncoder {
+                         y.reach,
+                     );
+                     if let Some(chroma) = y.chroma_store {
+-                        record_ycbcr_rendering(
++                        record_color_rendering(
+                             core,
+                             &mut building,
+                             self.command,
+@@ -10279,6 +10320,29 @@ pub(crate) fn shadow_clear_equivalent(
+ mod scissor_tests {
+     use super::scissor_cells;
+ 
++    #[test]
++    fn bgra_snapshot_draw_requires_the_entire_target() {
++        use ash::vk;
++        let extent = vk::Extent2D {
++            width: 3840,
++            height: 2160,
++        };
++        let full = vk::Rect2D::default().extent(extent);
++        let reach = [3840, 2160];
++        assert!(super::full_snapshot(full, reach));
++        for (x, y, width, height) in [
++            (0, 0, 3840, 2144),
++            (0, 0, 3776, 2160),
++            (0, 32, 3840, 2160),
++            (1568, 224, 352, 96),
++        ] {
++            let damage = vk::Rect2D::default()
++                .offset(vk::Offset2D { x, y })
++                .extent(vk::Extent2D { width, height });
++            assert!(!super::full_snapshot(damage, reach));
++        }
++    }
++
+     #[test]
+     fn a_scissor_covers_the_cells_of_all_its_pixels() {
+         for area @ [w, h] in [[1, 1], [3, 5], [8, 8], [9, 17]] {
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs b/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
+index 7c767d869168eb10d09da6c4f42e515ff9245d61..d195396a54abdff53c25518edf73ef33b3e2730e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
+@@ -122,11 +122,12 @@ const WRITES: &[(&str, &str, Ordered)] = &[
+     ("render_encoder.rs", "execution_counts", Ordered::Taken),
+     (
+         "render_encoder.rs",
+-        "record_ycbcr_rendering",
++        "record_color_rendering",
+         Ordered::Marked,
+     ),
+     ("render_encoder.rs", "resolve_loaded", Ordered::Marked),
+     ("render_encoder.rs", "shadow_copies", Ordered::Closed),
++    ("render_encoder.rs", "stage_preload", Ordered::Marked),
+     ("render_encoder.rs", "store_converted", Ordered::Marked),
+     ("visibility.rs", "write", Ordered::Marked),
+     // The pass's own rendering: each function that ends one is a row of `ENDS`.
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index ca3697c7cb7ea5c2ce0e174bd3672fb689f54000..78057d5812cb94bd9cf3926e815ac56f7f51f16c 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3328,8 +3328,34 @@ impl Device {
+         let attachment_reads =
+             plan.attachment_reads && (looped || !laid_over || plan.shadow_offered(core, &shape));
+         let shadowing = (attachment_reads && !looped).then(|| {
++            // Only the cached surface path needs renderable shadows. Keep
++            // transfer usage for narrowed passes and other attachment reads.
++            let mut snapshot = plan.shadow();
++            if core.separate_bgra_load
++                && placed
++                && matches!(reach, Reach::Views)
++                && plan.image_format() == vk::Format::B8G8R8A8_UNORM
++                && d.texture_type == TextureType::Type2D
++                && d.mipmap_level_count == 1
++                && d.array_length == 1
++                && d.storage_mode == StorageMode::Private
++            {
++                let usage = SHADOW_USAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT;
++                let q = snapshot.query(
++                    &shape,
++                    vk::ImageTiling::OPTIMAL,
++                    usage,
++                    snapshot.flags(&shape),
++                );
++                if core.image_format_properties(&q).is_some_and(|p| {
++                    p.sample_counts.contains(snapshot.samples)
++                        && size_within(shape.extent, shape.layers, &p).is_ok()
++                }) {
++                    snapshot.usage = usage;
++                }
++            }
+             Box::new(Shadowing {
+-                made: (d, shape, plan.shadow()),
++                made: (d, shape, snapshot),
+                 shadow: Mutex::new(None),
+             })
+         });
+@@ -10282,7 +10308,16 @@ pub(crate) trait TextureObject {
+         let mut view = lock(&at.view);
+         if view.is_none() {
+             let core = &self.object().core;
+-            let own = (self.object().views_usage).map(|_| vk::ImageUsageFlags::SAMPLED);
++            let own = if shadow_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
++                let flags = if self.shadow_color_eligible() {
++                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT
++                } else {
++                    vk::ImageUsageFlags::SAMPLED
++                };
++                Some(flags)
++            } else {
++                (self.object().views_usage).map(|_| vk::ImageUsageFlags::SAMPLED)
++            };
+             // SAFETY: the shadow is bound, of the image's format, levels and layers, which hold
+             // the sampled view's range, and of the sampled usage.
+             let made = unsafe {
+@@ -10306,6 +10341,33 @@ pub(crate) trait TextureObject {
+         Ok(Some(shadow))
+     }
+ 
++    /// Only an identity 2D view may double as the BGRA snapshot attachment.
++    fn shadow_color_eligible(&self) -> bool {
++        self.surface_view()
++            && self.object().format == vk::Format::B8G8R8A8_UNORM
++            && self.object().shadow.as_ref().is_some_and(|s| {
++                s.view_type == vk::ImageViewType::TYPE_2D
++                    && same_components(s.components, Default::default())
++            })
++    }
++
++    /// The attachment view made by shadow() and the original sampled image index.
++    fn shadow_color_view(&self) -> Option<(vk::ImageView, u32)> {
++        let shadow = self.object().imaged().shadowing.as_ref()?;
++        if !shadow.made.2.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
++            || !self.shadow_color_eligible()
++        {
++            return None;
++        }
++        // This path excludes swizzles. The source is the texture's own
++        // sampled element, never a second element from the fetch tail.
++        if !self.has_sampled_element() {
++            return None;
++        }
++        let view = (*lock(&self.object().shadow.as_ref()?.view))?;
++        Some((view, self.object().index?.0))
++    }
++
+     /// The format its image's shadow is made in, the image's; `None` for an image of no shadow.
+     fn shadow_format(&self) -> Option<vk::Format> {
+         self.object()
