@@ -119,6 +119,26 @@ public class TransportReplay {
         p.address.address=InetAddress.getByName(ip);
         p.setDnsServers(Collections.singletonList(InetAddress.getByName(dns))); return p;
     }
+    static void expectLink(int flags, String address, String dns) throws Exception {
+        expect(flags);
+        byte[] route = Files.readAllBytes(home.resolve("network-v4"));
+        byte[] actualAddress = java.util.Arrays.copyOfRange(route, 0, 4);
+        if (!InetAddress.getByAddress(actualAddress).getHostAddress().equals(address))
+            throw new AssertionError("published the wrong default address");
+        String actualDns = new String(Files.readAllBytes(home.resolve("network-dns")), "UTF-8");
+        if (!actualDns.equals(dns + "\n"))
+            throw new AssertionError("published the wrong default DNS");
+    }
+    static void expectNoLink() throws Exception {
+        expect();
+        if (Files.size(home.resolve("network-dns")) != 0)
+            throw new AssertionError("published stale default DNS");
+    }
+    static void select(ConnectivityManager cm, Network network) {
+        cm.active = network;
+        cm.primary.onAvailable(network);
+        cm.primary.onLinkPropertiesChanged(network, cm.links.get(network));
+    }
     public static void main(String[] args) throws Exception {
         home=Paths.get(args[0]); Context c=new Context(); ConnectivityManager cm=c.cm;
         Network a=new Network(); cm.active=a;
@@ -152,25 +172,52 @@ public class TransportReplay {
         // It is still published as defaultNetwork even without complete /0 coverage.
         vp.routes=java.util.Arrays.asList(new RouteInfo("0.0.0.0",1),new RouteInfo("128.0.0.0",2),
                 new RouteInfo("192.0.0.0",3));
-        cm.active=v; cm.primary.onAvailable(v); expect(0x0864);
-        cm.active=a; cm.primary.onAvailable(a); expect(0x0727);
+        select(cm,v); expect(0x0864);
+        select(cm,a); expect(0x0727);
         cm.vpn.onLost(v); expect(0x0727);
         // Leave genuinely different callback capabilities cached for a before
         // selecting another default. Reselecting a must query its new Wi-Fi value.
         cell.temporary=false; cm.primary.onCapabilitiesChanged(a,cell); expect(0x076d);
         Network next=new Network(); cm.active=next;
         cm.links.put(next,link("9","192.0.2.1","192.0.2.53")); cm.caps.put(next,wifi);
-        cm.primary.onAvailable(next); expect(0x0927);
+        select(cm,next); expect(0x0927);
         cm.caps.put(a,cell); cm.primary.onCapabilitiesChanged(a,cell); expect(0x0927);
         Network denied=new Network(); cm.active=denied;
         cm.links.put(denied,link("10","192.0.2.1","192.0.2.53"));
         int queries=cm.capabilityQueries;
-        cm.deny=true; cm.primary.onAvailable(denied); expect(0x0a01);
-        if (cm.capabilityQueries!=queries+1) throw new AssertionError("denial did not reach service");
+        cm.deny=true; select(cm,denied); expect(0x0a01);
+        if (cm.capabilityQueries==queries) throw new AssertionError("denial did not reach service");
         cm.deny=false; cm.primary.onCapabilitiesChanged(denied,wifi); expect(0x0a27);
         cm.active=a; cm.caps.put(a,wifi); queries=cm.capabilityQueries;
-        cm.primary.onAvailable(a); expect(0x0727);
-        if (cm.capabilityQueries!=queries+1) throw new AssertionError("reselection kept stale cache");
+        select(cm,a); expect(0x0727);
+        if (cm.capabilityQueries==queries) throw new AssertionError("reselection kept stale cache");
+        // The callback can carry new LinkProperties while the synchronous service
+        // reply still returns the old values. Use distinct addresses and resolvers
+        // to catch stale publication even after the transport flag changes.
+        Network ethernet = new Network();
+        NetworkCapabilities wiredCaps = new NetworkCapabilities(1 << 3);
+        cm.caps.put(ethernet, wiredCaps);
+        cm.links.put(ethernet, p);
+        cm.active = ethernet;
+        cm.primary.onAvailable(ethernet);
+        expectNoLink();
+        cm.primary.onCapabilitiesChanged(ethernet, wiredCaps);
+        expectNoLink();
+        cm.primary.onLinkPropertiesChanged(a, p);
+        expectNoLink();
+        LinkProperties wired = link("11", "198.51.100.4", "198.51.100.53");
+        cm.primary.onLinkPropertiesChanged(ethernet, wired);
+        expectLink(0x0b35, "198.51.100.4", "198.51.100.53");
+        cm.primary.onCapabilitiesChanged(ethernet, wiredCaps);
+        expectLink(0x0b35, "198.51.100.4", "198.51.100.53");
+        cm.active = a;
+        cm.primary.onLost(ethernet);
+        expectNoLink();
+        cm.primary.onAvailable(a);
+        expectNoLink();
+        cm.primary.onCapabilitiesChanged(a, wifi);
+        cm.primary.onLinkPropertiesChanged(a, p);
+        expectLink(0x0727, "192.0.2.1", "192.0.2.53");
         System.out.println("transport replay: "+count+" file-backed cases ok");
     }
 }

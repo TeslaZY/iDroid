@@ -225,6 +225,10 @@
     <string name="settings_cat_controls">Navigation and input</string>
     <string name="settings_cat_apps">Apps and files</string>
     <string name="settings_cat_hardware">Hardware and permissions</string>
+    <string name="settings_mac_host_wifi">Android Wi-Fi</string>
+    <string name="settings_mac_host_wifi_detail">Choose a network in Android Settings. macOS follows the tablet’s connection.</string>
+    <string name="settings_mac_host_bluetooth">Android Bluetooth</string>
+    <string name="settings_mac_host_bluetooth_detail">Pair headphones, keyboards and mice in Android Settings. macOS receives audio and input through Android.</string>
     <string name="settings_cat_support">Feedback and diagnostics</string>
     <string name="settings_cat_about">About and updates</string>
     <string name="settings_advanced">Advanced</string>

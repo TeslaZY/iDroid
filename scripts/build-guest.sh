@@ -18,6 +18,7 @@ for src in tests/guest/*.c tests/guest/*.m; do
   extra=
   case "$name" in
     bootfixes) extra="-lobjc" ;;
+    network) extra="-framework SystemConfiguration -Wno-deprecated-declarations" ;;
     motionattitude) extra="-framework UIKit -framework CoreMotion -framework CoreLocation" ;;
     surfaceport) extra="-framework CoreFoundation -framework IOSurface" ;;
     postersnapshot) extra="-framework UIKit -framework QuartzCore -framework CoreGraphics" ;;
