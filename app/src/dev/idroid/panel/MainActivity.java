@@ -1359,6 +1359,7 @@ public class MainActivity extends Activity {
             return;
         }
         resumed = true;
+        WifiLink.refreshScansInForeground();
         refreshPowerState();
         bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
         syncGuestDisplay();
@@ -1724,8 +1725,10 @@ public class MainActivity extends Activity {
         else if (request == LocationLink.REQUEST) {
             if (Device.current(this).ios())
                 LocationLink.start(this);
-            else if (Device.current(this) == Device.MAC)
+            else if (Device.current(this) == Device.MAC) {
                 WifiLink.refresh();
+                WifiLink.refreshScansInForeground();
+            }
         } else if (request == BluetoothPower.PERMISSION)
             bluetooth.permissionResult(results.length > 0);
         else if (request == BluetoothPairing.PERMISSION)
