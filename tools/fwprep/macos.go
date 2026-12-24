@@ -713,6 +713,8 @@ var macCoreDaemons = map[string]bool{
 // com.apple.suhelperd is kept on demand as well: softwareupdated asks it to create the
 // download folder of an update, and with the job cut every download (the Command Line
 // Tools that xcode-select and Homebrew install) fails as "could not be verified".
+// XProtectUpdateService fetches public rule updates via com.apple.cloudd.system.
+// Keep the system job on demand. The same-label user agent stays disabled below.
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
 	"com.apple.DumpPanicRecoveryOS":              true,
@@ -729,7 +731,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.bluetoothd":                       true,
 	"com.apple.CommCenter":                       true,
 	"com.apple.locationd":                        true,
-	"com.apple.cloudd":                           true,
 	"com.apple.apsd":                             true,
 	"com.apple.backupd":                          true,
 	"com.apple.homed":                            true,
@@ -942,7 +943,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-17\n"
+const macLaunchdPruneVersion = "mac-18\n"
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
