@@ -95,3 +95,4 @@ Runtime-select-attachment-and-import-paths-by-Vulkan.patch
 Runtime-bind-the-zero-source-to-a-compatible-host-vi.patch
 Runtime-tests-identify-reused-image-only-placements-.patch
 Runtime-tests-declare-the-shared-input-of-indirect-a.patch
+Runtime-log-first-device-failure-before-reading-the-.patch

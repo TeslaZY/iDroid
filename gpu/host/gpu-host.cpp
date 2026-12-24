@@ -107,6 +107,7 @@
 #include "peer_watch.hpp"
 #include "surface_writes.hpp"
 #include "queue_waiters.hpp"
+#include "texture_trace.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -235,6 +236,7 @@ bool g_verbose = false;
 bool g_trace_frames = false;  // --trace-frames: display stages on CLOCK_MONOTONIC
 bool g_trace = false;  // --trace: a line for each command buffer the GPU completed, with what it holds
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
+bool g_trace_faults = false;  // --trace-faults: keep draw summaries without logging normal completions
 bool g_trace_pipelines = false;  // Correlate device-loss records even when a command buffer never completes.
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
@@ -339,7 +341,7 @@ struct Queue {
   RgfxQueueCreate create;
   uint64_t last_producer = 0;  // the completion ring's producer at the last look
   uint64_t completed = 0;      // the last command buffer its completion ring says is complete
-  uint64_t posted_seen = 0;    // -v: the submission ring's producer at the last look (0: none yet)
+  uint64_t posted_seen = 0;    // The submission ring's producer at the last look.
 };
 
 // A surface's block in place: the region block that names its pages, and who holds it.
@@ -868,7 +870,7 @@ class Host {
     for (uint64_t at = 0; at + 8 <= producer;) {
       uint32_t words[2];
       memcpy(words, const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at), sizeof words);
-      if (words[1] < 8 || words[1] % 8) break;
+      if (words[1] < 8 || words[1] % 8 || words[1] > producer - at) break;
       uint64_t seqno = 0, object = 0;
       if (words[1] >= 16) memcpy(&seqno, const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at + 8), 8);
       if (words[1] >= 24) memcpy(&object, const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at + 16), 8);
@@ -883,7 +885,8 @@ class Host {
         for (uint64_t o = 0; o + sizeof(RgfxOpHeader) <= words[1] - sizeof(RgfxCommandBuffer);) {
           RgfxOpHeader h;
           memcpy(&h, ops + o, sizeof h);
-          if (h.len < sizeof h || h.len % 8) break;
+          if (h.len < sizeof h || h.len % 8 ||
+              h.len > words[1] - sizeof(RgfxCommandBuffer) - o) break;
           snprintf(one, sizeof one, "%u", static_cast<unsigned>(h.tag));
           all += one;
           if (h.len > sizeof h && h.len <= sizeof h + 32) {
@@ -948,6 +951,7 @@ class Host {
             b.making ? ", making" : "", b.releasing ? ", releasing" : "", b.written ? ", written" : "",
             b.writes.size());
     }
+    if (g_trace_draws || g_trace_faults) dump_posted_draws();
     for (auto& [id, c] : clients_) {
       say("client %llu (%s): context %llu, %zu queues, %d calls in flight, wakes %llu%s", (unsigned long long)id,
           c->name.c_str(), (unsigned long long)c->context, c->queues.size(), c->calls,
@@ -972,6 +976,38 @@ class Host {
   }
 
  private:
+  // Called with lock_ held, like scan_posted. The posted summaries survive the
+  // submit ring wrapping, which is common when device loss stops completions.
+  void dump_posted_draws() {
+    constexpr size_t kMaxBuffers = 32;
+    constexpr size_t kChunk = 700;
+    constexpr size_t kLines = kMaxBuffers * 4;
+    std::lock_guard<std::mutex> tracing(trace_lock_);
+    // Give a short queue enough room for the later passes of a split
+    // submission. Keep the same 128-line budget for a backed-up device.
+    const size_t count = std::clamp(posted_text_.size(), size_t{1}, kMaxBuffers);
+    const size_t lines = g_trace_faults ? std::min<size_t>(25, kLines / count) : 4;
+    say("texture trace: %llu seen, %zu retained, %llu skipped", (unsigned long long)textures_.seen(),
+        textures_.size(), (unsigned long long)textures_.skipped());
+    size_t dumped = 0;
+    for (const auto& [queue_seqno, text] : posted_text_) {
+      const auto& [queue, seqno] = queue_seqno;
+      if (dumped == kMaxBuffers) break;
+      ++dumped;
+      const size_t length = std::min(text.size(), lines * kChunk);
+      for (size_t at = 0; at < length; at += kChunk) {
+        say("  pending draw trace: queue %#llx, seq %llu, offset %zu: %s",
+            (unsigned long long)queue, (unsigned long long)seqno, at,
+            text.substr(at, std::min(kChunk, length - at)).c_str());
+      }
+      if (text.size() > length)
+        say("  pending draw trace: queue %#llx, seq %llu: %zu bytes omitted",
+            (unsigned long long)queue, (unsigned long long)seqno, text.size() - length);
+    }
+    if (posted_text_.size() > kMaxBuffers)
+      say("  pending draw trace: %zu additional buffers omitted", posted_text_.size() - kMaxBuffers);
+  }
+
   static constexpr uint32_t kDeferredAnswers = 256;
   static constexpr uint32_t kDeferredPerContext = 64;
   using DeferredAnswers = RgfxDeferredAnswers<kDeferredAnswers, kDeferredPerContext, kLifecycleReplyMax>;
@@ -1249,7 +1285,7 @@ class Host {
           for (Queue& q : c->queues) {
             volatile uint8_t* complete = region_ + q.create.complete_offset;
             uint64_t producer = load64(complete + kProducer);
-            if (g_verbose) note_posted(*c, q);
+            if (g_verbose || g_trace_faults) note_posted(*c, q);
             if (producer == q.last_producer) continue;
             const bool moved = note_completed(*c, q, complete, producer, &deferred_logs);
             if (moved) queue_waiters_.completed(q.create.obj_id, q.completed);
@@ -1668,6 +1704,11 @@ class Host {
     const uint32_t status = status_of(reply);
     if (status != RGFX_STATUS_OK)
       say("context %u: its close was answered %u", c.context, status);
+    if (g_trace || g_trace_faults) {
+      std::lock_guard<std::mutex> tracing(trace_lock_);
+      const uint64_t span = uint64_t{1} << RGFX_CONTEXT_OBJ_ID_SHIFT;
+      textures_.close(c.context * span, c.context * span + span - 1);
+    }
     // Before its slot is another's: the releases name the context.
     surfaces_release_unheld(c);
     // Once the device has answered, OpenContext and ResourceIds can reuse the slots
@@ -2077,6 +2118,9 @@ class Host {
           c.has_context = true;
           VERBOSE("client %llu: context %u at unit %u (%u units)", (unsigned long long)c.id, c.context,
                   first, want);
+          if (g_trace_pipelines)
+            say("pipeline context %u: client %llu (%s)", c.context,
+                (unsigned long long)c.id, c.name.c_str());
         }
         const uint64_t span = static_cast<uint64_t>(c.units) * RGFX_CONTEXT_VA_UNIT;
         if (!span_asked && span < RGFX_CONTEXT_VA_SPAN) return kIOReturnBadArgument;
@@ -2367,7 +2411,7 @@ class Host {
                  type == RGFX_CMD_PAGES_BUFFER_ADDRESS ||
                  (type == RGFX_CMD_LIBRARY_FROM_REGION && last_library_chunk(struct_in, size)))
           reply_type = RGFX_EVT_COMPLETE;
-        if (g_trace || (g_trace_pipelines && pipeline)) note_texture(struct_in, size);
+        if (g_trace || g_trace_faults || (g_trace_pipelines && pipeline)) note_texture(struct_in, size);
         if (g_verbose) {
           // For the client's `calls:` line: which messages still come one a call.
           std::lock_guard<std::mutex> hold(lock_);
@@ -2525,8 +2569,16 @@ class Host {
           if ((obj_at(at) >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context) return kIOReturnBadArgument;
           at += h.size;
         }
-        if (g_trace)
-          for (uint64_t at = 0; at < size; at += header_at(at).size) note_texture(struct_in + at, header_at(at).size);
+        // Batched texture creates and views have no separate submit. Remember
+        // their descriptors for failure summaries just as for single creates.
+        if (g_trace || g_trace_faults) {
+          for (uint64_t at = 0; at < size; at += header_at(at).size) {
+            const auto h = header_at(at);
+            if (g_trace || h.type == RGFX_CMD_TEXTURE_CREATE || h.type == RGFX_CMD_TEXTURE_VIEW ||
+                h.type == RGFX_CMD_MANAGED_TEXTURE_CREATE || h.type == RGFX_CMD_OBJECT_DESTROY)
+              note_texture(struct_in + at, h.size);
+          }
+        }
         auto queue_listed = [&](uint64_t obj_id) {
           std::lock_guard<std::mutex> hold(lock_);
           return std::any_of(c.queues.begin(), c.queues.end(),
@@ -2775,6 +2827,11 @@ class Host {
     memcpy(&obj_id, message + sizeof h, sizeof obj_id);
     std::pair<uint32_t, uint32_t> wh = {0, 0};
     uint32_t format = 0;
+    if (h.type == RGFX_CMD_OBJECT_DESTROY && size >= sizeof(RgfxObjectDestroy)) {
+      std::lock_guard<std::mutex> hold(trace_lock_);
+      textures_.retire(obj_id);
+      return;
+    }
     // Where a buffer's bytes are in the region, for a kernel's uniforms.
     auto place = [&](uint64_t id, uint64_t at) {
       std::lock_guard<std::mutex> hold(trace_lock_);
@@ -2866,7 +2923,7 @@ class Host {
       if (m.name_offset > size || m.name_len > size - m.name_offset) return;
       if (g_trace_pipelines)
         say("pipeline 0x%llx compute %.*s", (unsigned long long)obj_id, (int)m.name_len, message + m.name_offset);
-      if (!g_trace) return;
+      if (!g_trace && !g_trace_faults) return;
       std::lock_guard<std::mutex> hold(trace_lock_);
       if (names_.size() > 20000) names_.clear();
       names_[obj_id] = std::string(reinterpret_cast<const char*>(message) + m.name_offset, m.name_len);
@@ -2881,7 +2938,7 @@ class Host {
             (int)m.vertex_name_len, message + m.vertex_name_offset,
             (int)m.fragment_name_len, message + m.fragment_name_offset);
       }
-      if (!g_trace) return;
+      if (!g_trace && !g_trace_faults) return;
       std::lock_guard<std::mutex> hold(trace_lock_);
       if (names_.size() > 20000) names_.clear();
       names_[obj_id] = std::string(reinterpret_cast<const char*>(message) + m.fragment_name_offset, m.fragment_name_len);
@@ -2890,19 +2947,14 @@ class Host {
       RgfxTextureView m;
       memcpy(&m, message, sizeof m);
       std::lock_guard<std::mutex> hold(trace_lock_);
-      auto it = sizes_.find(m.parent_obj_id);
-      if (it != sizes_.end()) sizes_[obj_id] = it->second;
-      formats_[obj_id] = m.pixel_format;
-      kinds_[obj_id] = 'v';
+      auto parent = textures_.lookup(m.parent_obj_id);
+      textures_.remember(obj_id, {parent.width, parent.height, m.pixel_format, 'v'});
       return;
     } else {
       return;
     }
     std::lock_guard<std::mutex> hold(trace_lock_);
-    if (sizes_.size() > 200000) sizes_.clear(), formats_.clear(), kinds_.clear();
-    sizes_[obj_id] = wh;
-    formats_[obj_id] = format;
-    kinds_[obj_id] = memoryless ? static_cast<char>(toupper(kind)) : kind;
+    textures_.remember(obj_id, {wh.first, wh.second, format, memoryless ? static_cast<char>(toupper(kind)) : kind});
   }
 
   bool note_completed(Client& c, Queue& q, volatile uint8_t* complete, uint64_t producer,
@@ -2913,7 +2965,7 @@ class Host {
     for (uint64_t at = q.last_producer; at + 8 <= producer;) {
       uint32_t words[2];
       memcpy(words, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof words);
-      if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data) break;
+      if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data || words[1] > producer - at) break;
       if (g_trace && words[1] >= sizeof(RgfxMsgHeader)) {
         RgfxMsgHeader h;
         memcpy(&h, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof h);
@@ -2930,20 +2982,52 @@ class Host {
           moved = true;
         }
         RgfxCbComplete done;
-        if (g_verbose && words[1] >= sizeof done) {
+        if ((g_verbose || g_trace_faults) && words[1] >= sizeof done) {
           memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
-          note_delivery(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
-          note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
-          if (g_trace) {
+          if (g_verbose) {
+            note_delivery(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
+            note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
+          }
+          if (g_trace || g_trace_faults) {
             std::lock_guard<std::mutex> tracing(trace_lock_);
-            if (!trace_base_ns_) trace_base_ns_ = done.gpu_start_ns;
             auto it = posted_text_.find({q.create.obj_id, h.seqno});
-            deferred_logs->push_back(format_log(
-                "cb %s: seq %llu from %.1f ms ran %.1f ms:%s", c.name.c_str(), (unsigned long long)h.seqno,
-                (static_cast<double>(done.gpu_start_ns) - static_cast<double>(trace_base_ns_)) / 1e6,
-                (done.gpu_end_ns - done.gpu_start_ns) / 1e6, it != posted_text_.end() ? it->second.c_str() : " ?"));
+            // After device loss, another queue's aborted work can complete before
+            // the queue reporting a page fault or timeout. Keep room for that
+            // GPU fault even if the earlier failures exhausted the summary budget.
+            const bool first_gpu_fault = g_trace_faults && !logged_gpu_fault_draw_ &&
+                it != posted_text_.end() &&
+                (done.status == RGFX_CB_PAGE_FAULT || done.status == RGFX_CB_TIMEOUT);
+            if ((g_trace_draws || g_trace_faults) && done.status != RGFX_CB_OK &&
+                (failed_draw_traces_ < 8 || first_gpu_fault)) {
+              ++failed_draw_traces_;
+              const auto summary = it == posted_text_.end() ? "?" : it->second.substr(0, 650);
+              deferred_logs->push_back(format_log(
+                  "failed draw trace: queue %#llx, seq %llu, cb %#llx, status %u, code %u: %s",
+                  (unsigned long long)q.create.obj_id, (unsigned long long)h.seqno,
+                  (unsigned long long)done.cb_obj_id, done.status, done.error_code, summary.c_str()));
+              // A split buffer's render passes can be well beyond the prefix.
+              // Keep bounded details before erasing the first failure and the
+              // first recorded GPU fault. They can be the same command buffer.
+              if (g_trace_faults && (failed_draw_traces_ == 1 || first_gpu_fault) && it != posted_text_.end()) {
+                logged_gpu_fault_draw_ |= first_gpu_fault;
+                const auto& detail = it->second;
+                const size_t end = std::min<size_t>(detail.size(), 32768);
+                for (size_t pos = 650; pos < end; pos += 650) {
+                  deferred_logs->push_back(format_log(
+                      "failed draw detail: cb %#llx, offset %zu of %zu: %s",
+                      (unsigned long long)done.cb_obj_id, pos, detail.size(),
+                      detail.substr(pos, std::min<size_t>(650, end - pos)).c_str()));
+                }
+              }
+            }
+            if (g_trace) {
+              if (!trace_base_ns_) trace_base_ns_ = done.gpu_start_ns;
+              deferred_logs->push_back(format_log(
+                  "cb %s: seq %llu from %.1f ms ran %.1f ms:%s", c.name.c_str(), (unsigned long long)h.seqno,
+                  (static_cast<double>(done.gpu_start_ns) - static_cast<double>(trace_base_ns_)) / 1e6,
+                  (done.gpu_end_ns - done.gpu_start_ns) / 1e6, it != posted_text_.end() ? it->second.c_str() : " ?"));
+            }
             if (it != posted_text_.end()) posted_text_.erase(it);
-            if (posted_text_.size() > 4096) posted_text_.clear();
           }
         }
       }
@@ -2958,17 +3042,19 @@ class Host {
   void note_posted(Client& c, Queue& q) {
     // Keep the decision outside the op loop. The normal -v scan needs neither
     // the trace's snapshot nor its per-op formatting and texture lookups.
-    if (g_trace) scan_posted<true>(c, q);
+    if (g_trace || g_trace_faults) scan_posted<true>(c, q);
     else scan_posted<false>(c, q);
   }
 
   template <bool trace>
   void scan_posted(Client& c, Queue& q) {
-    const bool trace_draws = trace && g_trace_draws;
+    const bool trace_draws = trace && (g_trace_draws || g_trace_faults);
+    const bool fault_only = trace && g_trace_faults && !g_trace;
+    const uint64_t trace_mask = g_trace_faults ? UINT64_MAX : 0xffff;
     volatile uint8_t* ring = region_ + q.create.submit_offset;
     const uint64_t data = q.create.submit_data_size;
     const uint64_t producer = load64(ring + kProducer);
-    if (!data || !q.posted_seen || producer - q.posted_seen > data) {  // (the first look, or an overrun)
+    if (!data || producer - q.posted_seen > data) {  // The producer has overwritten unobserved records.
       q.posted_seen = producer;
       return;
     }
@@ -2999,10 +3085,11 @@ class Host {
         // -v only counts tags. Copy each op header once, never its payload. Tracing also
         // reads bodies, so keep the snapshot for it: the producer can reuse these bytes.
         std::vector<uint8_t> large_record;
-        auto& record = length <= kPostedScratchCap ? posted_scratch_ : large_record;
+        const size_t snapshot_length = fault_only ? std::min(length, kPostedScratchCap) : length;
+        auto& record = snapshot_length <= kPostedScratchCap ? posted_scratch_ : large_record;
         if constexpr (trace) {
-          record.resize(length);
-          memcpy(record.data(), bytes, length);
+          record.resize(snapshot_length);
+          memcpy(record.data(), bytes, snapshot_length);
           bytes = record.data();
           if (words[0] == RGFX_CMD_COMMAND_BUFFER) {
             RgfxMsgHeader mh;
@@ -3013,6 +3100,15 @@ class Host {
         ++c.posted_buffers;
         c.posted_bytes += length;
         std::string text;  // --trace: its encoders, and each render pass's first colour and draws
+        if (g_trace_faults && trace) {
+          // Correlate even an uncompleted submission with rt's device-loss
+          // record. The guest queue number and rt's queue index are unrelated.
+          RgfxCommandBuffer cb;
+          memcpy(&cb, record.data(), sizeof cb);
+          char prefix[40];
+          snprintf(prefix, sizeof prefix, "cb %#llx", (unsigned long long)cb.cb_obj_id);
+          text = prefix;
+        }
         std::string kernel;  // the compute encoder's, as last set
         uint32_t pass_draws = 0;
         bool in_pass = false;
@@ -3021,12 +3117,17 @@ class Host {
           if (in_pass) text += ":" + std::to_string(pass_draws) + "d";
           in_pass = false, pass_draws = 0, pipeline_draws = 0;
         };
-        for (uint64_t o = sizeof(RgfxCommandBuffer); o + sizeof(RgfxOpHeader) <= length;) {
+        uint64_t o = sizeof(RgfxCommandBuffer);
+        for (; o + sizeof(RgfxOpHeader) <= snapshot_length;) {
+          // Keep the prefix and a rolling tail for split command buffers.
+          // The wire snapshot is still limited to kPostedScratchCap.
+          if (fault_only && text.size() >= 16384)
+            text.replace(700, 4096, " [middle omitted] ");
           RgfxOpHeader h;
           memcpy(&h, bytes + o, sizeof h);
           // The op is the record's, whole: a length past it is a record cut short, and its
           // body is not read.
-          if (h.len < sizeof h || h.len % 8 || h.len > length - o) break;
+          if (h.len < sizeof h || h.len % 8 || h.len > snapshot_length - o) break;
           if (h.tag == 1) {
             ++c.passes;
             if constexpr (trace) {
@@ -3037,28 +3138,28 @@ class Host {
               if (h.len >= sizeof h + sizeof desc) memcpy(&desc, record.data() + o + sizeof h, sizeof desc);
               if (desc.color_count && h.len >= sizeof h + sizeof desc + sizeof color)
                 memcpy(&color, record.data() + o + sizeof h + sizeof desc, sizeof color);
-              std::pair<uint32_t, uint32_t> wh = {0, 0};
-              uint32_t format = 0;
-              char kind = '?';
+              idroid::TextureTrace::Info target;
               {
                 std::lock_guard<std::mutex> tracing(trace_lock_);
-                auto it = sizes_.find(color.texture_obj_id);
-                if (it != sizes_.end()) wh = it->second;
-                auto f = formats_.find(color.texture_obj_id);
-                if (f != formats_.end()) format = f->second;
-                auto k = kinds_.find(color.texture_obj_id);
-                if (k != kinds_.end() && k->second) kind = k->second;
+                target = textures_.lookup(color.texture_obj_id);
               }
               char one[96];
-              if (trace_draws) {  // which texture: the low bits of its object, its format and kind
-                snprintf(one, sizeof one, " #%llx/f%u%c", (unsigned long long)(color.texture_obj_id & 0xffff), format, kind);
+              if (trace_draws) {  // fault reports use the full object id
+                snprintf(one, sizeof one, " #%llx/f%u%c", (unsigned long long)(color.texture_obj_id & trace_mask),
+                         target.format, target.kind);
                 text += one;
               }
-              snprintf(one, sizeof one, "%sR%ux%u/%c%c%s", trace_draws ? "" : " ", wh.first, wh.second,
+              snprintf(one, sizeof one, "%sR%ux%u/%c%c%s", trace_draws ? "" : " ", target.width, target.height,
                        color.load_action == 1 ? 'L' : color.load_action == 2 ? 'C' : '-',
                        color.store_action == 1 ? 'S' : color.store_action == 0 ? '-' : 'r',
                        desc.depth.texture_obj_id || desc.stencil.texture_obj_id ? "+ds" : "");
               text += one;
+              // The texture dimensions above are for level zero. A blur pass can
+              // bind that same object while writing a different mip or slice.
+              if (g_trace_faults && (color.level || color.slice || color.depth_plane)) {
+                snprintf(one, sizeof one, "@%u/%u/%u", color.level, color.slice, color.depth_plane);
+                text += one;
+              }
               // The pass's other colour attachments, each with its index.
               for (uint32_t i = 1; trace_draws && i < desc.color_count && i < 8; i++) {
                 RgfxRenderPassColorAttachment more = {};
@@ -3066,10 +3167,9 @@ class Host {
                 memcpy(&more, record.data() + o + sizeof h + sizeof desc + i * sizeof more, sizeof more);
                 if (!more.texture_obj_id) continue;
                 std::lock_guard<std::mutex> tracing(trace_lock_);
-                auto f = formats_.find(more.texture_obj_id);
-                auto k = kinds_.find(more.texture_obj_id);
-                snprintf(one, sizeof one, "+%u#%llx/f%u%c/%c%c", i, (unsigned long long)(more.texture_obj_id & 0xffff),
-                         f != formats_.end() ? f->second : 0, k != kinds_.end() && k->second ? k->second : '?',
+                auto extra = textures_.lookup(more.texture_obj_id);
+                snprintf(one, sizeof one, "+%u#%llx/f%u%c/%c%c", i, (unsigned long long)(more.texture_obj_id & trace_mask),
+                         extra.format, extra.kind,
                          more.load_action == 1 ? 'L' : more.load_action == 2 ? 'C' : '-',
                          more.store_action == 1 ? 'S' : more.store_action == 0 ? '-' : 'r');
                 text += one;
@@ -3102,13 +3202,10 @@ class Host {
             uint64_t d[2];  // the texture, the index
             memcpy(d, record.data() + o + sizeof h, sizeof d);
             std::lock_guard<std::mutex> tracing(trace_lock_);
-            auto it = sizes_.find(d[0]);
-            auto f = formats_.find(d[0]);
+            auto texture = textures_.lookup(d[0]);
             char one[96];
-            auto k = kinds_.find(d[0]);
-            snprintf(one, sizeof one, " t%llu=#%llx:%ux%u/f%u%c", (unsigned long long)d[1], (unsigned long long)(d[0] & 0xffff),
-                     it != sizes_.end() ? it->second.first : 0, it != sizes_.end() ? it->second.second : 0,
-                     f != formats_.end() ? f->second : 0, k != kinds_.end() && k->second ? k->second : '?');
+            snprintf(one, sizeof one, " t%llu=#%llx:%ux%u/f%u%c", (unsigned long long)d[1], (unsigned long long)(d[0] & trace_mask),
+                     texture.width, texture.height, texture.format, texture.kind);
             text += one;
           } else if (trace_draws && h.tag == RGFX_OP_RENDER_SET_SCISSOR_RECT && h.len >= sizeof h + 32) {
             uint64_t d[4];
@@ -3129,14 +3226,12 @@ class Host {
             uint64_t id;
             memcpy(&id, record.data() + o + sizeof h, sizeof id);
             std::lock_guard<std::mutex> tracing(trace_lock_);
-            auto it = sizes_.find(id);
-            auto f = formats_.find(id);
+            auto texture = textures_.lookup(id);
             char one[64];
-            snprintf(one, sizeof one, " t%ux%u/f%u", it != sizes_.end() ? it->second.first : 0,
-                     it != sizes_.end() ? it->second.second : 0, f != formats_.end() ? f->second : 0);
+            snprintf(one, sizeof one, " t%ux%u/f%u", texture.width, texture.height, texture.format);
             text += one;
             if (trace_draws) {
-              snprintf(one, sizeof one, "#%llx", (unsigned long long)(id & 0xffff));
+              snprintf(one, sizeof one, "#%llx", (unsigned long long)(id & trace_mask));
               text += one;
             }
           } else if (trace && h.tag == RGFX_OP_COMPUTE_SET_IMAGEBLOCK_WIDTH && h.len >= sizeof h + 16) {
@@ -3147,7 +3242,7 @@ class Host {
             uint64_t d[2];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
             text += " mem" + std::to_string(d[0]);
-          } else if (trace && h.tag == RGFX_OP_COMPUTE_SET_BUFFERS && h.len >= sizeof h + 16) {
+          } else if (trace && g_trace && h.tag == RGFX_OP_COMPUTE_SET_BUFFERS && h.len >= sizeof h + 16) {
             // The kernel's uniforms as the client has them now: the first few of each kernel.
             uint64_t d[2];
             memcpy(d, record.data() + o + sizeof h, sizeof d);
@@ -3192,8 +3287,9 @@ class Host {
         if constexpr (trace) {
           end_pass();
           char tail[40];
-          snprintf(tail, sizeof tail, " (%zu bytes)", record.size());
+          snprintf(tail, sizeof tail, " (%zu bytes%s)", length, o < length ? ", partial" : "");
           std::lock_guard<std::mutex> tracing(trace_lock_);
+          if (posted_text_.size() >= 4096) posted_text_.erase(posted_text_.begin());
           posted_text_[{q.create.obj_id, seqno}] = text + tail;
         }
       }
@@ -4110,13 +4206,13 @@ class Host {
   uint64_t consumed_ = 0;  // the control completion ring's count (the service thread's)
 
   std::mutex post_lock_;  // the control ring's producer side
-  std::mutex trace_lock_;  // --trace: the three below
-  std::map<uint64_t, std::pair<uint32_t, uint32_t>> sizes_;           // a texture's width and height
-  std::unordered_map<uint64_t, std::string> names_;  // a compute pipeline's function, by its object
-  std::unordered_map<uint64_t, uint32_t> formats_;   // a texture's pixel format
-  std::unordered_map<uint64_t, char> kinds_;         // how a texture was made (note_texture)
+  std::mutex trace_lock_;  // --trace and --trace-faults metadata
+  idroid::TextureTrace textures_;
+  std::unordered_map<uint64_t, std::string> names_;  // a pipeline's function, by its object
   std::unordered_map<uint64_t, uint64_t> where_;     // a heap's or a buffer's place in the region
   std::unordered_map<std::string, int> shown_;       // how often a kernel's uniforms were printed
+  unsigned failed_draw_traces_ = 0;  // --trace-draws and --trace-faults, guarded by trace_lock_.
+  bool logged_gpu_fault_draw_ = false;  // --trace-faults, guarded by trace_lock_.
   std::map<std::pair<uint64_t, uint64_t>, std::string> posted_text_;  // (queue, seqno): what a buffer holds
   uint64_t trace_base_ns_ = 0;
   // The batched submits this host offers the bundle (--no-batch: none), kRgfxKextFeature bits.
@@ -4364,6 +4460,8 @@ int main(int argc, char** argv) {
       g_trace = g_verbose = true;
     } else if (!strcmp(argv[arg], "--trace-draws")) {
       g_trace_draws = g_trace = g_verbose = true;
+    } else if (!strcmp(argv[arg], "--trace-faults")) {
+      g_trace_faults = g_trace_pipelines = true;
     } else if (!strcmp(argv[arg], "--trace-frames")) {
       g_trace_frames = true;
     } else if (!strcmp(argv[arg], "--trace-pipelines")) {
@@ -4401,7 +4499,7 @@ int main(int argc, char** argv) {
   if (argc - arg != 1) {
     fprintf(stderr,
             "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
-            "                [--trace-frames] [--trace-pipelines] [--no-frame-hint] [--no-guest-work-hint]\n"
+            "                [--trace-frames] [--trace-pipelines] [--trace-faults] [--no-frame-hint] [--no-guest-work-hint]\n"
             "                [--driver DIR] [--adapt] [--present-wait-ms MS] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
@@ -4409,6 +4507,7 @@ int main(int argc, char** argv) {
             "  --trace          -v, and a line for each command buffer the GPU completed: when it ran, how\n"
             "                   long, its encoders, each render pass's first colour, load, store and draws\n"
             "  --trace-pipelines  log pipeline object IDs and shader names at creation for device-loss reports\n"
+            "  --trace-faults   record draw summaries for failed or pending command buffers without per-buffer logs\n"
             "  --trace-draws    --trace, and in each render pass the fragment function of every pipeline\n"
             "                   it sets, with the draws made with it, its scissors and its fragment\n"
             "                   textures; every texture with the low bits of its object\n"
