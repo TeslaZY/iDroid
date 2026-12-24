@@ -377,6 +377,8 @@ constexpr int kLocationOid = 0x1ffd;      // net.idroid.location (bypassing g_dy
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, optionally followed by a guest PID
 constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
+constexpr char kProcPidName[] = "kern.proc.pid";
+constexpr int kProcPidOid[] = {1, 14, 1};  // sys/sysctl.h: CTL_KERN, KERN_PROC, KERN_PROC_PID
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
 
 Sys read_proc_cputype(int32_t target, uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
@@ -782,6 +784,9 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
     if (nl == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, nl)) {
       return reply_oid(&kProcCpuType, sizeof kProcCpuType);
     }
+    // Callers append the PID to this prefix before asking for kinfo_proc.
+    if (nl == sizeof(kProcPidName) - 1 && !memcmp(nm, kProcPidName, nl))
+      return reply_oid(kProcPidOid, sizeof kProcPidOid);
     if (nl == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, nl)) {
       return reply_oid(kIfCountOid, sizeof kIfCountOid);
     }

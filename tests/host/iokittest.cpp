@@ -123,6 +123,8 @@ Transfers& transfers() {
 }
 bool g_sileo_enabled = true;  // the packages' IOKit services are published
 int32_t self_pid() { return 4242; }
+int32_t guest_pid_of(int32_t) { return -1; }
+bool path_of(int32_t, char*, size_t) { return false; }
 }  // namespace proc
 
 namespace commpage {
@@ -167,6 +169,8 @@ bool pci_ids(uint32_t* vendor_id, uint32_t* device_id) {
   return true;
 }
 bool has_host() { return hosted; }
+uint64_t utilization(uint64_t) { return 0; }
+const gpulink::Activity* activity() { return nullptr; }
 bool kept_from(const char* name) { return excluded && !strcmp(name, "cameracaptured"); }
 bool kept_from_here() { return excluded; }
 int32_t open(uint32_t) { return 0; }
