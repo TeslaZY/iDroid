@@ -82,6 +82,8 @@ Refresh-shader-API-and-runtime-records-for-the-rebas.patch
 Count-an-asynchronous-copy-s-loops-in-32-bits.patch
 Runtime-support-disjoint-image-and-buffer-memory-typ.patch
 Runtime-retire-surplus-image-blocks-after-racing-pla.patch
+Runtime-accept-the-SPIR-V-diagnostic-directory-at-de.patch
+Runtime-select-attachment-and-import-paths-by-Vulkan.patch
 Runtime-bind-the-zero-source-to-a-compatible-host-vi.patch
 Runtime-tests-identify-reused-image-only-placements-.patch
 Runtime-query-the-copy-aspect-for-linear-image-align.patch

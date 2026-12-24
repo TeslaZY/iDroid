@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Tue, 22 Dec 2026 08:54:14 +0800
+Subject: [PATCH] Pass the shader diagnostic directory to the runtime
+
+Read M2V_DUMP_SPIRV once in the device options shared by the host and compiler. An unset variable retains the default of no dumps.
+
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/device.rs | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index c3bb64cb789bd05ea088e4d8fd06b7c19df7fdc5..e522de55c1205fac24626e4e7271e2e4de678ded 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -3228,6 +3228,9 @@ pub(crate) fn shared_options(
+     physical: &rt::PhysicalDevice,
+ ) -> (rt::DeviceOptions, Option<&'static std::ffi::CStr>) {
+     let mut options = rt::DeviceOptions::default();
++    // Read the diagnostic destination once for both the device and its
++    // compilation helper. No shader or pipeline reads the environment.
++    options.render_dump_dir = std::env::var_os("M2V_DUMP_SPIRV").map(Into::into);
+     options.stage_memory_ceiling = crate::os::compile_helper::Limits::of_host().memory;
+     let (_, raw) = instance.raw();
+     // SAFETY: the instance listed the device and is alive.
