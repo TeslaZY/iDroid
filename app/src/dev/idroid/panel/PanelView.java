@@ -69,6 +69,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * (onPower). Never raised above it (see saverObserver).
      */
     private volatile int requestedHz;
+    // The guest keeps its high-rate clock. Only lower the internal display's
+    // vote after sustained low frame demand.
+    private static final int MAC_IDLE_HZ = 60;
+    private static final int MAC_REFRESH_SAMPLE_MS = 350;
+    private static final int MAC_REFRESH_IDLE_MS = 1750;
+    private final Runnable sampleMacRefresh = this::sampleMacRefresh;
+    private volatile boolean macIdleRate;
+    private long macRateTime;
+    private long macRateFrames;
+    private long macLastDemand;
     private volatile boolean saverOn;  // saver as last applied; any thread
     // Battery saver changes, as Settings.Global's low_power: on, this panel's rate
     // requests cap at 60 Hz; off, they go back to the guest's own rate. The guest's
@@ -420,11 +430,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         getContext().getContentResolver().registerContentObserver(
                 Settings.Global.getUriFor("low_power"), false, saverObserver);
         if (requestedHz > 0) applyRateNow();
+        if (mac) postDelayed(sampleMacRefresh, MAC_REFRESH_SAMPLE_MS);
     }
 
     @Override
     protected void onDetachedFromWindow() {
-        if (mac) cancelContacts(SystemClock.uptimeMillis() * 1000000L);
+        if (mac) {
+            removeCallbacks(sampleMacRefresh);
+            macRateTime = 0;
+            macIdleRate = false;
+            cancelContacts(SystemClock.uptimeMillis() * 1000000L);
+        }
         if (phoneDisplayPrefs != null) {
             phoneDisplayPrefs.unregisterOnSharedPreferenceChangeListener(phoneDisplayChanged);
         }
@@ -1858,9 +1874,53 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return pm != null && pm.isPowerSaveMode();
     }
 
-    /** The rate to ask for now: `requestedHz`, capped at the saver rate (60 Hz) under saver. */
+    private void noteMacRefreshDemand() {
+        macLastDemand = SystemClock.uptimeMillis();
+        if (macIdleRate) {
+            macIdleRate = false;
+            applyRateNow();
+            android.util.Log.i("iDroid", "Mac refresh vote " + effectiveHz(saverOn) + " on input");
+        }
+    }
+
+    private void sampleMacRefresh() {
+        boolean sampling;
+        synchronized (lock) {
+            sampling = externalHolder == null && surfaceReady && connected && panelOn
+                    && requestedHz > MAC_IDLE_HZ;
+        }
+        if (!sampling || saverOn || getWindowVisibility() != VISIBLE) {
+            macRateTime = 0;
+            if (macIdleRate) {
+                macIdleRate = false;
+                applyRateNow();
+            }
+        } else {
+            long now = SystemClock.uptimeMillis(), frames = DisplayLink.frames();
+            if (macRateTime == 0 || frames < macRateFrames
+                    || (frames - macRateFrames) * 1000 >= 38 * (now - macRateTime)) {
+                macLastDemand = now;
+            }
+            macRateTime = now;
+            macRateFrames = frames;
+            boolean idle = now - macLastDemand >= MAC_REFRESH_IDLE_MS;
+            if (macIdleRate != idle) {
+                macIdleRate = idle;
+                applyRateNow();
+                android.util.Log.i("iDroid", "Mac refresh vote " + effectiveHz(saverOn)
+                        + (idle ? " on idle panel" : " on frame demand"));
+            }
+        }
+        postDelayed(sampleMacRefresh, MAC_REFRESH_SAMPLE_MS);
+    }
+
+    /** The rate to ask for now, considering display demand and battery saver. */
     private int effectiveHz(boolean saver) {
-        if (!saver) return requestedHz;
+        if (!saver) {
+            synchronized (lock) {
+                return macIdleRate && externalHolder == null ? Math.min(MAC_IDLE_HZ, requestedHz) : requestedHz;
+            }
+        }
         int hz = Math.round(Gpu.allowedRate(getContext(), true));
         if (hz < 10) hz = 60;
         return requestedHz > 0 ? Math.min(hz, requestedHz) : hz;
@@ -2562,6 +2622,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     public boolean onGenericMotionEvent(MotionEvent e) {
         if (!watch && !mac && Mouse.motion(e)) return mouseEvent(e, false);
         int action = e.getActionMasked();
+        if (mac && (action == MotionEvent.ACTION_SCROLL || action == MotionEvent.ACTION_HOVER_MOVE
+                || action == MotionEvent.ACTION_BUTTON_PRESS)) noteMacRefreshDemand();
         if ((pencil || penMouse) && e.getPointerCount() > 0 && isStylus(e, 0)
                 && (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE)) {
             penButtonClick(e, false);  // the pen's button, clicked or held (penButtonClick)
@@ -2701,6 +2763,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        if (mac && (e.getActionMasked() == MotionEvent.ACTION_DOWN
+                || e.getActionMasked() == MotionEvent.ACTION_MOVE)) noteMacRefreshDemand();
         if (remote != null) {
             int key = remote.touch(e.getActionMasked(), e.getX(), e.getY(),
                     e.getEventTime() - e.getDownTime(), ViewConfiguration.getLongPressTimeout());
