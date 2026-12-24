@@ -298,8 +298,24 @@ final class MacDesktop {
         if (cfg != null && cfg.enabled) {
             return resolveGeometry(cfg, displayW, displayH, displayDpi);
         }
+        if (externalDisplay) {
+            int[] uhd = resolveUhdExternalGeometry(displayW, displayH, displayDpi);
+            if (uhd != null) return uhd;
+        }
         return resolveLocalGeometry(externalDisplay ? 0 : localMaxWidthCap, displayW, displayH, displayDpi,
                 !externalDisplay && localPortrait);
+    }
+
+    private static int[] resolveUhdExternalGeometry(int displayW, int displayH, int displayDpi) {
+        int w = Math.max(displayW, displayH);
+        int h = Math.min(displayW, displayH);
+        if (w < 3840 || h < 2160) return null;
+        float scale = Math.min((float) MAX_WIDTH / w, (float) MAX_HEIGHT / h);
+        w = Math.round(w * scale) & ~1;
+        h = Math.round(h * scale) & ~1;
+        // Use a 2.0x default on a UHD raster even when Android reports desktop-density dp.
+        int ppi = Math.max(clampDpi(displayDpi, w, h), recommendedDpi(w, h));
+        return new int[] {w, h, ppi};
     }
 
     /**
@@ -348,6 +364,10 @@ final class MacDesktop {
     static int[] resolveGeometry(Config cfg, int displayW, int displayH, int displayDpi) {
         Preset p = cfg != null && cfg.preset != null ? cfg.preset : Preset.AUTO;
         if (p == Preset.AUTO) {
+            if (cfg != null && cfg.mode == Mode.EXTERNAL_DISPLAY) {
+                int[] uhd = resolveUhdExternalGeometry(displayW, displayH, displayDpi);
+                if (uhd != null) return uhd;
+            }
             int w = Math.max(displayW, displayH);
             int h = Math.min(displayW, displayH);
             if (w < 1280 || h < 720) {
