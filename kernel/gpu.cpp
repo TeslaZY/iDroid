@@ -554,18 +554,21 @@ GonePorts* g_gone = nullptr;
 
 // A request of no client's, on `fd`: the reply's result, kIOReturnNotReady where the host is
 // gone.
-int32_t plain_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
+int32_t plain_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr,
+                   uint64_t* live_period = nullptr) {
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
   rq.op = op;
   for (uint64_t v : in) rq.in[rq.scalars_in++] = v;
   if (op == gpulink::kSurfaceClientGone) rq.scalars_out = 1;
+  if (op == gpulink::kPresent && live_period) rq.scalars_out = 2;
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
   if (!exchange(fd, rq, nullptr, rp, bytes)) return kIOReturnNotReady;
   if (op == gpulink::kSurfaceClientGone && (rp.scalars_out != 1 || rp.struct_out_size))
     return kIOReturnNotReady;
   if (out0) *out0 = rp.out[0];
+  if (live_period) *live_period = gpulink::present_period(rp);
   return rp.result;
 }
 
@@ -1176,7 +1179,8 @@ namespace {
 int g_display_fd = -1;
 int g_display_pid = 0;
 
-int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
+int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr,
+                     uint64_t* live_period = nullptr) {
   if (g_host.empty()) return kIOReturnUnsupported;
   if (g_display_pid != getpid()) {  // a fork's child: the parent's connection is not its own
     if (g_display_fd >= 0) ::close(g_display_fd);
@@ -1185,7 +1189,7 @@ int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_
   }
   if (g_display_fd < 0) g_display_fd = dial();
   if (g_display_fd < 0) return kIOReturnNotReady;
-  const int32_t r = plain_call(g_display_fd, op, in, out0);
+  const int32_t r = plain_call(g_display_fd, op, in, out0, live_period);
   if (r == kIOReturnNotReady) {  // no answer, or the port names no event
     ::close(g_display_fd);
     g_display_fd = -1;
@@ -1240,10 +1244,11 @@ void frame_thread(bool compositor) {
 }
 
 bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns, uint32_t swap,
-                     uint64_t not_before_ns) {
+                     uint64_t not_before_ns, uint64_t* live_period) {
+  if (live_period) *live_period = 0;
   uint64_t out = 0;
   const bool shown =
-      display_call(gpulink::kPresent, {surface, since_ns, period_ns, swap, not_before_ns}, &out) == 0;
+      display_call(gpulink::kPresent, {surface, since_ns, period_ns, swap, not_before_ns}, &out, live_period) == 0;
   if (copied) *copied = shown && out == 1;
   return shown;
 }

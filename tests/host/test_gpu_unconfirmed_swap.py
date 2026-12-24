@@ -72,8 +72,10 @@ int32_t display_call(uint32_t op,std::initializer_list<uint64_t> args,uint64_t* 
 bool event_wait(uint64_t,uint64_t,uint32_t){
  ++waits;if(recovery_probe)recovery_probe();return wait_ok;
 }
-bool present_surface(uint32_t surface,bool* copied=nullptr,uint64_t=0,uint64_t=0,uint32_t=0,uint64_t=0){
+bool present_surface(uint32_t surface,bool* copied=nullptr,uint64_t=0,uint64_t=0,uint32_t=0,uint64_t=0,
+                     uint64_t* live=nullptr){
  if(copied)*copied=false;
+ if(live){assert(surface && copied);*live=16666666;*copied=true;return true;}
  if(surface){++view_posts;return false;}
  ++hides;if(recovery_probe)recovery_probe();return hide_ok;
 }
@@ -81,7 +83,8 @@ bool present_surface(uint32_t surface,bool* copied=nullptr,uint64_t=0,uint64_t=0
 KERNEL_END = r"""
 }
 struct SwapEvent{uint64_t name,value;};
-struct Swap { uint64_t queued_ns=0; std::vector<SwapEvent> waits{{1,2}},signals{{3,4}}; };
+struct Swap { uint64_t queued_ns=0; std::vector<SwapEvent> waits{{1,2}},signals{{3,4}};
+              uint64_t pace_epoch=0,live_period=0; };
 struct Front{ std::mutex lock; unsigned id=0; hostlink::Picture picture; }g_front;
 std::atomic<bool> g_front_on_host{false};
 thread_local uint32_t t_front_read=0;
@@ -133,6 +136,12 @@ int main(){
  }
  answer_status=kIOReturnUnsupported;answer_value=0;waits=hides=0;
  assert(gpu::swap_surface(7,0,0,1,2,100,3,4,17,123456)==Result::Separate);
+ assert(waits==0 && hides==0);
+ Swap direct;
+ direct.waits.clear();direct.signals.clear();
+ assert(!present(18,7,&direct) && direct.live_period==0);
+ direct.pace_epoch=1;
+ assert(present(19,7,&direct) && direct.live_period==16666666);
  assert(waits==0 && hides==0);
  assert(cases==36);
 }

@@ -72,6 +72,7 @@ uint32_t g_panel_ppi = 0;
 int g_touch_rotate = 0;
 int g_glass_lead_us = -1;
 bool g_frame_pace = true;
+bool g_pace_eventless = false;
 bool g_adaptive_phase = false;
 bool g_dynamic_island = false;
 
@@ -2853,8 +2854,8 @@ void frame_info_enable(bool on) {
 // and IOMobileFramebuffer.framework's kern_SwapSetEventWait and kern_SwapSetEventSignal;
 // measured: its third frame waits for the first surface's event to reach the value its
 // first swap named). A phone's framebuffer driver does both in the kernel. Here a thread of
-// the process that swaps does, in the swaps' order, so SwapEnd returns at once as the
-// driver's does; the events are the GPU's (kernel/gpu.h), a port of theirs a kernel object.
+// the process that swaps does, in the swaps' order. Swaps with events always return
+// immediately. The events are the GPU's (kernel/gpu.h), a port of theirs a kernel object.
 struct SwapEvent {
   uint64_t name;  // the event's port's
   uint64_t value;
@@ -2876,6 +2877,7 @@ struct Swap {
   std::vector<SwapLayer> layers;  // bottom first
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
+  uint64_t pace_epoch = 0, live_period = 0;  // opt-in direct swaps with no release event
   uint64_t requested = 0;  // the presentation time it asks for, a mach continuous time (0: none)
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
   bool held = false;       // extra queue reference if no layer holds the eventless swap's surface
@@ -2991,7 +2993,8 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   bool copied = result == Result::Copied || result == Result::Released;
   bool on_host = copied || result == Result::Held;
   if (swap && (result == Result::Separate || result == Result::WaitFailed))
-    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns, swap_id, not_before_ns);
+    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns, swap_id, not_before_ns,
+                                   swap->pace_epoch ? &swap->live_period : nullptr);
   // A picture the panel link carries (one the CPU made: the host holds no texture of it) is
   // shown only where the host's display lets go of the GPU picture it showed before.
   if (!swap && g_front_on_host.load()) gpu::present_surface(0);
@@ -3119,6 +3122,7 @@ Composer g_composer;
 
 std::mutex g_swaps_lock;
 std::condition_variable g_swaps_changed;
+EventlessPace g_eventless_pace;
 std::deque<Swap> g_swaps;
 int g_swaps_pid = 0;  // the process whose thread shows them
 
@@ -3180,6 +3184,7 @@ void* show_swaps(void*) {
       }
       swap = std::move(g_swaps.front());
       g_swaps.pop_front();
+      if (identity::mac()) g_swaps_changed.notify_all();
     }
     if (swap.blank) {
       // The GPU's host shows the surface no longer, so the compositor may let go of it
@@ -3225,6 +3230,11 @@ void* show_swaps(void*) {
     } else {
       // A previous surface still on the glass must be released first.
       copied = present(swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load(), not_before_ns);
+    }
+    if (swap.pace_epoch) {
+      std::lock_guard<std::mutex> hold(g_swaps_lock);
+      if (g_eventless_pace.feedback(swap.pace_epoch, period_ns, copied ? swap.live_period : 0, frames_now_ns()))
+        g_swaps_changed.notify_all();
     }
     if (asked_ns && copied) {
       const uint64_t replied_ns = frames_now_ns();
@@ -3280,6 +3290,7 @@ void swaps_blank() {
   {
     std::lock_guard<std::mutex> hold(g_swaps_lock);
     if (g_swaps_pid != getpid()) return;  // no swap of this process went to the GPU's host
+    g_eventless_pace.reset();
     while (!g_swaps.empty() && is_eventless_swap(g_swaps.back())) {
       dropped.push_back(std::move(g_swaps.back()));
       g_swaps.pop_back();
@@ -3291,7 +3302,7 @@ void swaps_blank() {
       pushed = true;
     }
   }
-  if (pushed) g_swaps_changed.notify_one();
+  if (pushed) g_swaps_changed.notify_all();
   release_swaps(dropped);
 }
 
@@ -3343,24 +3354,67 @@ void swap_end(Swap swap) {
     }
   }
   swap.queued_ns = frames_now_ns();
-  // Eventless swaps return immediately from SwapEnd; drop superseded older ones
-  // so hidden-display pacing cannot build a backlog or replay stale frames on resume.
-  // Only coalesce when the incoming swap is also eventless so an evented swap's
-  // waits cannot overtake an earlier swap that was about to release previous signals,
-  // and only displace a queued frame with a valid presentable replacement.
-  std::vector<Swap> dropped;
-  if (is_eventless_swap(swap)) {
-    const bool replaces_frame = presentable_surface || Composer::composes(swap);
-    while (!g_swaps.empty() && is_eventless_swap(g_swaps.back()) &&
-           (replaces_frame || (!g_swaps.back().surface && !Composer::composes(g_swaps.back())))) {
-      dropped.push_back(std::move(g_swaps.back()));
-      g_swaps.pop_back();
+  uint64_t epoch = 0, deadline = 0;
+  if (g_pace_eventless && g_frame_pace && identity::mac()) {
+    if (presentable_surface && !Composer::composes(swap)) {
+      deadline = g_eventless_pace.reserve(swap.queued_ns);
+      epoch = swap.pace_epoch = g_eventless_pace.epoch();
+    } else {
+      g_eventless_pace.reset();
     }
   }
-  g_swaps.push_back(std::move(swap));
+  // macOS can swap without release events. Immediately replacing the queued
+  // picture leaves the GPU rendering superseded frames with no backpressure
+  // on WindowServer. Give the worker one refresh (at most 16.7 ms) to take
+  // the previous picture. Publish both in order before unlocking, so neither
+  // a concurrent swap nor a blank can be overtaken when the producer wakes.
+  std::vector<Swap> dropped;
+  if (presentable_surface && g_swaps.size() == 1 && is_eventless_swap(g_swaps.front()) &&
+      identity::mac()) {
+    const auto previous = g_swaps.front().queued_ns;
+    const auto current = swap.queued_ns;
+    g_swaps.push_back(std::move(swap));
+    g_swaps_changed.notify_all();
+    const int hz = std::max(60, static_cast<int>(hostlink::g_refresh_hz));
+    const bool changed = g_swaps_changed.wait_for(hold, std::chrono::nanoseconds(1000000000 / hz), [&] {
+      return g_swaps.size() != 2 || g_swaps.front().queued_ns != previous || g_swaps.back().queued_ns != current;
+    });
+    // On timeout coalesce only the original pair. Never touch a later swap.
+    if (!changed) {
+      dropped.push_back(std::move(g_swaps.front()));
+      g_swaps.pop_front();
+    }
+  } else {
+    // Only displace a queued frame with a valid replacement. Do not coalesce
+    // across waits, release signals or blanking.
+    if (is_eventless_swap(swap)) {
+      const bool replaces_frame = presentable_surface || Composer::composes(swap);
+      while (!g_swaps.empty() && is_eventless_swap(g_swaps.back()) &&
+             (replaces_frame || (!g_swaps.back().surface && !Composer::composes(g_swaps.back())))) {
+        dropped.push_back(std::move(g_swaps.back()));
+        g_swaps.pop_back();
+      }
+    }
+    g_swaps.push_back(std::move(swap));
+  }
   hold.unlock();
   g_swaps_changed.notify_all();
   release_swaps(dropped);
+  // Only the submitting thread waits. Both the queue wait above and release
+  // of old holds count toward this deadline. No wait for a GPU dependency here.
+  if (deadline) {
+    hold.lock();
+    const uint64_t now = frames_now_ns();
+    if (now < deadline && g_eventless_pace.pending(epoch, deadline)) {
+      const bool cancelled = g_swaps_changed.wait_for(hold, std::chrono::nanoseconds(deadline - now),
+                                                     [&] { return !g_eventless_pace.pending(epoch, deadline); });
+      hold.unlock();
+      if (log_on(Log::kFrames))
+        logf("frame throttle: target_ns=%llu waited_ns=%llu cancelled=%d",
+             static_cast<unsigned long long>(deadline), static_cast<unsigned long long>(frames_now_ns() - now),
+             cancelled);
+    }
+  }
 }
 
 extern std::mutex g_hid_lock;  // (input, below)
@@ -3460,6 +3514,7 @@ void reset_after_fork() {
   new (&g_swaps_changed) std::condition_variable();
   // (Left, not cleared: the references their layers hold are the parent's to give back.)
   new (&g_swaps) std::deque<Swap>();
+  g_eventless_pace = {};
   g_swaps_pid = 0;
   new (&g_cursor_image) CursorImage();
   // (Its surfaces are the parent's: the child makes its own, should it show swaps.)

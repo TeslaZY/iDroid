@@ -214,7 +214,7 @@ gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_
                                  uint32_t, uint64_t) {
   return gpulink::SwapResult::Separate;
 }
-bool present_surface(uint32_t, bool*, uint64_t, uint64_t, uint32_t, uint64_t) { return false; }
+bool present_surface(uint32_t, bool*, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t*) { return false; }
 // The swaps shown, then a host with no display: the thread that carries them ends.
 int shown(int*, Shown* out, int max, uint32_t, unsigned) {
   if (shown_swaps.empty()) return -2;

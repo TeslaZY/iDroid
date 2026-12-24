@@ -112,9 +112,10 @@ void event_signal(uint64_t name, uint64_t value);
 // its part of the frame against (kernel/gpu_link.h's kPresent). `swap`, where nonzero, is the
 // swap's id, which shown() names it by once it is on the screen. `not_before_ns`
 // (CLOCK_MONOTONIC), where nonzero, is the time the screen is not to show the picture before
-// (kernel/frame_pace.h).
+// (kernel/frame_pace.h). Optional live_period receives the physical period
+// in ns for a confirmed copy, zero when unavailable.
 bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns = 0, uint64_t period_ns = 0,
-                     uint32_t swap = 0, uint64_t not_before_ns = 0);
+                     uint32_t swap = 0, uint64_t not_before_ns = 0, uint64_t* live_period = nullptr);
 // A swap the screen has shown (kernel/gpu_link.h's kShown): the id its present gave, when its
 // picture was on the glass (CLOCK_MONOTONIC nanoseconds) and how long before that the screen's
 // compositor took it (0: not known).

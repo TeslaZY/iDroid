@@ -70,6 +70,8 @@ enum Op : uint32_t {
   // in[4], where nonzero, is the time the screen is not to show the picture before
   // (CLOCK_MONOTONIC nanoseconds, kernel/frame_pace.h): the host sends it on with the frame
   // (kernel/display_link.h's 'IDTM').
+  // With two output scalars requested, out[1] gives the live display period
+  // in ns after a confirmed copy. Older hosts return out[0] alone.
   kPresent = 11,
 
   // Surfaces in place: the GPU works on an IOSurface's own pages (reims-vgpu's surface blocks,
@@ -224,6 +226,10 @@ struct Reply {
   uint64_t map_size;
   uint64_t out[kScalars];
 };
+
+inline uint64_t present_period(const Reply& rp) {
+  return !rp.result && rp.scalars_out == 2 && !rp.struct_out_size && rp.out[0] == 1 ? rp.out[1] : 0;
+}
 
 // Infer the returned format from the reply. Older hosts ignore the second
 // input scalar and still return up to five triples per call.
