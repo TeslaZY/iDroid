@@ -7,6 +7,7 @@
 #include "bluetooth_audio.h"
 #include "bsd_aio.h"
 #include "fileport.h"
+#include "fsevents.h"
 #include "gpu.h"
 #include "home_cores.h"
 #include "hostlink.h"
@@ -94,6 +95,7 @@ pid_t fork_guest() {
   wifi::before_fork();
   hostlink::wifi_before_fork();
   fileport::before_fork();
+  fsevents::before_fork();
   trap::necp_before_fork();
   // IOSurface attach acquires its local lock before the GPU RAM lock.
   iosurface::before_fork();
@@ -131,6 +133,7 @@ pid_t fork_guest() {
   gpu::after_fork(child == 0);
   iosurface::after_fork(child == 0);
   trap::necp_after_fork();
+  fsevents::after_fork(child == 0);
   fileport::after_fork(child == 0);
   hostlink::wifi_after_fork(child == 0);
   wifi::after_fork(child == 0);
@@ -2916,11 +2919,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     memcpy(&type, act, 4);
     memcpy(&fd, act + 4, 4);
     if (type >= 0 && type <= 3 &&
-        (fileport::is_endpoint(fd) || is_image_fd(fd) || gpu::is_host_pidfd(fd))) continue;
+        (fileport::is_endpoint(fd) || fsevents::internal_fd(fd) || is_image_fd(fd) ||
+         gpu::is_host_pidfd(fd))) continue;
     if (type == 2) {
       int nfd;
       memcpy(&nfd, act + 8, 4);
-      if (fileport::is_endpoint(nfd) || is_image_fd(nfd) || gpu::is_host_pidfd(nfd)) continue;
+      if (fileport::is_endpoint(nfd) || fsevents::internal_fd(nfd) || is_image_fd(nfd) ||
+          gpu::is_host_pidfd(nfd)) continue;
       if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
     } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
     // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): drop

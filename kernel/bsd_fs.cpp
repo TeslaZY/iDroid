@@ -30,6 +30,7 @@
 
 #include "cred.h"
 #include "darwin.h"
+#include "fsevents.h"
 #include "diskimage.h"
 #include "download.h"
 #include "loader.h"
@@ -2482,6 +2483,10 @@ bool volume_root(const char* guest) {
   return false;
 }
 
+int32_t mounted_volume_dev(const char* guest_path) {
+  return mount_of(guest_path).fsid;
+}
+
 int32_t volume_dev(const char* host_path, bool* at_root) {
   if (at_root) *at_root = false;
   const size_t rl = path::root_len();
@@ -2667,6 +2672,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (mkdir(hp, want | 0700) != 0) { *out = Sys::fail(d::err(errno)); return true; }
       if ((want & 0700) != 0700) d::set_guest_mode(hp, -1, want);
       d::set_owner(hp, -1, proc::cred().euid, proc::cred().egid, true, true);
+      fsevents::publish(fsevents::Type::Directory, hp);
       *out = Sys::ok();
       return true;
     }
@@ -2703,7 +2709,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
-      *out = holds_fold_mount(hp) ? Sys::fail(d::EBUSY_) : host(rmdir(hp));
+      {
+        struct stat old;
+        const bool emit = fsevents::interested(fsevents::Type::Delete) && lstat(hp, &old) == 0;
+        *out = holds_fold_mount(hp) ? Sys::fail(d::EBUSY_) : host(rmdir(hp));
+        if (!out->err && emit) fsevents::publish(fsevents::Type::Delete, hp, &old);
+      }
       return true;
     case B_unlink: case B_unlinkat: {
       bool isat = n == B_unlinkat;
@@ -2718,7 +2729,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | d::AT_REMOVEDIR_DATALESS_));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       if (holds_fold_mount(hp)) { *out = Sys::fail(d::EBUSY_); return true; }
+      struct stat old;
+      const bool emit = fsevents::interested(fsevents::Type::Delete) && lstat(hp, &old) == 0;
       *out = rmd ? host(rmdir(hp)) : unlink_file(hp);
+      if (!out->err && emit) fsevents::publish(fsevents::Type::Delete, hp, &old);
       // A directory is not unlinked: XNU says EPERM of it, where Linux says EISDIR.
       if (!rmd && out->err == d::EISDIR_) *out = Sys::fail(d::EPERM_);
       return true;
@@ -2746,7 +2760,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
       if (fl & ~(0x6u | 0x10u)) ILOG(kMissing, "renameatx_np flags %#x", fl);
+      const auto event = lf & 2 ? fsevents::Type::Exchange : fsevents::Type::Rename;
+      struct stat old;
+      const bool emit = fsevents::interested(event) && lstat(hp, &old) == 0;
       *out = rename_files(hp, hp2, lf);
+      if (!out->err && emit && strcmp(hp, hp2)) fsevents::publish(event, hp, &old, hp2);
       return true;
     }
     case B_symlink: case B_symlinkat: {
@@ -2758,6 +2776,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       VolumePlaces places(hp);
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = host(symlink(gpath, hp));
+      if (!out->err) fsevents::publish(fsevents::Type::Create, hp);
       return true;
     }
     case B_link: case B_linkat: {
@@ -2965,6 +2984,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = checked_truncate(hp, static_cast<off_t>(a[1]));
+      if (!out->err) fsevents::publish(fsevents::Type::Content, hp);
       return true;
     case B_ftruncate:
       if (sandbox::fd_denied(static_cast<int>(a[0]), true)) { *out = Sys::fail(d::EPERM_); return true; }
@@ -2976,6 +2996,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         return true;
       }
       *out = host(ftruncate(static_cast<int>(a[0]), static_cast<off_t>(a[1])));
+      if (!out->err) fsevents::modified(static_cast<int>(a[0]));
       return true;
     // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
     // installs from stalling on host block-device flushes during boot.
