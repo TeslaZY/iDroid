@@ -2482,6 +2482,56 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	}
 }
 
+func TestRefreshMacLaunchdRestoresMediaKeyTrigger(t *testing.T) {
+	root := t.TempDir()
+	for _, dir := range []string{"xpc", "LaunchAgents", "LaunchAgents.orig", "LaunchDaemons"} {
+		if err := os.MkdirAll(filepath.Join(root, "System/Library", dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const key = "/System/Library/LaunchAgents/com.apple.rcd.plist"
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	agent := filepath.Join(root, key)
+	pruned := map[string]any{"Label": "com.apple.rcd"}
+	original := map[string]any{
+		"Label":        "com.apple.rcd",
+		"LaunchEvents": map[string]any{"com.apple.rcdevent.matching": map[string]any{"test": true}},
+	}
+	for path, job := range map[string]any{
+		agent: pruned,
+		filepath.Join(root, "System/Library/LaunchAgents.orig/com.apple.rcd.plist"): original,
+		cache:           map[string]any{"LaunchDaemons": map[string]any{key: pruned}},
+		cache + ".orig": map[string]any{"LaunchDaemons": map[string]any{key: original}},
+	} {
+		if err := writePlist(path, job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(cache), ".launchd.pruned"), []byte("mac-15\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshMacLaunchd(root); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{cache, agent} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if path == cache {
+			jobs, _ := doc["LaunchDaemons"].(map[string]any)
+			doc, _ = jobs[key].(map[string]any)
+		}
+		if !reflect.DeepEqual(doc, original) {
+			t.Errorf("%s: expected the original event-driven media key job, got %v", path, doc)
+		}
+	}
+}
+
 // TestRefreshMacLaunchdRestoresChronodFromOrig verifies an existing root pruned by the old
 // rules (mac-6), where the LaunchAgent and cache entry live only in .orig, and that a prune
 // with the new stamp restores them.
