@@ -15,13 +15,13 @@ Signed-off-by: TeslaZY <TeslaZY@outlook.com>
  1 file changed, 17 insertions(+), 4 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/fault.rs b/crates/metal2vulkan-runtime/src/fault.rs
-index c8f496aa703b8606c65e26eb783d80e2368c115b..993c38649b0d730c630b3b0825a8f3b1d07425f0 100644
+index 586ce46fcffb2564ddede99f8c138fce3b567342..73d764baca580ebd03a39d9ad3b91e31f63d9666 100644
 --- a/crates/metal2vulkan-runtime/src/fault.rs
 +++ b/crates/metal2vulkan-runtime/src/fault.rs
-@@ -764,10 +764,23 @@ impl fmt::Debug for FaultAddress {
- /// lost, never comes here.
- pub(crate) fn report(core: &Core, mut loss: DeviceLoss) -> DeviceLoss {
-     let first = !core.work.lock().lost();
+@@ -775,10 +775,23 @@ pub(crate) fn report(core: &Core, mut loss: DeviceLoss) -> DeviceLoss {
+     // For the device tests: a live device's stand-in for a lost one has no report to read.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     let first = first && !core.lost_answers.load(std::sync::atomic::Ordering::SeqCst);
 -    loss.fault = (first && loss.result == vk::Result::ERROR_DEVICE_LOST)
 -        .then(|| read(core))
 -        .flatten()

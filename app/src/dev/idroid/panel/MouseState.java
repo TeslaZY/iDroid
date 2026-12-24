@@ -48,6 +48,8 @@ final class MouseState {
         // A mouse with media keys is non-alphabetic, even if named "Keyboard".
         private final boolean keyboard;
         private boolean published, positioned;
+        /** A pen standing in for a mouse (pen): its events stay its own, so it takes no capture. */
+        private boolean pen;
         private float lastX, lastY;
 
         // InputDevice lists wheel axes but has no mouse button count. Expose
@@ -72,8 +74,19 @@ final class MouseState {
             this.name = name;
         }
 
+        /**
+         * A pen as a mouse on an iPhone (PenState's mouse target): iOS draws a pointer only for
+         * a connected mouse, so the pen's pointer needs a slot, though it sends no mouse report.
+         */
+        static Device pen(int id, int vendor, int product, String descriptor, String name) {
+            Device d = new Device(id, vendor, product, descriptor, name,
+                    InputDevice.KEYBOARD_TYPE_NONE, false, false);
+            d.pen = true;
+            return d;
+        }
+
         private boolean same(Device d) {
-            return id == d.id && keyboard == d.keyboard && vendor == d.vendor && product == d.product
+            return id == d.id && pen == d.pen && keyboard == d.keyboard && vendor == d.vendor && product == d.product
                     && descriptor.equals(d.descriptor) && name.equals(d.name);
         }
     }
@@ -97,7 +110,8 @@ final class MouseState {
     // during boot/reconnect, but never deliver samples until the link is ready.
     boolean shouldCapture() {
         if (!focused) return false;
-        for (Device d : slots) if (d != null && d.published) return true;
+        // A pen's events reach the view uncaptured, hovering and touching (Device.pen).
+        for (Device d : slots) if (d != null && d.published && !d.pen) return true;
         return false;
     }
 

@@ -856,7 +856,10 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     st.st_ino = 2;
   else
     record_inode_path(devid, st.st_ino, guest_path, listed);
-  uint64_t parent_ino = vol_root ? 1 : 2;
+  // On macOS the two roots of the joined System/Data tree report themselves
+  // as their parent. Keep object 1 for the roots of other volumes.
+  const bool joined_volume = d::g_macos_ssv && (mnt.fsid == kMacMounts[0].fsid || mnt.fsid == kMacData.fsid);
+  uint64_t parent_ino = vol_root && !joined_volume ? 1 : 2;
   if (!vol_root && (rc & (0x80u | 0x4000000u))) {
     const char* slash = strrchr(guest_path, '/');
     if (slash && slash > guest_path) {

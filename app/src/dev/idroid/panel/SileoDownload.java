@@ -196,7 +196,7 @@ final class SileoDownload {
         }
         if (got != size) throw new IOException("less data than expected");
         StringBuilder hex = new StringBuilder(64);
-        for (byte b : digest.digest()) hex.append(String.format("%02x", b & 0xff));
+        for (byte b : digest.digest()) hex.append(String.format(java.util.Locale.ROOT, "%02x", b & 0xff));
         return hex.toString();
     }
 
