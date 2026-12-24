@@ -758,6 +758,10 @@ class Host {
                               rq.scalars_in > 2 ? rq.in[2] : 0, hide_epoch_.load(std::memory_order_relaxed),
                               rq.scalars_in > 3 ? static_cast<uint32_t>(rq.in[3]) : 0,
                               rq.scalars_in > 4 ? rq.in[4] : 0, frame ? &*frame : nullptr);
+          if (rq.scalars_out == 2 && !rp.result && rp.out[0] == 1 && display_out_) {
+            rp.out[1] = display_out_->display_period_ns();
+            rp.scalars_out = 2;
+          }
           if (frame) {
             frame->mark(FrameTrace::Returned);
             frame->finish(static_cast<uint32_t>(rp.result));

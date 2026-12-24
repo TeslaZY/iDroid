@@ -4,7 +4,56 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "display_link.h"
+
 namespace idroid {
+
+// For a direct swap without a release event the producer can be paced only at
+// the call boundary. Reserve the return time, never delay submitting the picture.
+// Protected by g_swaps_lock. Times and periods are CLOCK_MONOTONIC nanoseconds.
+class EventlessPace {
+ public:
+  uint64_t epoch() const { return epoch_; }
+  void reset() {
+    ++epoch_;
+    period_ = seen_ = deadline_ = 0;
+  }
+
+  // An in-flight present may predate a blank or a switch to event-backed swaps.
+  // Match DisplayPace's 12.5% threshold and ignore absent/invalid panel rates.
+  bool feedback(uint64_t epoch, uint64_t guest, uint64_t live, uint64_t now) {
+    if (epoch != epoch_) return false;
+    if (!guest || live < kDisplayRefreshPeriodMinNs || live > kDisplayRefreshPeriodMaxNs ||
+        live <= guest || live - guest <= guest / 8)
+      live = 0;
+    seen_ = now;
+    if (live == period_) return false;
+    period_ = live;
+    deadline_ = 0;
+    return true;
+  }
+
+  uint64_t reserve(uint64_t now) {
+    if (!period_) return 0;
+    if (now < seen_ || now - seen_ >= 4 * period_) {
+      reset();
+      return 0;
+    }
+    // Never build a backlog of waits across concurrent callers. After a
+    // missed slot resume from now, without issuing a burst to catch up.
+    if (deadline_ > now) return 0;
+    const uint64_t remaining = deadline_ && now - deadline_ < period_ ? period_ - (now - deadline_) : 0;
+    deadline_ = now + remaining;
+    return remaining ? deadline_ : 0;
+  }
+
+  bool pending(uint64_t epoch, uint64_t deadline) const {
+    return deadline && epoch == epoch_ && deadline == deadline_;
+  }
+
+ private:
+  uint64_t epoch_ = 1, period_ = 0, seen_ = 0, deadline_ = 0;
+};
 
 // The guest requests a refresh. Keep a steady number of extra refreshes when
 // delivery repeatedly misses it. A reduction costs a picture, so demand more

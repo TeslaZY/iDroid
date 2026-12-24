@@ -52,6 +52,62 @@ struct Stream {
 int main() {
   {
     using namespace idroid::gpulink;
+    Reply reply{};
+    reply.out[0] = 1;
+    reply.out[1] = k60;
+    reply.scalars_out = 1;
+    check(!present_period(reply), "old hosts do not imply a cap");
+    reply.scalars_out = 2;
+    check(present_period(reply) == k60, "a copied surface can carry its display period");
+    reply.out[0] = 0;
+    check(!present_period(reply), "pending copies give no rate");
+    reply.out[0] = 1;
+    reply.result = -1;
+    check(!present_period(reply), "rejected presents give no rate");
+  }
+  {
+    idroid::EventlessPace pace;
+    const auto now = 1000 * kMs;
+    const auto epoch = pace.epoch();
+    for (uint64_t live : {uint64_t{0}, k120, k120 + k120 / 8, 100 * kMs, UINT64_MAX})
+      check(!pace.feedback(epoch, k120, live, now) && !pace.reserve(now), "no cap at matching or invalid rates");
+    check(pace.feedback(epoch, k120, k60, now) && !pace.reserve(now), "first picture after downshift returns now");
+    const auto deadline = pace.reserve(now + 10 * kMs);
+    check(deadline == now + k60 && pace.pending(epoch, deadline), "only wait the remainder of one live period");
+    check(!pace.reserve(now + 11 * kMs), "no backlog of producer waits");
+    check(pace.feedback(epoch, k120, k120, now + 12 * kMs) && !pace.pending(epoch, deadline),
+          "120 Hz recovery cancels pending return");
+    pace.feedback(epoch, k120, k60, now + 13 * kMs);
+    pace.reserve(now + 14 * kMs);
+    const auto second = pace.reserve(now + 15 * kMs);
+    pace.reset();
+    check(second && !pace.pending(epoch, second) && !pace.feedback(epoch, k120, k60, now + 16 * kMs),
+          "blank cancels a wait and ignores pre-blank feedback");
+    pace.feedback(pace.epoch(), k120, k60, now);
+    check(!pace.reserve(now) && !pace.reserve(now + 2 * k60) &&
+              pace.reserve(now + 2 * k60 + kMs) == now + 3 * k60,
+          "slow producer pays no delay and gets no catch-up burst");
+    check(!pace.reserve(now + 4 * k60) && !pace.reserve(now + 4 * k60 + kMs),
+          "a stalled host cannot keep the cap alive");
+  }
+  {
+    // Repeatedly generate a picture in 10 ms. Only the capped part should change.
+    idroid::EventlessPace pace;
+    uint64_t now = 1000 * kMs;
+    bool good = true;
+    for (uint64_t period : {k120, k60, k120}) {
+      const auto start = now;
+      for (int i = 0; i < 120; ++i) {
+        now += 10 * kMs;
+        pace.feedback(pace.epoch(), k120, period, now);
+        now = std::max(now, pace.reserve(now));
+      }
+      good &= now - start == (period == k60 ? 10 * kMs + 119 * k60 : 1200 * kMs);
+    }
+    check(good, "120 to 60 to 120 Hz changes only the capped segment");
+  }
+  {
+    using namespace idroid::gpulink;
     Shown out[kShownMax]{};
     for (unsigned flags : {0u, kTimeline, kTransit, kTimeline | kTransit}) {
       const unsigned stride = shown_stride(flags);
