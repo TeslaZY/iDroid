@@ -214,6 +214,9 @@ bool on_attached_volume(const char* host_path);
 // guest mount. By host path (resolved, as path::resolve leaves it) or descriptor; -1 when
 // the file is outside the guest's root (pipes, sockets, the host's device nodes).
 int32_t volume_dev(const char* host_path, bool* at_root = nullptr);
+// The fsid reported by statfs for a resolved guest path, including the backing
+// Data volume for a Mac firmlink.
+int32_t mounted_volume_dev(const char* guest_path);
 // Whether the file at host_path answers to fsid: the device it reports (volume_dev), or, for
 // a file on a Mac's firmlinked trees (/Users, /Applications, ...), also the Data volume's own
 // fsid, which statfs and ATTR_CMNEXT_REALFSID give for it.
