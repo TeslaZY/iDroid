@@ -51,7 +51,8 @@
 class DisplayOut {
  public:
   // `say` writes a line of the host's log.
-  explicit DisplayOut(void (*say)(const char* fmt, ...)) : say_(say) {}
+  explicit DisplayOut(void (*say)(const char* fmt, ...), bool trace_frames = false)
+      : say_(say), trace_frames_(trace_frames) {}
 
   bool start(uint32_t width, uint32_t height, const std::string& relay) {
     width_ = width, height_ = height, relay_ = relay;
@@ -442,6 +443,9 @@ class DisplayOut {
     } else if (swap) {
       shown_locked({swap, 0, 0});
     }
+    if (trace_frames_)
+      say_("frame sent: swap=%u display=%u sure=%d awaited=%d ns=%llu period=%lld", swap, seq, sure, awaited,
+           static_cast<unsigned long long>(mono_ns()), static_cast<long long>(display_period_ns()));
     ++frames_;
     const double t = now();
     if (!since_) since_ = t;
@@ -582,6 +586,9 @@ class DisplayOut {
           uint64_t sent = 0;
           if (const uint32_t swap = frame_swaps_.on_glass(p.a, &timed, &sent)) {
             const uint64_t glass = timed ? (static_cast<uint64_t>(p.c) << 32 | p.b) : 0;
+            if (trace_frames_)
+              say_("frame feedback: swap=%u display=%u timed=%d glass=%llu lead=%u age=%llu", swap, p.a, timed,
+                   static_cast<unsigned long long>(glass), p.d, static_cast<unsigned long long>(ready_age));
             const uint64_t age = sent && glass > sent && glass - sent <= UINT32_MAX ? glass - sent : 0;
             const uint64_t transit = ready_age && ready_age < age ? age - ready_age : 0;
             if (timed) shown_locked({swap, glass, p.d, budget, (age << 32) | transit});
@@ -648,6 +655,7 @@ class DisplayOut {
   }
 
   void (*say_)(const char* fmt, ...);
+  const bool trace_frames_;
   uint32_t width_ = 0, height_ = 0;
   std::string relay_;
   bool panvk_ = false;
