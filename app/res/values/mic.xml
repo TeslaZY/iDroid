@@ -1,8 +1,14 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="mic_input">Microphone</string>
+    <string name="mic_source">Microphone source</string>
+    <string name="mic_system">Android default input</string>
+    <string name="mic_auto">Automatic · Prefer Bluetooth and switch to the built-in microphone when unavailable</string>
+    <string name="mic_headset">Bluetooth headset only · Silent when unavailable</string>
     <string name="mic_disabled">Off · The microphone will be hidden the next time iOS starts.</string>
     <string name="mic_enabled">On · Available from the next iOS startup while iDroid has focus.</string>
+    <string name="mic_mac_disabled">Off · The microphone will be hidden the next time macOS starts.</string>
+    <string name="mic_mac_enabled">On · Start recording in the foreground after the next macOS startup. An active recording can continue for up to 12 seconds under a popup while the window stays visible. Locking the screen or leaving the app stops capture.</string>
     <string name="mic_denied">Allow microphone access for iDroid in Android settings, then return here and turn on the microphone.</string>
     <string name="mic_revoked">On, permission missing. Tap to turn off.</string>
 </resources>
