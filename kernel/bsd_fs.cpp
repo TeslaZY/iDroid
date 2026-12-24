@@ -1362,6 +1362,18 @@ void event_created(const char* host) {
   made.post();  // nothing if it is gone again already, which its own event tells
 }
 
+void event_modified(int fd) {
+  if (!fsevents::wanted(fsevents::kContent)) return;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || !st.st_nlink) return;
+  char proc_path[64], host[path::kMax];
+  path::format_proc_self_fd(proc_path, sizeof proc_path, fd);
+  ssize_t len = readlink(proc_path, host, sizeof host - 1);
+  if (len <= 0 || static_cast<size_t>(len) >= sizeof host - 1) return;
+  host[len] = 0;
+  EventFile(fsevents::kContent, host).post();
+}
+
 // A document ID follows an ordinary move. A safe save instead replaces
 // the contents behind an existing name: NSData uses rename, NSFileVersion
 // swaps a temporary file with the document. Keep the ID at that name.
@@ -3065,6 +3077,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = checked_truncate(hp, static_cast<off_t>(a[1]));
+      if (!out->err) EventFile(fsevents::kContent, hp).post();
       return true;
     case B_ftruncate:
       if (sandbox::fd_denied(static_cast<int>(a[0]), true)) { *out = Sys::fail(d::EPERM_); return true; }
@@ -3076,6 +3089,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         return true;
       }
       *out = host(ftruncate(static_cast<int>(a[0]), static_cast<off_t>(a[1])));
+      if (!out->err) event_modified(static_cast<int>(a[0]));
       return true;
     // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
     // installs from stalling on host block-device flushes during boot.
