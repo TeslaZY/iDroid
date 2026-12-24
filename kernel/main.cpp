@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <dirent.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -403,6 +404,10 @@ int main(int argc, char** argv) {
     if (wait_wifi && !wifi::wait_for_report_until(deadline))
       logf("ikernel: wifi link: no initial reading");
   }
+  // Android's Zygote starts app processes with umask 0077; XNU's PID 1 starts with CMASK
+  // (0022). Reset it right before entering the guest so daemons like macOS's installd do not
+  // create /Applications folders as 0700 root:wheel (unreadable by user darwin).
+  umask(0022);
   install_signal_handlers();
   install_seccomp();
   char* gargv[64];

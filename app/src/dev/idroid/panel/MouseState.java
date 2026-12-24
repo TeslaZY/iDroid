@@ -27,6 +27,14 @@ final class MouseState {
                 || (sources & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE;
     }
 
+    /** Whether an Android InputDevice belongs in the panel's mouse inventory.
+     * Built-in non-external devices (such as fingerprint or key drivers that also
+     * advertise SOURCE_MOUSE) are excluded, matching Keyboard.isKeyboard, so they
+     * cannot hold pointer capture and disable pen tablets. */
+    static boolean isMouseDevice(boolean virtual, boolean enabled, boolean external, int sources) {
+        return !virtual && enabled && external && mouseSource(sources);
+    }
+
     // Unlike a device's combined capabilities, this is the source of one
     // event. A composite's touch and joystick axes must stay on their paths.
     static boolean mouseEventSource(int source) {
@@ -236,17 +244,7 @@ final class MouseState {
         emit(nanos, i, down ? d.buttons | bit : d.buttons & ~bit, 0, 0, 0, 0);
     }
 
-    // Android keeps the window in portrait. Rotate relative movement to the panel,
-    // not absolute window coordinates or the logical H/V axes of a scroll wheel.
-    static float panelX(int o, float x, float y) {
-        return o == 3 ? -y : o == 4 ? y : o == 2 ? -x : x;
-    }
-
-    static float panelY(int o, float x, float y) {
-        return o == 3 ? x : o == 4 ? -x : o == 2 ? -y : y;
-    }
-
-    void sample(long nanos, int i, int action, int button, int state, int orientation,
+    void sample(long nanos, int i, int action, int button, int state,
                 boolean relative, float x, float y, float rx, float ry, float sx, float sy) {
         if (!active()) return;
         Device d = slots[i];
@@ -277,7 +275,9 @@ final class MouseState {
         }
         // MotionEvent bits 5 and 6 are stylus buttons, not mouse buttons 6 and 7.
         int buttons = (state & MOTION_BUTTONS) | d.keys;
-        emit(nanos, i, buttons, panelX(orientation, dx, dy), panelY(orientation, dx, dy), sx, sy);
+        // IDMR is relative HID motion. Right and down follow the desktop even
+        // when the guest rotates its panel (for example, landscape on DeX).
+        emit(nanos, i, buttons, dx, dy, sx, sy);
     }
 
     private void emit(long nanos, int i, int buttons, float x, float y, float sx, float sy) {

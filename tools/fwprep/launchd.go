@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v40\n"
+const launchdPruneVersion = "p1-2-v41\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -206,6 +206,10 @@ var launchdDisabledLabels = []string{
 	"com.apple.routined",
 	"com.apple.Maps.mapspushd",
 	"com.apple.findmy.findmybeaconingd",
+	// Find My Friends background location reporter: once an Apple Account is signed in,
+	// wakes via APS/IDS and repeatedly requests forced (ShouldForce=YES) account renewals
+	// from accountsd, starving interactive account operations such as Sign Out.
+	"com.apple.icloud.fmflocatord",
 	"com.apple.pipelined",
 
 	// Screen Time / Family Controls / MDM.
@@ -587,7 +591,10 @@ func launchdPruneStamp(root string) string {
 	if isTV(root) {
 		return strings.TrimSpace(launchdPruneVersion) + "-tv1\n"
 	}
-	if !isWatch(root) && !hasAppCryptex(root) {
+	if isWatch(root) {
+		return strings.TrimSpace(launchdPruneVersion) + "-watch1\n"
+	}
+	if !hasAppCryptex(root) {
 		return strings.TrimSuffix(launchdPruneVersion, "\n") + "-noapp\n"
 	}
 	return launchdPruneVersion
@@ -726,10 +733,8 @@ var watchOwnLabels = map[string]bool{
 	"com.apple.watchpresenced":             true,
 }
 
-// Disabled on a watch only: healthlited asserts the Mach timebase is the Apple chips' 125/3,
-// and here the guest reads the host's counter, whose rate is the host's. locationd: a watch's
-// registry has no motion sensors to serve (registry.go), and it was never run there, nor
-// was passd.
+// Disabled on a watch only. The raw accelerometer uses the HID path
+// directly. It does not require locationd's device motion services.
 var watchDisabledLabels = []string{
 	"com.apple.deviceconfigurationd",
 	"com.apple.DeviceConfigurationAgent",
@@ -739,7 +744,6 @@ var watchDisabledLabels = []string{
 	"com.apple.spotlight.IndexAgent",
 	"com.apple.homed",
 	"com.apple.rapportd",
-	"com.apple.healthlited",
 	"com.apple.locationd",
 	"com.apple.passd",
 }
@@ -992,7 +996,7 @@ func ownJobs(root string, lds map[string]any) bool {
 
 // Match kernel/identity.cpp: a phone root normally has no identity file.
 // iPadOS also reports iPhone OS, so ProductName alone is insufficient.
-func carPlayPhone(root string) bool {
+func phoneRoot(root string) bool {
 	switch productName(root) {
 	case "", "iPhone OS", "iOS":
 	default:
@@ -1013,6 +1017,7 @@ func carPlayPhone(root string) bool {
 func jobCmd(args []string) (result error) {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
+	companion := fl.Bool("watch-companion", false, "restore WatchConnectivity on demand on iPhone")
 	carPlay := fl.Bool("carplay", false, "restore the iPhone's CarPlay services on demand")
 	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
 	islandFill := fl.String("island-fill", "", "yes or no: draw the idle Dynamic Island pill in SpringBoard; empty: leave it")
@@ -1035,6 +1040,10 @@ func jobCmd(args []string) (result error) {
 		}
 		if err := pruneLaunchdCache(*root); err != nil {
 			return err
+		}
+		// Best-effort recovery: a scan error must not block the remaining boot jobs.
+		if err := quarantineZeroedContainerDBs(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot check container databases: %v\n", err)
 		}
 		return refreshSoftPacga(*root, pacgaProbe)
 	}
@@ -1105,6 +1114,10 @@ func jobCmd(args []string) (result error) {
 	if err := syncTweakDaemons(*root, *packages && !isWatch(*root)); err != nil {
 		fmt.Fprintf(os.Stderr, "fwprep: cannot list the daemons tweaks ask for: %v\n", err)
 	}
+	// Older installs also need the one-time watch setup default.
+	if err := seedWatchRestore(*root); err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot initialize watch restore status: %v\n", err)
+	}
 	if !isWatch(*root) && (*islandFill != "" || *lockscreen != "") {
 		// One write for both keys, so neither sync undoes the other. An empty
 		// -lockscreen keeps the recovery behaviour (SBDontLockEver restored where an
@@ -1133,10 +1146,13 @@ func jobCmd(args []string) (result error) {
 			packagesErr = errors.Join(packagesErr, fmt.Errorf("the packages' IOKit services are still listed: %w", err))
 		}
 	}
-	// Use a single set for both the launchd cache and disabled.plist. This
-	// boot option is independent of packages and never edits the saved .orig.
-	display := *carPlay && carPlayPhone(*root)
-	if display {
+	// CarPlay and WatchConnectivity share the package restoration path so
+	// the job cache and disabled.plist agree without editing the saved .orig.
+	phone := (*carPlay || *companion) && phoneRoot(*root)
+	if phone && *companion {
+		restored["com.apple.wcd"] = true
+	}
+	if phone && *carPlay {
 		restored["com.apple.carkitd"] = true
 		restored["com.apple.caraccessoryd"] = true
 	}
@@ -1182,10 +1198,10 @@ func jobCmd(args []string) (result error) {
 		return err
 	}
 	// Once the cache is whole and made of the firmware's again, where it had to be: the jobs
-	// requested by CarPlay or packages' IOKit services.
+	// requested by CarPlay, the watch companion or packages' IOKit services.
 	if len(restored) > 0 {
 		if err := syncRestoredJobs(*root, restored); err != nil {
-			if display {
+			if phone {
 				return fmt.Errorf("restore optional firmware jobs: %w", err)
 			}
 			fmt.Fprintf(os.Stderr, "fwprep: cannot bring back the jobs of the packages' IOKit services: %v\n", err)
@@ -1204,6 +1220,11 @@ func jobCmd(args []string) (result error) {
 	}
 	// The app runs this before every boot.
 	clearSetAside(*root)
+	// Best-effort recovery: a scan error must not fail `fwprep job` (which disables
+	// CarPlay in GuestFiles.java) or hold back poster quarantine.
+	if err := quarantineZeroedContainerDBs(*root); err != nil {
+		fmt.Fprintf(os.Stderr, "fwprep: cannot check container databases: %v\n", err)
+	}
 	// Last: a failure here must not hold the other jobs back.
 	return quarantineBrokenPosters(*root)
 }

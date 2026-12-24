@@ -95,6 +95,7 @@ func extractOTA(im *image, treeName, treePath, dest string, opts otaOptions, pro
 			progress(w.files.Load(), w.bytes.Load())
 		}
 	}()
+	defer w.wg.Wait()
 
 	inner := newAAReader(&otaSegments{outer: newAAReader(io.NewSectionReader(im.source, 0, im.size))})
 	var links []byte
@@ -283,7 +284,7 @@ func (w *otaWriter) entry(a *aaReader, e *aaEntry) error {
 			w.dirs = append(w.dirs, dirMode{path: p, mode: mode})
 		}
 	case 'L':
-		os.Remove(p)
+		unlink(p)
 		return os.Symlink(e.link, p)
 	case 'F':
 		mode := entryMode(e, 0o644) | 0o600

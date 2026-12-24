@@ -465,16 +465,17 @@ func hfsWalkLeaves(t *hfsFork, fn func(key, data []byte) error) error {
 	}
 	nodeSize := int64(be.Uint16(head[32:]))
 	first := be.Uint32(head[24:])
-	total := be.Uint32(head[36:])
 	if nodeSize < 512 || nodeSize > 65536 || nodeSize&(nodeSize-1) != 0 {
 		return errors.New("B-tree with a bad node size")
 	}
+	maxNodes := t.size / nodeSize
 	node := make([]byte, nodeSize)
-	seen := 0
+	visited := make(map[uint32]struct{})
 	for n := first; n != 0; n = be.Uint32(node[0:]) {
-		if seen++; seen > int(total)+1 {
+		if _, ok := visited[n]; ok || int64(len(visited)) >= maxNodes {
 			return errors.New("B-tree leaf chain loops")
 		}
+		visited[n] = struct{}{}
 		if _, err := t.ReadAt(node, int64(n)*nodeSize); err != nil {
 			return err
 		}
@@ -919,7 +920,7 @@ func (v *hfsVolume) extract(dest string, q []byte) error {
 						continue
 					}
 				}
-				os.Remove(p)
+				unlink(p)
 				if err := os.Symlink(string(target), p); err != nil {
 					fail(err)
 				}
@@ -1149,6 +1150,8 @@ type appHFSVolume struct {
 	hfsVolume
 	children map[uint64][]apfs.Entry
 	files    map[uint64][]byte
+	attrDesc []byte                // the attributes file's HFSPlusForkData
+	xattrs   map[uint32][]*hfsAttr // read for the first compressed file
 }
 
 // UDIF's block tables already delimit the partitions, including those of
@@ -1173,7 +1176,8 @@ func hfsCatalog(d *udif) (*appHFSVolume, error) {
 		}
 		v := &appHFSVolume{hfsVolume: hfsVolume{disk: vol, blockSize: be.Uint32(hdr[40:]), total: be.Uint32(hdr[44:])},
 			children: make(map[uint64][]apfs.Entry),
-			files:    make(map[uint64][]byte)}
+			files:    make(map[uint64][]byte),
+			attrDesc: hdr[352:432]}
 		if int64(v.blockSize) < 512 || int64(v.blockSize)&(int64(v.blockSize)-1) != 0 || int64(v.total) > part.length/int64(v.blockSize) {
 			return nil, errHFS
 		}
@@ -1303,15 +1307,61 @@ func (v *appHFSVolume) ReadDirID(id uint64) ([]apfs.Entry, error) {
 
 func (v *appHFSVolume) open(item apfs.Entry) (appFile, error) {
 	// HFSPlusCatalogFile and HFSPlusBSDInfo. Refuse partial copies of
-	// compressed files, resource forks and hard-link records.
+	// resource forks and hard-link records.
 	be := binary.BigEndian
 	r := v.files[item.ID]
-	if len(r) < 248 || r[41]&0x20 != 0 || be.Uint64(r[168:]) != 0 || string(r[48:56]) == "hlnkhfs+" || string(r[48:56]) == "fdrpMACS" {
+	if len(r) < 248 || string(r[48:56]) == "hlnkhfs+" || string(r[48:56]) == "fdrpMACS" {
+		return appFile{}, errDMGFormat
+	}
+	if r[41]&hfsCompressed != 0 && item.Type == uint16(types.DT_REG) {
+		return v.openCompressed(uint32(item.ID), r)
+	}
+	if r[41]&hfsCompressed != 0 || be.Uint64(r[168:]) != 0 {
 		return appFile{}, errDMGFormat
 	}
 	fork, err := v.fork(r[88:168])
 	if err != nil {
 		return appFile{}, err
 	}
-	return appFile{fork, fork.size, be.Uint16(r[42:])&0111 != 0}, nil
+	return appFile{ReaderAt: fork, size: fork.size, executable: be.Uint16(r[42:])&0111 != 0}, nil
+}
+
+// openCompressed opens a file compressed by HFS+: its contents are in its
+// com.apple.decmpfs attribute or its resource fork (decmpfs.go).
+func (v *appHFSVolume) openCompressed(id uint32, r []byte) (appFile, error) {
+	be := binary.BigEndian
+	if v.xattrs == nil {
+		tree, err := v.fork(v.attrDesc)
+		if err != nil {
+			return appFile{}, err
+		}
+		if tree.size == 0 || tree.size > 96<<20 {
+			return appFile{}, errDMGFormat
+		}
+		v.attrs = tree
+		if v.xattrs, err = v.readAttributes(); err != nil {
+			return appFile{}, err
+		}
+	}
+	a := findAttr(v.xattrs[id], decmpfsName)
+	if a == nil {
+		return appFile{}, errDMGFormat
+	}
+	attr, err := a.attrValue()
+	if err != nil {
+		return appFile{}, err
+	}
+	kind, size, err := decmpfsHeader(attr)
+	if err != nil {
+		return appFile{}, err
+	}
+	rsrc, err := v.fork(r[168:248])
+	if err != nil {
+		return appFile{}, err
+	}
+	if rsrc.size != 0 && !decmpfsInResource(kind) {
+		return appFile{}, errDMGFormat // a resource fork of its own
+	}
+	return appFile{size: int64(size), executable: be.Uint16(r[42:])&0111 != 0,
+		unpack: func(w io.Writer) error { return decmpfsWrite(w, attr, rsrc, rsrc.size) }}, nil
 }

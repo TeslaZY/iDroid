@@ -76,5 +76,8 @@ Runtime-avoid-multisample-tile-reads-on-PowerVR-buil.patch
 Keep-declared-write-usage-on-two-plane-XR10-surfaces.patch
 Runtime-record-passes-inline-in-dynamic-rendering-on.patch
 Place-Shared-heap-images-separately-when-the-image-e.patch
+Use-in-place-XR-blending-past-the-dual-source-attach.patch
+The-input-attachment-reads-row-covers-every-Qualcomm.patch
 Refresh-shader-API-and-runtime-records-for-the-rebas.patch
+Count-an-asynchronous-copy-s-loops-in-32-bits.patch
 Runtime-choose-the-zero-source-memory-type-from-its-.patch
