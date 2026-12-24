@@ -6,6 +6,7 @@ Subject: [PATCH] Runtime: allow default layout for indexed 4096x2176 BGRA
 
 On M367FC the Apps grid repeatedly preloads 1920x1408 regions of two larger private images. The guarded default layout reduced median GPU time around those copies from 169 to 97 us in a warm diagnostic run. Select by backing extent, not render area. Retain the exact usage, reach and allocation checks, snapshot, ordered refill and fallback. Cover adjacent extents, non-indexed and storage images in the predicate test.
 
+Upstream-Status: Inappropriate [local M367FC tuning pending cross-device validation]
 Signed-off-by: TeslaZY <TeslaZY@outlook.com>
 ---
  crates/metal2vulkan-runtime/src/texture.rs | 24 +++++++++++++++++++++-

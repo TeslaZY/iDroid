@@ -6,6 +6,7 @@ Subject: [PATCH] Runtime: select guarded BGRA layouts by access instead of
 
 Identify private, single-sample, shadow-backed colour targets by their effective Metal access and exact Vulkan usage. A renderable shadow must also have an eligible parent. Keep transfer-only snapshots, storage, feedback, heap placement and external memory on the existing path. Test nonstandard dimensions and implicit writes.
 
+Upstream-Status: Inappropriate [local M367FC tuning pending cross-device validation]
 Signed-off-by: TeslaZY <TeslaZY@outlook.com>
 ---
  crates/metal2vulkan-runtime/src/texture.rs | 308 ++++++++++-----------
