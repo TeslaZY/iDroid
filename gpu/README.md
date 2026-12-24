@@ -482,8 +482,24 @@ and reports truncation. Leave the variable unset for frame-rate comparisons.
 
 For a device loss, use `--trace-pipelines` to log the guest pipeline IDs and their
 shader names at creation. Match a pipeline state ID in the driver's outstanding work
-to a `pipeline 0x…` line from the same run. This works even if the command buffer
-never completes. It does not trace draws or identify which instruction faulted.
+to a `pipeline 0x…` line from the same run. The context line identifies its client.
+This works even if the command buffer never completes. It does not identify which
+instruction faulted. With `--trace-draws`, SIGUSR1 also reports a limited number of
+pending draw summaries. A failed completion logs a short summary before its
+submission entry is removed.
+
+For intermittent stalls, `--trace-faults` captures pipeline names and bounded draw
+summaries without logging normal completions or dumping compute buffer contents.
+A failed completion prints its summary, and SIGUSR1 dumps summaries for buffers
+that have not retired. The first colour target's dimensions describe the base
+level. Its optional `@level/slice/depthPlane` suffix gives the attachment's
+subresource (all zero when absent). A binding with the same object ID does
+not tell you which level the shader sampled. Pending summaries share up to
+128 chunks of 700 bytes across at most 32 buffers, capped at 25 chunks per
+buffer in fault mode. Match the summary's `cb` to the guest command buffer in
+the runtime's record from the same boot. A split submission can have several
+records for one buffer. The runtime queue index and guest queue ID have different
+namespaces. A partial summary can omit later draws from a large command buffer.
 
 `--trace-draws` is `--trace` with each render pass opened up: the fragment function of
 every pipeline the pass sets, with `*N` for the draws made with it, the scissors, the
