@@ -7,7 +7,9 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /** Main-thread state of the panel's mice. Only Android constants here, so the same
@@ -17,6 +19,51 @@ final class MouseState {
     private static final int SLOTS = 8;
     private static final int MOTION_BUTTONS = MotionEvent.BUTTON_PRIMARY | MotionEvent.BUTTON_SECONDARY
             | MotionEvent.BUTTON_TERTIARY | MotionEvent.BUTTON_BACK | MotionEvent.BUTTON_FORWARD;
+
+    // macOS receives one pointer. Combine its buttons without letting one device
+    // release another device's drag or a move after focus loss begin a new press.
+    static final class SharedButtons {
+        private final Map<Integer, Integer> devices = new HashMap<>();
+
+        int sample(int device, int action, int reported, int changed, boolean positionValid) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) return remove(device);
+            reported &= MOTION_BUTTONS;
+            changed &= MOTION_BUTTONS;
+            if (action == MotionEvent.ACTION_BUTTON_PRESS) reported |= changed;
+            if (action == MotionEvent.ACTION_BUTTON_RELEASE) reported &= ~changed;
+            int accepted = devices.getOrDefault(device, 0);
+            if (positionValid && action == MotionEvent.ACTION_DOWN) accepted |= reported;
+            if (positionValid && action == MotionEvent.ACTION_BUTTON_PRESS) {
+                accepted |= changed != 0 ? changed : reported;
+            }
+            accepted &= reported;
+            if (accepted != 0) devices.put(device, accepted);
+            else devices.remove(device);
+            return combined();
+        }
+
+        // PenState already resolves the tip and barrel transitions, including synthetic clicks.
+        int pen(int device, int buttons) {
+            if (buttons == 0) return remove(device);
+            devices.put(device, buttons);
+            return combined();
+        }
+
+        int remove(int device) {
+            devices.remove(device);
+            return combined();
+        }
+
+        void clear() {
+            devices.clear();
+        }
+
+        private int combined() {
+            int mask = 0;
+            for (int buttons : devices.values()) mask |= buttons;
+            return mask;
+        }
+    }
 
     static boolean mouseSource(int sources) {
         // A pen tablet advertises a mouse collection next to its digitizer

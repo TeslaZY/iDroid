@@ -290,9 +290,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private float stylusX, stylusY;
     private boolean mouseHasLast;
     private final float[] mousePosition = new float[2];
+    private final MouseState.SharedButtons macMouseButtons = new MouseState.SharedButtons();
     private float mouseLastX, mouseLastY;
     private int mouseButtons;
     private boolean mouseSplashPress;  // a press the splash took: none of it goes to the desktop
+    private int mouseSplashDevice;
     private volatile boolean naturalScroll;
     /**
      * The GPU layer's count of frames when this boot began (clearFailure): a frame since then is
@@ -981,13 +983,24 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void cancelTouches() {
         long now = SystemClock.uptimeMillis() * 1000000L;
         cancelContacts(now);
-        if (link == null) return;
         mouseHasLast = false;
         mouseSplashPress = false;
-        if (pen.reset() | mouseButtons != 0) {  // a pen's right click lets go too
-            mouseButtons = 0;
-            link.pointer(now, 0, 0, 0f, 0f);
-        }
+        boolean penHeld = pen.reset();
+        macMouseButtons.clear();
+        if (penHeld && mouseButtons == 0 && link != null) link.pointer(now, 0, 0, 0f, 0f);
+        else sendMouseButtons(now, 0);
+    }
+
+    void macMouseDeviceRemoved(int deviceId) {
+        mouseHasLast = false;
+        if (mouseSplashPress && mouseSplashDevice == deviceId) mouseSplashPress = false;
+        sendMouseButtons(SystemClock.uptimeMillis() * 1000000L, macMouseButtons.remove(deviceId));
+    }
+
+    private void sendMouseButtons(long now, int buttons) {
+        if (buttons == mouseButtons) return;
+        mouseButtons = buttons;
+        if (link != null) link.pointer(now, buttons, 0, 0f, 0f);
     }
 
     static final class PerformanceSnapshot {
@@ -1967,6 +1980,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (link != source) return;
         if (connection != 0 && !source.beginInput(connection)) return;
         mouseHasLast = false;
+        macMouseButtons.clear();
         mouseButtons = 0;
         // A press that began on the splash stays suppressed when the connection opens.
         if (connection == 0) mouseSplashPress = false;
@@ -2315,17 +2329,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return e.getPointerCount() > 0 && e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE;
     }
 
-    private static int mouseButtonMask(MotionEvent e) {
-        int s = e.getButtonState();
-        int mask = 0;
-        if ((s & MotionEvent.BUTTON_PRIMARY) != 0) mask |= 1;
-        if ((s & MotionEvent.BUTTON_SECONDARY) != 0) mask |= 2;
-        if ((s & MotionEvent.BUTTON_TERTIARY) != 0) mask |= 4;
-        if ((s & MotionEvent.BUTTON_BACK) != 0) mask |= 8;
-        if ((s & MotionEvent.BUTTON_FORWARD) != 0) mask |= 16;
-        return mask;
-    }
-
     /** Routes physical mouse and PC trackpad MotionEvents in macOS mode to host pointer/scroll packets. */
     boolean handleMouseEvent(MotionEvent e, int viewW, int viewH, boolean fromExternal) {
         if (!mac || link == null || !(isMouseEvent(e) || penMouse(e))) return false;
@@ -2344,12 +2347,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 }
                 // A press that ends while the splash still shows is over: the desktop's next
                 // press is its own, even with no hover between them.
-                if (action == MotionEvent.ACTION_DOWN) mouseSplashPress = true;
-                else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) mouseSplashPress = false;
+                if (action == MotionEvent.ACTION_DOWN) {
+                    mouseSplashPress = true;
+                    mouseSplashDevice = e.getDeviceId();
+                } else if (mouseSplashDevice == e.getDeviceId()
+                        && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)) {
+                    mouseSplashPress = false;
+                }
                 return true;
             }
         }
-        if (mouseSplashPress) {
+        if (mouseSplashPress && mouseSplashDevice == e.getDeviceId()) {
             // The press began on the splash: held through the fade, its moves and release are
             // not the desktop's (a click or drag there nobody aimed). Hover means it has ended.
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
@@ -2362,6 +2370,22 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             } else if (action != MotionEvent.ACTION_SCROLL) {
                 return true;
             }
+        }
+        if (Build.VERSION.SDK_INT >= 29
+                && e.getClassification() == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE) {
+            // Android sends a touchpad scroll as a synthetic press, moves and release.
+            // Its scroll axes already follow the Android touchpad direction setting.
+            // Consume the entire gesture so its synthetic position never moves the cursor.
+            if (action == MotionEvent.ACTION_MOVE) {
+                for (int h = 0; h < e.getHistorySize(); h++) {
+                    sendTrackpadScroll(
+                            e.getHistoricalAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE, h),
+                            e.getHistoricalAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE, h));
+                }
+                sendTrackpadScroll(e.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE),
+                        e.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE));
+            }
+            return true;
         }
         if (action == MotionEvent.ACTION_SCROLL) {
             float vy = e.getAxisValue(MotionEvent.AXIS_VSCROLL);
@@ -2376,10 +2400,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     // A relative device or a different panel can move the
                     // guest cursor without changing our last mouse position.
                     mouseHasLast = false;
-                    updateMousePointer(e, viewW, viewH, fromExternal, mouseButtons);
+                    updateMousePointer(e, viewW, viewH, fromExternal, true, -1);
                 }
-                // Android reports positive up/right. On the Mac pointer service
-                // positive wheel events advance the document down/right.
+                // Android reports positive up/right. The Mac wheel packet uses
+                // positive values to move the viewport up/left.
                 float sign = naturalScroll ? 1f : -1f;
                 link.wheel(vy * 3.0f * sign, -hx * 3.0f * sign);
             }
@@ -2392,15 +2416,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (action == MotionEvent.ACTION_CANCEL) {
             mouseHasLast = false;
             if (penMouse(e)) penButtons(e);  // the pen's stroke ends here too (PenState.tip)
-            if (mouseButtons != 0) {
-                mouseButtons = 0;
-                link.pointer(timeOf(e), 0, 0, 0f, 0f);
-            }
+            sendMouseButtons(timeOf(e), macMouseButtons.remove(e.getDeviceId()));
             return true;
         }
         if (penMouse(e)) penButtonClick(e, action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE);
-        updateMousePointer(e, viewW, viewH, fromExternal, penMouse(e) ? penButtons(e) : mouseButtonMask(e));
+        updateMousePointer(e, viewW, viewH, fromExternal, false, penMouse(e) ? penButtons(e) : -1);
         return true;
+    }
+
+    private void sendTrackpadScroll(float dx, float dy) {
+        // Same conversion as the guest's on-screen trackpad: 40 points per Mac wheel unit.
+        if (Float.isFinite(dx) && Float.isFinite(dy) && (dx != 0f || dy != 0f)) {
+            link.wheel(-dy / 40f, -dx / 40f);
+        }
     }
 
     /** A pen over a system that takes no Apple Pencil, as a mouse (penMouse). */
@@ -2457,16 +2485,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         link.pointer(timeOf(e), buttons, PanelLink.POINTER_ABSOLUTE, x, y);
     }
 
-    private void updateMousePointer(MotionEvent e, int viewW, int viewH, boolean fromExternal, int buttons) {
+    private void updateMousePointer(MotionEvent e, int viewW, int viewH, boolean fromExternal, boolean wheel, int penMask) {
         float x = e.getX(), y = e.getY();
-        if (!Float.isFinite(x) || !Float.isFinite(y)) return;
+        boolean positionValid;
         float nx, ny;
         synchronized (lock) {
-            if (!ExternalTrackpad.normalizeMouse(x, y, viewW, viewH,
-                    externalHolder != null, fromExternal,
-                    screen.left, screen.top, screen.width(), screen.height(), mousePosition)) return;
+            positionValid = Float.isFinite(x) && Float.isFinite(y)
+                    && ExternalTrackpad.normalizeMouse(x, y, viewW, viewH,
+                            externalHolder != null, fromExternal,
+                            screen.left, screen.top, screen.width(), screen.height(), mousePosition);
             nx = mousePosition[0];
             ny = mousePosition[1];
+        }
+        int buttons = wheel ? mouseButtons
+                : penMask >= 0 ? macMouseButtons.pen(e.getDeviceId(), positionValid ? penMask : 0)
+                : macMouseButtons.sample(e.getDeviceId(), e.getActionMasked(),
+                e.getButtonState(), e.getActionButton(), positionValid);
+        if (!positionValid) {
+            sendMouseButtons(timeOf(e), buttons);
+            return;
         }
         if (!mouseHasLast || nx != mouseLastX || ny != mouseLastY || buttons != mouseButtons) {
             mouseLastX = nx;
@@ -2563,8 +2600,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 break;
             case RIGHT_CLICK:
                 if (mac) {
-                    updateMousePointer(e, getWidth(), getHeight(), false, PenState.RIGHT);
-                    updateMousePointer(e, getWidth(), getHeight(), false, 0);
+                    updateMousePointer(e, getWidth(), getHeight(), false, false, PenState.RIGHT);
+                    updateMousePointer(e, getWidth(), getHeight(), false, false, 0);
                 } else {
                     penPointer(e, 0, PenState.RIGHT);
                     penPointer(e, 0, 0);
