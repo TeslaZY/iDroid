@@ -2979,11 +2979,13 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
       if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap_id, e);
   }
   if (!valid) return false;
+  bool resized = false;
   if (changed) {
     uint32_t old;
     {
       std::lock_guard<std::mutex> hold(g_front.lock);
       old = g_front.id;
+      resized = picture.width != g_front.picture.width || picture.height != g_front.picture.height;
       g_front.id = surface_id;
       g_front.picture = picture;
     }
@@ -2999,6 +3001,7 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   // shown only where the host's display lets go of the GPU picture it showed before.
   if (!swap && g_front_on_host.load()) gpu::present_surface(0);
   g_front_on_host.store(on_host);
+  if (resized && identity::mac()) hostlink::scanout_size(picture.width, picture.height);
   if (!on_host) hostlink::changed();
   // The host's screen tells of its swaps itself (carry_frame_info); of any other nothing does,
   // nor of those an older host shows.

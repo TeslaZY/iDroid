@@ -1345,6 +1345,7 @@ public class MainActivity extends Activity {
             return;
         }
         resumed = true;
+        if (mac && external != null) external.resumed(true);
         WifiLink.refreshScansInForeground();
         refreshPowerState();
         bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
@@ -1389,6 +1390,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        if (mac && external != null) external.resumed(false);
         releaseMacMediaSession();
         pinAttemptedThisResume = false;
         bluetooth.focus(false);

@@ -385,6 +385,9 @@
     <string name="settings_gpu_driver_turnip">Turnip</string>
     <string name="settings_mac_resolution">顯示解析度</string>
     <string name="settings_mac_resolution_auto_detail">自動（%1$s）</string>
+    <string name="settings_mac_resolution_native_detail">內建螢幕原生（%1$s）</string>
+    <string name="settings_mac_external_independent">在外接螢幕獨立執行 macOS</string>
+    <string name="settings_mac_external_independent_detail">內建螢幕可使用其他 Android 應用程式。關閉後，內建螢幕可當作觸控板。重新連接外接螢幕後生效。</string>
     <string name="settings_mac_resolution_desktop_override">已被電腦桌面模式覆寫</string>
     <string name="settings_performance">效能覆蓋層</string>
     <string name="settings_performance_detail">已送出的畫面更新率、螢幕重新整理率與客體目標</string>
