@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Local Build <idroid@localhost>
+Date: Tue, 22 Dec 2026 01:09:35 +0800
+Subject: [PATCH] Runtime: retire surplus image blocks after racing placements
+
+Keep an allocation private across the second search. If another thread has made a place available, release the unused allocation through the normal deferred image-block path. This avoids publishing empty blocks that no place will ever release.
+
+Upstream-Status: Pending
+Signed-off-by: iDroid Local Build <idroid@localhost>
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/places.rs | 46 ++++++++++++++++-------
+ 1 file changed, 33 insertions(+), 13 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
+index b97f7ed453cf2c76044a7e3815d7982e8c435e39..d9cf0c65fbac371832de0f0a48c80fa5a6bf9c2a 100644
+--- a/crates/metal2vulkan-runtime/src/places.rs
++++ b/crates/metal2vulkan-runtime/src/places.rs
+@@ -274,6 +274,10 @@ impl Places {
+                     false => block.live == 0 && block.len >= len,
+                 }
+         };
++        // A fresh allocation stays private until this thread has checked for a
++        // placement again. Another thread can supply one while the lock is dropped.
++        let mut fresh = None;
++        let block_len = len.max(BLOCK_LEN);
+         let mut state = lock(&self.image_blocks);
+         loop {
+             for block in state.blocks.iter_mut().filter(|block| serves(block)) {
+@@ -284,11 +288,37 @@ impl Places {
+                         offset,
+                         len,
+                     };
+-                    return Ok((place, block.memory));
++                    let memory = block.memory;
++                    drop(state);
++                    if let Some(unused) = fresh {
++                        // SAFETY: no image ever used this unpublished allocation. Return
++                        // it outside the places lock, with its held-byte charge intact.
++                        unsafe {
++                            core.pool.give_back_loose(Loose::ImageBlock {
++                                memory: unused,
++                                bytes: block_len,
++                            });
++                        }
++                    }
++                    return Ok((place, memory));
+                 }
+             }
++            if let Some(memory) = fresh.take() {
++                let id = state.next_id;
++                state.next_id += 1;
++                state.blocks.push(ImagePlaceBlock {
++                    id,
++                    memory_type,
++                    memory,
++                    len: block_len,
++                    free: Ranges::new(block_len),
++                    live: 0,
++                    placed: 0,
++                });
++                // The new block fits at offset zero. Keep the lock until claimed.
++                continue;
++            }
+             drop(state);
+-            let block_len = len.max(BLOCK_LEN);
+             let allocate = vk::MemoryAllocateInfo::default()
+                 .allocation_size(block_len)
+                 .memory_type_index(memory_type);
+@@ -313,19 +343,9 @@ impl Places {
+                 Err(error) => return Err(error),
+             };
+             state = lock(&self.image_blocks);
+-            let id = state.next_id;
+-            state.next_id += 1;
+             core.counters
+                 .rise_by(Gauge::TextureBlockHeldBytes, block_len);
+-            state.blocks.push(ImagePlaceBlock {
+-                id,
+-                memory_type,
+-                memory,
+-                len: block_len,
+-                free: Ranges::new(block_len),
+-                live: 0,
+-                placed: 0,
+-            });
++            fresh = Some(memory);
+         }
+     }
+ 

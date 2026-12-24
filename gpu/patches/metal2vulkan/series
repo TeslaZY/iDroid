@@ -80,3 +80,9 @@ Use-in-place-XR-blending-past-the-dual-source-attach.patch
 The-input-attachment-reads-row-covers-every-Qualcomm.patch
 Refresh-shader-API-and-runtime-records-for-the-rebas.patch
 Count-an-asynchronous-copy-s-loops-in-32-bits.patch
+Runtime-support-disjoint-image-and-buffer-memory-typ.patch
+Runtime-retire-surplus-image-blocks-after-racing-pla.patch
+Runtime-bind-the-zero-source-to-a-compatible-host-vi.patch
+Runtime-tests-identify-reused-image-only-placements-.patch
+Runtime-query-the-copy-aspect-for-linear-image-align.patch
+Runtime-tests-declare-the-shared-input-of-indirect-a.patch
