@@ -88,3 +88,4 @@ Runtime-bind-the-zero-source-to-a-compatible-host-vi.patch
 Runtime-tests-identify-reused-image-only-placements-.patch
 Runtime-query-the-copy-aspect-for-linear-image-align.patch
 Runtime-tests-declare-the-shared-input-of-indirect-a.patch
+Runtime-log-first-device-failure-before-reading-the-.patch
