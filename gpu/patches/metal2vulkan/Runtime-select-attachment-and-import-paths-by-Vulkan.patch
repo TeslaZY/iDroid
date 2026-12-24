@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Tue, 22 Dec 2026 08:57:16 +0800
+Subject: [PATCH] Runtime: select attachment and import paths by Vulkan
+ capabilities
+
+Use ordered single-subpass inputs and unified memory with active coherence. Keep the three independent submission correctness workarounds in the driver-bug table with repros. Exercise the exact row sets, including other drivers and the Mali DDK boundaries.
+
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     | 38 +++++++------------
+ .../metal2vulkan-runtime/src/driver_bugs.rs   | 12 ++++++
+ crates/metal2vulkan-runtime/src/floor.rs      |  4 ++
+ crates/metal2vulkan-runtime/src/import.rs     |  6 +--
+ .../src/tests/driver_bugs.rs                  |  6 +++
+ docs/ADRENO-SUBMISSION.md                     | 15 ++++++++
+ 6 files changed, 54 insertions(+), 27 deletions(-)
+ create mode 100644 docs/ADRENO-SUBMISSION.md
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 06bb59da036108e653af94e5b5152d2435b8e4d1..9d4e6616b3dac3356a54eb388ebcfcc4e20176f2 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -340,14 +340,8 @@ pub(crate) struct Core {
+     /// Whether the own inputs form orders its colour reads in primitive order
+     /// ([`floor::Capabilities::raster_order`]).
+     pub(crate) raster_order: bool,
+-    /// [`raster_order`](Self::raster_order) on ARM's proprietary Mali driver: every pipeline made
+-    /// against an ordered subpass takes the rasterization-order blend flag, not only those that
+-    /// read input attachments, so no read in place but a rendering's first needs a by-region
+-    /// barrier inside it (`crate::render`, `RenderCommandEncoder::draw_part`). On Mali such a
+-    /// barrier drains the tile's fragment work, and Core Animation paid one before each material
+-    /// or blur layer after the draws that read nothing; the
+-    /// flag costs Mali's fine meshes nothing measurable (iOS's Mercury wallpaper), where
+-    /// Qualcomm's driver serializes them (#1613), so it stays off there.
++    /// Flag every draw in an ordered single-subpass input pass. The first
++    /// load-to-read barrier remains necessary.
+     pub(crate) raster_order_all: bool,
+     /// The driver-bug row `floor::DriverBug::InputAttachmentReads` applies. Keep single-sample
+     /// input attachments in use through an empty final subpass.
+@@ -1443,24 +1437,18 @@ impl Device {
+             max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
+             max_vertex_stride: limits.max_vertex_input_binding_stride,
+         };
+-        let driver = vulkan12.driver_id;
+-        let qualcomm = driver == vk::DriverId::QUALCOMM_PROPRIETARY;
+-        let arm_proprietary = driver == vk::DriverId::ARM_PROPRIETARY;
+-        let rebinds_arrays = qualcomm;
+-        let adreno_drain_compute_bda = qualcomm;
++        let bugs = &capabilities.driver_bugs;
++        let rebinds_arrays = bugs.contains(&floor::DriverBug::StaleArrayBinding);
++        let adreno_drain_compute_bda = bugs.contains(&floor::DriverBug::ComputeAddressVisibility);
+         let driver_id = vulkan12.driver_id.as_raw();
+-        // On aarch64 Android with a Mali driver, ARM's proprietary one or Mesa's PanVK, data
+-        // caches are architecturally PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to
+-        // Point of Coherency covers all virtual aliases of the same physical page (including
+-        // cross-process memfd mappings), and vkMapMemory maps HOST_ALLOCATION_EXT imports
+-        // in-place at the caller's pointer (verified dynamically in `memory::import`). PanVK on
+-        // a Mali that does not snoop the CPU's caches (MediaTek's Mali-G610 runs kbase's
+-        // COHERENCY_NONE) offers host pointers its cached non-coherent types alone. Keep
+-        // HOST_COHERENT-only everywhere else.
++        // On Android arm64, cache maintenance covers aliases of a page.
++        // Require unified memory and active flush/invalidate tracking. Import
++        // still prefers a coherent type and verifies an exact in-place map
++        // before accepting any non-coherent fallback (memory::import).
+         imports.non_coherent_host_import =
+             cfg!(all(target_os = "android", target_arch = "aarch64"))
+-                && coherence.is_some()
+-                && (arm_proprietary || driver == vk::DriverId::MESA_PANVK);
++                && unified_memory
++                && coherence.is_some();
+         let resolve_modes = ResolveModes {
+             depth: vulkan12.supported_depth_resolve_modes,
+             stencil: vulkan12.supported_stencil_resolve_modes,
+@@ -1568,7 +1556,9 @@ impl Device {
+                 .contains(&floor::DriverBug::SecondaryInDynamicRendering),
+             unified_layouts: capabilities.unified_layouts,
+             raster_order: capabilities.raster_order,
+-            raster_order_all: capabilities.raster_order && arm_proprietary,
++            raster_order_all: inputs
++                && capabilities.raster_order
++                && !bugs.contains(&DriverBug::RasterOrderWrites),
+             separate_input_stores,
+             drawless_resolve,
+             raster_order_writes: (capabilities.driver_bugs).contains(&DriverBug::RasterOrderWrites),
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index a95988813347770ee3deb8118086972726afdb07..506e7760b21817ceef4ccf9b2c8474a25b497c31 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -63,6 +63,18 @@ macro_rules! rows {
+ 
+ /// The table.
+ const ROWS: &[Row] = rows! {
++    DriverBug {
++        bug: DriverBug::StaleArrayBinding,
++        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
++        versions: 0..,
++        repro: "docs/ADRENO-SUBMISSION.md",
++    },
++    DriverBug {
++        bug: DriverBug::ComputeAddressVisibility,
++        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
++        versions: 0..,
++        repro: "docs/ADRENO-SUBMISSION.md",
++    },
+     // PowerVR DXT 26.1@6967606 aborts in vkCreateGraphicsPipelines for a fragment
+     // reading its colour with OpColorAttachmentReadEXT and SampleId. The same
+     // shaders compile using the sampled attachment path. Only this build verified.
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 541b1c9770bd6aeb285dfd842a420615193bf8de..e937229fb815d82385adecbc326aa48289ca4ff7 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1395,6 +1395,10 @@ pub(crate) struct Queried {
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ #[non_exhaustive]
+ pub enum DriverBug {
++    /// Updated descriptors may still read the image visible at bind time.
++    StaleArrayBinding,
++    /// Compute stores via buffer addresses may be invisible to later vertex reads.
++    ComputeAddressVisibility,
+     /// Exporting a pending fence as a sync file can block submission until an earlier
+     /// semaphore wait completes. Keep the completion thread on the timeline wait.
+     BlockingSyncFdExport,
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index 67f469b67ccb6c8ed2b5e80882c3d81eca128d00..5f832224e87ad42b046aafca2766446293a2ff71 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -99,7 +99,7 @@ pub(crate) struct Imports {
+     pub(crate) host_cached: u32,
+     /// Whether host-pointer imports may fall back to a non-coherent `HOST_VISIBLE` type mapped
+     /// in-place via `vkMapMemory` and maintained by `Coherence` (gated in `device.rs` to
+-    /// aarch64 Android PIPT caches + ARM proprietary Mali driver with active Shared coherence).
++    /// aarch64 Android with unified memory and active Shared coherence).
+     pub(crate) non_coherent_host_import: bool,
+     /// What the dma-buf rule reads of the device's memory types ([`dma_buf_type`]).
+     #[cfg(unix)]
+@@ -1320,8 +1320,8 @@ impl Device {
+     /// It imports into the first memory type the pointer's query
+     /// (`vkGetMemoryHostPointerPropertiesEXT`) offers that is host-visible and host-coherent and
+     /// that the buffer's memory requirements list. When none is host-coherent and
+-    /// `non_coherent_host_import` is enabled (aarch64 Android PIPT caches + ARM proprietary Mali
+-    /// driver with active Shared `Coherence`), it falls back to the first host-visible type
++    /// `non_coherent_host_import` is enabled (aarch64 Android with unified memory and
++    /// active Shared `Coherence`), it falls back to the first host-visible type
+     /// (preferring host-cached), maps the imported `VkDeviceMemory` whole via `vkMapMemory`, and
+     /// verifies the returned mapping pointer matches `pointer` in-place before accepting the
+     /// import. Returns the block with the index of that type. Every refusal comes before any
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index 8c3123da0288bb68b91c161e6a31f84cf21dfa1d..6641f3714f890e83c2f1ff8a7307a26aa9b08a59 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -96,11 +96,15 @@ fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
+         }
+         vk::DriverId::MESA_RADV => &[DriverBug::LinearPlanePitch],
+         vk::DriverId::QUALCOMM_PROPRIETARY if version >= QUALCOMM_512_842_3 => &[
++            DriverBug::StaleArrayBinding,
++            DriverBug::ComputeAddressVisibility,
+             DriverBug::RasterOrderWrites,
+             DriverBug::InputAttachmentReads,
+             DriverBug::DrawlessResolve,
+         ],
+         vk::DriverId::QUALCOMM_PROPRIETARY => &[
++            DriverBug::StaleArrayBinding,
++            DriverBug::ComputeAddressVisibility,
+             DriverBug::RasterOrderWrites,
+             DriverBug::InputAttachmentReads,
+         ],
+@@ -274,6 +278,8 @@ fn mali_optimal_color_afbc_bug_range() {
+     assert_eq!(
+         applying_to(vk::DriverId::QUALCOMM_PROPRIETARY, 0x0c40_1000, b""),
+         vec![
++            DriverBug::StaleArrayBinding,
++            DriverBug::ComputeAddressVisibility,
+             DriverBug::RasterOrderWrites,
+             DriverBug::InputAttachmentReads
+         ]
+diff --git a/docs/ADRENO-SUBMISSION.md b/docs/ADRENO-SUBMISSION.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e3fe43034c84e025fdaaae93920aa40fe6d049c
+--- /dev/null
++++ b/docs/ADRENO-SUBMISSION.md
+@@ -0,0 +1,15 @@
++<!-- SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later -->
++# Submission and input attachment correctness on proprietary Adreno
++
++The iDroid patches previously applied these workarounds to all versions.
++No fixed version is known. The cases below describe the original observations.
++Retest each independently before closing its range.
++
++* StaleArrayBinding (Adreno 830, 0x80320040). Bind a sampled image array,
++  replace a slot after binding and before recording a draw, then sample
++  that slot. The old image can appear unless the set is rebound.
++* ComputeAddressVisibility (Adreno 830, PencilKit). Have paint_kernel
++  store vertices through buffer device addresses. Submit paint_vertex
++  reading the same addresses after a compute-to-vertex memory barrier.
++  Compare with a queue drain after the stores. The undrained path can
++  read stale vertex data even across separate submissions.
