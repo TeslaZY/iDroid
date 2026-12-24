@@ -92,3 +92,6 @@ Runtime-tests-identify-reused-image-only-placements-.patch
 Runtime-query-the-copy-aspect-for-linear-image-align.patch
 Runtime-tests-declare-the-shared-input-of-indirect-a.patch
 Runtime-log-first-device-failure-before-reading-the-.patch
+Runtime-draw-full-BGRA-surface-snapshots-on-Mali-r56.patch
+Runtime-allow-default-compression-for-4K-BGRA-snapsh.patch
+Runtime-preserve-clipped-BGRA-loads-inside-private-t.patch
