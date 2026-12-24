@@ -161,6 +161,10 @@ final class AudioLink {
         return latencyMs;
     }
 
+    boolean playingWithMediaFocus() {
+        return running && trackWantsFocus && focusGain == 1f;
+    }
+
     /** `l` is also told of a focus this burst had lost before. */
     synchronized void listen(Listener l) {
         listener = l;
