@@ -16,6 +16,8 @@ Developer and technical documentation for iDroid.
 - [GPU engineering notes](gpu/README.md) — deep-dive investigations and Vulkan driver
   workarounds (for GPU architecture, build, tests, and benchmarks, see
   [gpu/README.md](../gpu/README.md)).
+- [Xring O3 macOS hardware checklist](xring-o3-macos-hardware-checklist.md) — everyday
+  compatibility tests for iDroid on the Xiaomi Pad 9 Pro Max (Simplified Chinese).
 
 ## Top-level project files
 
