@@ -1465,6 +1465,8 @@ bool handle_ioctl(int /*fd*/, uint32_t cmd, uint64_t arg, Sys* out) {
       return true;
     }
     *out = cmd == 0xc02869c9u ? handle_get_a80211(arg, req) : handle_set_a80211(req);
+    ILOG(kTrap, "wifi 80211 %s request %d len %u errno %d",
+         cmd == 0xc02869c9u ? "get" : "set", req.req_type, req.req_len, out->err);
     return true;
   }
   switch (cmd) {
