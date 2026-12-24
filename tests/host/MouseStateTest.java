@@ -128,6 +128,38 @@ public final class MouseStateTest implements MouseState.Output {
                 InputDevice.KEYBOARD_TYPE_ALPHABETIC, false, false);
     }
 
+    private static void sharedMacButtons() {
+        MouseState.SharedButtons buttons = new MouseState.SharedButtons();
+        int left = MotionEvent.BUTTON_PRIMARY;
+        int right = MotionEvent.BUTTON_SECONDARY;
+        check(buttons.sample(11, MotionEvent.ACTION_DOWN, left, 0, true) == left, "start drag");
+        check(buttons.pen(77, right) == (left | right), "pen press must preserve a mouse drag");
+        check(buttons.pen(77, 0) == left, "pen release must preserve a mouse drag");
+        check(buttons.sample(42, MotionEvent.ACTION_HOVER_MOVE, 0, 0, true) == left,
+                "other device's hover released the drag");
+        check(buttons.sample(42, MotionEvent.ACTION_BUTTON_PRESS, right, right, true) == (left | right),
+                "simultaneous button presses must combine");
+        check(buttons.sample(42, MotionEvent.ACTION_BUTTON_RELEASE, right, right, false) == left,
+                "action button release must win even when position and button state are stale");
+        check(buttons.sample(42, MotionEvent.ACTION_CANCEL, 0, 0, true) == left,
+                "cancel on the second device removed the first device's hold");
+        check(buttons.sample(42, MotionEvent.ACTION_DOWN, left, 0, true) == left, "two holders of one button");
+        check(buttons.remove(11) == left, "removing one holder released a button another device holds");
+        check(buttons.sample(11, MotionEvent.ACTION_UP, 0, 0, true) == left, "unplug followed by late up");
+        check(buttons.remove(42) == 0, "removing the last holder must release the button");
+
+        buttons.sample(11, MotionEvent.ACTION_DOWN, left, 0, true);
+        buttons.clear();
+        check(buttons.sample(11, MotionEvent.ACTION_MOVE, left, 0, true) == 0,
+                "stale drag resumed after focus loss");
+        check(buttons.sample(11, MotionEvent.ACTION_DOWN, left, 0, false) == 0,
+                "button press accepted without a usable position");
+        check(buttons.sample(11, MotionEvent.ACTION_BUTTON_PRESS, left, left, true) == left,
+                "fresh press lost after focus returns");
+        check(buttons.sample(11, MotionEvent.ACTION_UP, 0, 0, false) == 0,
+                "button release lost during layout change");
+    }
+
     private void composite() {
         List<String> args = new ArrayList<>();
         MouseState.bootArguments(args, Collections.singletonList(keyboard(12)));
@@ -296,6 +328,7 @@ public final class MouseStateTest implements MouseState.Output {
 
     public static void main(String[] args) {
         routing();
+        sharedMacButtons();
         MouseState boot = new MouseStateTest().mouse;
         boot.connect(false);
         boot.focus(true);

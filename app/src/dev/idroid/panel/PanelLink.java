@@ -263,6 +263,10 @@ final class PanelLink {
         packet(KEY).putInt(page).putInt(usage).putInt(down ? 1 : 0).putInt(0);
     }
 
+    private static void appendKey(ByteBuffer target, int page, int usage, boolean down) {
+        target.putInt(KEY).putInt(page).putInt(usage).putInt(down ? 1 : 0).putInt(0);
+    }
+
     // One outbox entry: a reconnect or batch boundary must not split the two key records.
     void keyPair(int page, int first, boolean firstDown, int second, boolean secondDown) {
         send(keys(page, first, firstDown, second, secondDown));
@@ -270,8 +274,8 @@ final class PanelLink {
 
     private static ByteBuffer keys(int page, int first, boolean firstDown, int second, boolean secondDown) {
         ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
-        pair.putInt(KEY).putInt(page).putInt(first).putInt(firstDown ? 1 : 0).putInt(0);
-        pair.putInt(KEY).putInt(page).putInt(second).putInt(secondDown ? 1 : 0).putInt(0);
+        appendKey(pair, page, first, firstDown);
+        appendKey(pair, page, second, secondDown);
         return pair;
     }
 
@@ -283,6 +287,15 @@ final class PanelLink {
         try (HostSocket s = HostSocket.connect(path)) {
             s.getOutputStream().write(keys(PAGE_CONSUMER, usage, true, usage, false).array());
         }
+    }
+
+    void tapKeyboardShortcut(int modifier, int key) {
+        ByteBuffer chord = ByteBuffer.allocate(80).order(ByteOrder.LITTLE_ENDIAN);
+        appendKey(chord, PAGE_KEYBOARD, modifier, true);
+        appendKey(chord, PAGE_KEYBOARD, key, true);
+        appendKey(chord, PAGE_KEYBOARD, key, false);
+        appendKey(chord, PAGE_KEYBOARD, modifier, false);
+        send(chord);
     }
 
     void tapReturn() {
@@ -301,7 +314,7 @@ final class PanelLink {
             int[] keys = MacKeyMap.textKeys(text.charAt(i));
             ByteBuffer packet = ByteBuffer.allocate(keys.length * 20).order(ByteOrder.LITTLE_ENDIAN);
             for (int k : keys)
-                packet.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(Math.abs(k)).putInt(k > 0 ? 1 : 0).putInt(0);
+                appendKey(packet, PAGE_KEYBOARD, Math.abs(k), k > 0);
             outgoing.text(packet.array(), keys[0] == MacKeyMap.HID_LALT);
         }
         return true;

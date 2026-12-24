@@ -66,6 +66,10 @@ final class MacKeyMap {
         return usage >= HID_LCTRL && usage <= HID_RGUI;
     }
 
+    static boolean isShift(int usage) {
+        return usage == HID_LSHIFT || usage == HID_RSHIFT;
+    }
+
     // The guest sees one keyboard, even when two Android devices hold the same usage.
     static final class HeldKeys {
         private final Map<Integer, BitSet> devices = new HashMap<>();
@@ -129,6 +133,34 @@ final class MacKeyMap {
             for (BitSet keys : devices.values()) released.or(keys);
             devices.clear();
             return released;
+        }
+    }
+
+    static final class ShiftTap {
+        private int usage;
+        private int device;
+        private long pressedAt;
+
+        void press(int key, int deviceId, long time, boolean alone) {
+            usage = alone && isShift(key) ? key : 0;
+            device = deviceId;
+            pressedAt = time;
+        }
+
+        boolean release(int key, int deviceId, long time, int timeout, boolean canceled) {
+            long duration = time - pressedAt;
+            boolean tap = usage != 0 && usage == key && device == deviceId && !canceled
+                    && duration >= 0 && duration < timeout;
+            cancel();
+            return tap;
+        }
+
+        void cancel() {
+            usage = 0;
+        }
+
+        void cancelFromDevice(int deviceId) {
+            if (device == deviceId) cancel();
         }
     }
 
