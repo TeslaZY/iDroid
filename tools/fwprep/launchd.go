@@ -1084,6 +1084,9 @@ func jobCmd(args []string) (result error) {
 		if err := refreshMacClickToShowDesktop(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot turn off click to show the desktop: %v\n", err)
 		}
+		if err := ensureMacLinearWindowServerSurfaces(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set the WindowServer surface default: %v\n", err)
+		}
 		if err := preferMacLoginJPEG(*root); err != nil {
 			return err
 		}

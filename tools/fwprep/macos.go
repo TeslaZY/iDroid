@@ -2148,7 +2148,38 @@ func ensureMacFramebufferPrefs(root string) error {
 		}
 		_ = os.Chmod(dst, 0o644)
 	}
-	return nil
+	return ensureMacLinearWindowServerSurfaces(root)
+}
+
+// iDroid normalizes compressed IOSurface formats to linear storage. If
+// WindowServer expects compressed display pages it can reject the returned
+// format and clear a page before each composite. Set the default in the
+// WindowServer domain, which is distinct from the lowercase framebuffer plist.
+func ensureMacLinearWindowServerSurfaces(root string) error {
+	const key = "CAEnableIOSurfaceCompression"
+	path := filepath.Join(root, "Library/Preferences/com.apple.WindowServer.plist")
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		var prefs map[string]any
+		if _, err := plist.Unmarshal(raw, &prefs); err != nil {
+			return fmt.Errorf("decode %s: %w", path, err)
+		}
+		if _, set := prefs[key]; set {
+			return nil
+		}
+		return mergePlist(path, map[string]any{key: false})
+	}
+	if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	data, err := plist.Marshal(map[string]any{key: false}, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data)
 }
 
 // macIdentityPanel reads the panel geometry from the root's identity file.

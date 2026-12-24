@@ -1938,6 +1938,7 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 		{"private/var/db", 0o755},
 		{"private/var/db/.AppleSetupDone", 0o644},
 		{"Library/Preferences/com.apple.windowserver.plist", 0o644},
+		{"Library/Preferences/com.apple.WindowServer.plist", 0o644},
 		{"private/var/db/dslocal/nodes/Default/users/darwin.plist", 0o600},
 		{"Library/Preferences/com.apple.loginwindow.plist", 0o644},
 	} {
@@ -2019,6 +2020,14 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	if ws["CAEnableDeepFramebuffer"] != false || ws["CADeviceUseCIF10"] != false || ws["CAUseSWCursor"] != false {
 		t.Fatalf("windowserver prefs = %#v", ws)
 	}
+	rawWS, err = os.ReadFile(filepath.Join(root, "Library/Preferences/com.apple.WindowServer.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws = nil
+	if _, err := plist.Unmarshal(rawWS, &ws); err != nil || ws["CAEnableIOSurfaceCompression"] != false {
+		t.Fatalf("WindowServer surface default: %#v (%v)", ws, err)
+	}
 
 	// Verify LaunchAgents pruning: Finder kept with RunAtLoad, Siri removed, someother stripped to on-demand.
 	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchAgents/com.apple.Siri.plist")); err == nil {
@@ -2098,6 +2107,9 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	if gp["CAEnableDeepFramebuffer"] != false || gp["CADeviceUseCIF10"] != false || gp["CAUseSWCursor"] != false {
 		t.Errorf("repairMacOSData did not enforce 8-bit FB prefs: %#v", gp)
 	}
+	if _, set := gp["CAEnableIOSurfaceCompression"]; set {
+		t.Errorf("WindowServer surface preference leaked into global preferences: %#v", gp)
+	}
 
 	// Verify undecodable existing preference files return an error and are not clobbered.
 	corrupt := []byte("not a valid plist")
@@ -2113,6 +2125,42 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	}
 	if string(gotCorrupt) != string(corrupt) {
 		t.Fatalf("undecodable plist was modified: got %q, want %q", gotCorrupt, corrupt)
+	}
+}
+
+func TestEnsureMacLinearWindowServerSurfacesPreservesPreferences(t *testing.T) {
+	const key = "CAEnableIOSurfaceCompression"
+	root := t.TempDir()
+	path := filepath.Join(root, "Library/Preferences/com.apple.WindowServer.plist")
+	if err := ensureMacLinearWindowServerSurfaces(root); err != nil {
+		t.Fatal(err)
+	}
+	for _, existing := range []map[string]any{{"Other": "keep"}, {"Other": "keep", key: true}} {
+		if err := writePlist(path, existing); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureMacLinearWindowServerSurfaces(root); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var prefs map[string]any
+		want := existing[key] == true
+		if _, err := plist.Unmarshal(data, &prefs); err != nil || prefs[key] != want || prefs["Other"] != "keep" {
+			t.Fatalf("WindowServer prefs = %#v (%v), want %s=%v and Other=keep", prefs, err, key, want)
+		}
+	}
+	bad := []byte("invalid WindowServer plist")
+	if err := os.WriteFile(path, bad, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureMacLinearWindowServerSurfaces(root); err == nil {
+		t.Fatal("accepted an invalid WindowServer plist")
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, bad) {
+		t.Fatalf("modified invalid WindowServer plist: %q (%v)", data, err)
 	}
 }
 
@@ -2377,6 +2425,15 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	syscall.Umask(oldMask)
 	if err != nil {
 		t.Fatalf("jobCmd: %v", err)
+	}
+
+	surfacePrefs, err := os.ReadFile(filepath.Join(root, "Library/Preferences/com.apple.WindowServer.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ws map[string]any
+	if _, err := plist.Unmarshal(surfacePrefs, &ws); err != nil || ws["CAEnableIOSurfaceCompression"] != false {
+		t.Fatalf("WindowServer surface default after upgrade: %#v (%v)", ws, err)
 	}
 
 	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
