@@ -25,14 +25,15 @@ class FrameTrace {
   void finish(uint64_t result) {
     mark(End);
     say_("frame: op=%s surface=%u swap_ns=%llu wait=%llu:%llu release=%llu:%llu "
-         "seq=%llu state=%s result=%#llx ns=%llu,%llu,%llu,%llu,%llu,%llu,%llu",
+         "seq=%llu state=%s result=%#llx ns=%llu,%llu,%llu,%llu,%llu,%llu,%llu swap=%u",
          op_, surface_, number(swap_ns_), number(wait_name_), number(wait_value_),
          number(release_name_), number(release_value_), number(seqno), state, number(result),
          number(stamps_[Start]), number(stamps_[Ready]), number(stamps_[Locked]),
-         number(stamps_[Posted]), number(stamps_[Notified]), number(stamps_[Returned]), number(stamps_[End]));
+         number(stamps_[Posted]), number(stamps_[Notified]), number(stamps_[Returned]), number(stamps_[End]), swap);
   }
 
   uint64_t seqno = 0;  // control-ring present sequence; surface IDs can be reused
+  uint32_t swap = 0;   // the guest swap, distinct from both the ring and display sequences
   const char* state = "none";  // none, pending (timed out), drawn, refused
 
  private:

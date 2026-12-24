@@ -2567,6 +2567,18 @@ uint64_t frames_now_ns() {
 }
 uint64_t frames_now_ms() { return frames_now_ns() / 1000000; }
 
+// Measure the submitting thread, not the display worker. Begin and end can
+// come from different threads, so readers must check the tid before subtracting.
+static void trace_swap_caller(const char* stage, uint32_t swap) {
+  const auto now = frames_now_ns();
+  timespec ts{};
+  const auto cpu = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0
+                       ? static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + ts.tv_nsec
+                       : 0ull;
+  logf("frame caller: swap=%u stage=%s tid=%d ns=%llu cpu_ns=%llu", swap, stage, gettid(),
+       static_cast<unsigned long long>(now), cpu);
+}
+
 // ---- the display's frame info ------------------------------------------------------------------
 //
 // What a phone's framebuffer driver tells the compositor of each swap once its picture is on the
@@ -3160,6 +3172,9 @@ void* show_swaps(void*) {
     const bool trace_frames = log_on(Log::kFrames);
     const uint64_t taken_ms = trace_frames ? frames_now_ms() : 0;
     const bool composed = Composer::composes(swap);
+    if (trace_frames)
+      logf("frame take: swap=%u queued_ns=%llu waits=%zu signals=%zu composed=%d", swap.id,
+           static_cast<unsigned long long>(swap.queued_ns), swap.waits.size(), swap.signals.size(), composed);
     bool copied = false;
     // The refresh the swap asks for, and the time its picture is not to be shown before
     // (kernel/frame_pace.h): of a picture the host's display shows, whose times the screen tells.
@@ -6777,6 +6792,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
           home_cores::end();
+          if (log_on(Log::kFrames)) trace_swap_caller("begin", static_cast<uint32_t>(oscal[0]));
         } else if (selector == 5 && inband.size() >= (identity::tv() ? 0xecu : 0xacu)) {  // SwapEnd(swap state)
           // The thread that gives the swaps renders the compositor's frames: the GPU's host
           // puts it under the frame's performance hint (gpu.h), once.
@@ -6819,6 +6835,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           uint64_t stamps[7];
           memcpy(stamps, inband.data(), sizeof stamps);
           if (log_on(Log::kFrames)) {
+            trace_swap_caller("end", ids[0]);
             const long long now = static_cast<long long>(commpage::absolute_time());
             char line[200];
             constexpr int kLineCap = static_cast<int>(sizeof line) - 1;
@@ -6898,6 +6915,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (active_mask & kCursorLayer) update_cursor_layer(inband, ids[2], delta);
           if (!mac || swap.surface || Composer::composes(swap) || !swap.waits.empty() || !swap.signals.empty()) {
             swap_end(std::move(swap));
+            if (log_on(Log::kFrames)) trace_swap_caller("return", ids[0]);
           }
         }
       } else if (conforms(g_nodes[cn.node], "AppleSMC")) {
