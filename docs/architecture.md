@@ -831,6 +831,26 @@ and malformed names. A standalone guest does not run the system daemons.
   PCM (Float32 on iPhone, signed 16-bit on iPad and Mac) to connected clients only while
   audio is playing. Everything above the driver
   (sessions, routing, volume, mixing) is unmodified iOS.
+- **Optional microphone input.** On iPhone and Mac, the panel prepares private demand
+  and PCM pipes at boot when the user has enabled the microphone and granted Android
+  recording permission. The Mac HAL publishes a separate input device and converts
+  stereo PCM16 to Float32. The panel duplicates mono samples across the two channels.
+  `MicLink` starts recording only with panel focus and guest demand. For a visible,
+  single-window Mac, a transient overlay can preserve a stream that delivered PCM
+  in the last 200 ms. The grace period lasts at most 12 seconds and repeated pause
+  or focus callbacks cannot extend it. Idle demand, leaving the app, screen off,
+  PiP, permission loss or activity stop ends capture. The phone still requires focus.
+  On Android 12 and later a Mac user can select Android's default input, automatic
+  switching or Bluetooth only. During recording, the latter two modes check available
+  communication ports every 250 ms. The panel replaces the Android recorder on a
+  route change while the Mac keeps its virtual input open. It checks the recorder's
+  actual input type before forwarding samples and releases the communication route
+  at the end of capture. Automatic mode falls back to the built-in microphone.
+  On reconnect, it keeps the built-in recorder until the communication route is
+  ready, then replaces it with a single headset recorder. Mac PCM16 retains its
+  original level before Float32 conversion, apart from a short fade-in.
+  Bluetooth-only mode stays silent if the headset is unavailable. A failed headset
+  port is retried on reconnect or at the next recording. Android handles pairing.
 
 ## Repository layout
 

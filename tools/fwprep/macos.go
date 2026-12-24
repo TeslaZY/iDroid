@@ -837,6 +837,9 @@ var macCoreAgents = map[string]bool{
 	// WidgetKit's timeline daemon. Without it, desktop widgets have no entry to draw and
 	// stay blank white cards. Keep its original event triggers as well.
 	"com.apple.chronod": true,
+	// UserEventAgent wakes rcd on a media key via com.apple.rcdevent.matching.
+	// Its Mach services alone leave the first key without a listener.
+	"com.apple.rcd": true,
 }
 
 // Cloud, Siri/AI, and hardware-only agents that consume gigabytes of RAM or
@@ -939,7 +942,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-16\n"
+const macLaunchdPruneVersion = "mac-17\n"
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
