@@ -13,7 +13,7 @@ Signed-off-by: TeslaZY <TeslaZY@outlook.com>
  1 file changed, 146 insertions(+), 162 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 5a5cfe7c0138263d9192c9996a4bd0b85d36eda7..252d6bddf1a1b2d78f18484b01f720867ba05c8c 100644
+index a436e3398975fb3e24f82b31a6af8183e8e15ad9..03e7de2c8eb1d38112579982b3358496eb2abc5f 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -1261,164 +1261,161 @@ const SHADOW_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
@@ -338,7 +338,7 @@ index 5a5cfe7c0138263d9192c9996a4bd0b85d36eda7..252d6bddf1a1b2d78f18484b01f72086
          // SAFETY: the device is live, and the texture's plan checked the shadow's usage against
          // its image format query for the shape (`plan`).
          let (image, backing, bytes, usage, _, _) =
-@@ -3440,17 +3433,8 @@ impl Device {
+@@ -3445,17 +3438,8 @@ impl Device {
                      && matches!(bind, Bind::Pooled)
                      && plan.attachment_reads
                      && !core.feedback_loop

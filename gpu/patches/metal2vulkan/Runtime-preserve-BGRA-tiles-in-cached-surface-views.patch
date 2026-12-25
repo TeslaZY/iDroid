@@ -16,7 +16,7 @@ Signed-off-by: TeslaZY <TeslaZY@outlook.com>
  4 files changed, 42 insertions(+), 3 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 70ab73c2c9ce9c77afcbbaf757370a42280deda6..bc7643d7aa6de2d625ae039899f6548cfb8e81b8 100644
+index 3f57526218cf9faf04207757eb80e5f77202c5c7..4046123c848748588bcc4dffe3d5bca959ffd297 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -8524,7 +8524,7 @@ impl RenderCommandEncoder {
@@ -77,10 +77,10 @@ index 8d544f1f9740a1487687d05942341e496e2de83b..189b71aeaf321347277affa7cefffd05
                  TextureDescriptor::new(TextureType::Type2D, PixelFormat::Depth32Float, 4, 4);
              dd.usage = TextureUsage::RENDER_TARGET;
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 6c54549b13dac8056b237fcc6494bcad0cba55e8..3052fae21706331999bbd8311af2d9cbc03e7df9 100644
+index 9534eb2c5ae20a38b49630c88494a9bc82728239..13a8054d5cece6240362f0845eb69bd875833b80 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -10009,6 +10009,19 @@ pub(crate) trait TextureObject {
+@@ -10047,6 +10047,19 @@ pub(crate) trait TextureObject {
          self.object().index.is_none() && reached(d.pixel_format, usage_taken(d))
      }
  

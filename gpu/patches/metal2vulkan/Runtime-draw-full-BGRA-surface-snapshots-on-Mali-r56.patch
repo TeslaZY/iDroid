@@ -65,7 +65,7 @@ index 2d356eaaca78cffa41128914ac5679a39ce6c3b1..9e03252395e9ad536c734e88c0a48569
              ColorDraw::Planes(draw) => match draw {
                  YCbCrDraw::StoreRgb84442p => (&blends_store, &formats_store, core.layout),
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index bc7643d7aa6de2d625ae039899f6548cfb8e81b8..545aca43a857ee7e1b2d5dae207a222965a15cd1 100644
+index 4046123c848748588bcc4dffe3d5bca959ffd297..d59f171fc1a3e77eaa3fde9e677ccce81b34b097 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -2287,7 +2287,7 @@ fn begin(
@@ -244,10 +244,10 @@ index 7c767d869168eb10d09da6c4f42e515ff9245d61..d195396a54abdff53c25518edf73ef33
      ("visibility.rs", "write", Ordered::Marked),
      // The pass's own rendering: each function that ends one is a row of `ENDS`.
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index ca3697c7cb7ea5c2ce0e174bd3672fb689f54000..78057d5812cb94bd9cf3926e815ac56f7f51f16c 100644
+index 1c1c8932654eee33e0bba20e0145e189a1f08176..fdca7bc926607b061f159c13f8fd3417abc407c4 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -3328,8 +3328,34 @@ impl Device {
+@@ -3348,8 +3348,34 @@ impl Device {
          let attachment_reads =
              plan.attachment_reads && (looped || !laid_over || plan.shadow_offered(core, &shape));
          let shadowing = (attachment_reads && !looped).then(|| {
@@ -283,7 +283,7 @@ index ca3697c7cb7ea5c2ce0e174bd3672fb689f54000..78057d5812cb94bd9cf3926e815ac56f
                  shadow: Mutex::new(None),
              })
          });
-@@ -10282,7 +10308,16 @@ pub(crate) trait TextureObject {
+@@ -10317,7 +10343,16 @@ pub(crate) trait TextureObject {
          let mut view = lock(&at.view);
          if view.is_none() {
              let core = &self.object().core;
@@ -301,7 +301,7 @@ index ca3697c7cb7ea5c2ce0e174bd3672fb689f54000..78057d5812cb94bd9cf3926e815ac56f
              // SAFETY: the shadow is bound, of the image's format, levels and layers, which hold
              // the sampled view's range, and of the sampled usage.
              let made = unsafe {
-@@ -10306,6 +10341,33 @@ pub(crate) trait TextureObject {
+@@ -10341,6 +10376,33 @@ pub(crate) trait TextureObject {
          Ok(Some(shadow))
      }
  

@@ -52,10 +52,12 @@ static uint64_t answer_value=0;
 static unsigned waits=0,hides=0,view_posts=0,scans=0,scanouts=0;
 static bool wait_ok=true,hide_ok=true;
 static std::function<void()> recovery_probe;
+namespace identity { bool mac(){return true;} }
 namespace hostlink {
-struct Picture { unsigned surface=0; };
+struct Picture { unsigned surface=0,width=0,height=0; };
 int g_refresh_hz=120;
 void changed(){++scans;}
+void scanout_size(uint32_t,uint32_t){++scans;}
 template<class A,class B> void set_scanout(A,B){++scanouts;}
 }
 namespace iosurface {

@@ -646,7 +646,7 @@ index 805ac49319a055a0e363c5e8f9aacbc163080308..55a14a94ed105f18ea90dd3711099fdf
  
              // Through a view and back, a colour render target's view at an index.
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index bd9f14f30ad5fd7012ed61304140208758d5f2d5..6c54549b13dac8056b237fcc6494bcad0cba55e8 100644
+index 1e0f799dc3b799ab7c7b94e31e38b9bd534b2534..9534eb2c5ae20a38b49630c88494a9bc82728239 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -2308,8 +2308,7 @@ impl Device {
@@ -764,7 +764,7 @@ index bd9f14f30ad5fd7012ed61304140208758d5f2d5..6c54549b13dac8056b237fcc6494bcad
          Ok(Source::Heap(block, heap, offset))
      }
  
-@@ -7268,6 +7273,40 @@ fn image_info<'a, 'b: 'a>(
+@@ -7306,6 +7311,40 @@ fn image_info<'a, 'b: 'a>(
      }
  }
  
@@ -805,7 +805,7 @@ index bd9f14f30ad5fd7012ed61304140208758d5f2d5..6c54549b13dac8056b237fcc6494bcad
  /// A heap texture's size and alignment from its image's `requirements`, in a heap of `class`:
  /// rounded to the device's buffer-image granularity, so that no buffer shares a granularity page
  /// with the image, the alignment at least the device's `nonCoherentAtomSize` ([`Core::atom`]).
-@@ -7282,17 +7321,16 @@ fn heap_fit(
+@@ -7320,17 +7359,16 @@ fn heap_fit(
      requirements: &vk::MemoryRequirements,
      dedicated: bool,
  ) -> Result<SizeAndAlign, Error> {
@@ -829,7 +829,7 @@ index bd9f14f30ad5fd7012ed61304140208758d5f2d5..6c54549b13dac8056b237fcc6494bcad
  }
  
  /// The memory requirements of the device's image of `d`, `shape` and `plan`, and whether the device
-@@ -7449,19 +7487,42 @@ impl Made {
+@@ -7487,19 +7525,42 @@ impl Made {
          let requirements = needs.memory_requirements;
          (core.counters).timed(Part::ImageCreate, requirements.size, created, false);
          let bits = requirements.memory_type_bits;
@@ -877,7 +877,7 @@ index bd9f14f30ad5fd7012ed61304140208758d5f2d5..6c54549b13dac8056b237fcc6494bcad
          };
          let (backing, memory, offset) = if let Bind::InPlace {
              explicit: Explicit::DmaBuf(fd),
-@@ -7518,12 +7579,8 @@ impl Made {
+@@ -7556,12 +7617,8 @@ impl Made {
              let fit = heap_fit(core, d, class, &requirements, dedicated)?;
              let at = heap_place(heap, offset, fit, base, block_len)?;
              (Backing::InBlock, memory, at)
@@ -892,7 +892,7 @@ index bd9f14f30ad5fd7012ed61304140208758d5f2d5..6c54549b13dac8056b237fcc6494bcad
          } else {
              let is_transient = matches!(bind, Bind::Transient);
              let (memory_type, allowed) = if is_transient {
-@@ -13442,4 +13499,98 @@ mod explicit_in_block_tests {
+@@ -13487,4 +13544,98 @@ mod explicit_in_block_tests {
              vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE
          ));
      }

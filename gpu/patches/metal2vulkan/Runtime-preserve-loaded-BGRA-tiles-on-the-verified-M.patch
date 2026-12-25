@@ -16,12 +16,12 @@ Signed-off-by: TeslaZY <TeslaZY@outlook.com>
  crates/metal2vulkan-runtime/src/own.rs        | 163 ++++++++++++---
  .../src/render_encoder.rs                     | 190 ++++++++++++++++--
  .../metal2vulkan-runtime/src/render_pass.rs   |   9 +
- .../src/tests/driver_bugs.rs                  |   4 +-
+ .../src/tests/driver_bugs.rs                  |   9 +-
  crates/metal2vulkan/src/pipeline/mod.rs       |   4 +-
  crates/metal2vulkan/src/pipeline/own.rs       |  20 +-
  .../metal2vulkan/src/pipeline/own/samples.rs  |  44 +++-
  docs/MALI-R56P0-LOAD.md                       |  26 +++
- 11 files changed, 421 insertions(+), 54 deletions(-)
+ 11 files changed, 425 insertions(+), 55 deletions(-)
  create mode 100644 docs/MALI-R56P0-LOAD.md
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
@@ -48,10 +48,10 @@ index 7aaa72a2008e1c3dcd56072e90f1297d41cd645e..3a0dfba681b79d9ac3b9e805ade2cb49
              adreno_drain_compute_bda,
              counters,
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index 999383a2fcea642d2abd2cf933e18a0e62bfcf9a..66ae50eb5f4fb0d08a81e1b2cfbb9fa42b7f076c 100644
+index 097eb1dfe8efef539b33df7924cf73e31085618f..5552ca7da83b399001c72d6f305c37ff5dbfcb29 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-@@ -320,6 +320,14 @@ const ROWS: &[Row] = rows! {
+@@ -334,6 +334,14 @@ const ROWS: &[Row] = rows! {
          repro: "docs/MALI-R56P0-COMPRESSION.md",
          dies: "mali_r56p0_compression_matches_the_tested_build",
      },
@@ -67,10 +67,10 @@ index 999383a2fcea642d2abd2cf933e18a0e62bfcf9a..66ae50eb5f4fb0d08a81e1b2cfbb9fa4
      // driverVersion 0x0c401000, Android 17): skipping cache maintenance on runtime-allocated Shared
      // MTLHeaps declared via use_heap produces flashing black tiles during rapid System Settings
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 541b1c9770bd6aeb285dfd842a420615193bf8de..41ead403373de27d3972eb234d1059da4c58bfd1 100644
+index 4d021f2924f96139b81c9053fdd953e5280b1f13..a279f1a6405260b7b8ca18a4482ace2382fedd4e 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -1469,6 +1469,8 @@ pub enum DriverBug {
+@@ -1468,6 +1468,8 @@ pub enum DriverBug {
      /// EXTENDED_USAGE | STORAGE` via `ImageQuery` for formats that natively support
      /// `STORAGE_IMAGE` to keep those images uncompressed without violating view usage rules.
      OptimalColorAfbc,
@@ -284,7 +284,7 @@ index 63e1f10e1b5ff264093c484c9e315c37beb0e82b..2d356eaaca78cffa41128914ac5679a3
              unsafe {
                  core.device.destroy_pipeline(pipeline, None);
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 6657cb25637d14dda163e8cd367168a96d6ba46e..70ab73c2c9ce9c77afcbbaf757370a42280deda6 100644
+index 934b27ecf65c7cdbeeb259d678d5c653e2ccefea..3f57526218cf9faf04207757eb80e5f77202c5c7 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -3903,7 +3903,7 @@ impl RenderCommandEncoder {
@@ -561,10 +561,10 @@ index 6657cb25637d14dda163e8cd367168a96d6ba46e..70ab73c2c9ce9c77afcbbaf757370a42
          }
          // Ending the rendering or resolving the images writes the resolve textures.
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 174afc7cbf2b912e078d8891a96221dad68d6b45..73906d6a6e09e1de4e8fe12267c71b8e9a9dad9b 100644
+index 3e5c34bf994ea0d1efbb429274bb94d2967f2e73..3e251608a08eaf5884e2961768666a78d6611523 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
-@@ -968,6 +968,15 @@ pub(crate) struct BegunHeld {
+@@ -979,6 +979,15 @@ pub(crate) struct BegunHeld {
  }
  
  impl Begun {
@@ -581,19 +581,31 @@ index 174afc7cbf2b912e078d8891a96221dad68d6b45..73906d6a6e09e1de4e8fe12267c71b8e
      pub(crate) fn held(&self) -> &Arc<BegunHeld> {
          &self.held
 diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-index a36cc8df2652ecf092e8550b81a11e5853f4c50c..e9849d9a61933dd08d36a5a42976ff534b65c206 100644
+index 7ac4cc1effb095d66d0b3fe1852fe8baf4c23c91..346b0c219777aa6ff6abeea7aa277593cbb02f5f 100644
 --- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-@@ -254,7 +254,7 @@ const MALI_R56P0_XRING_O3: &[u8] = b"v1.r56p0-15bet0.62068c9e2b6dab93feff4ddf773
- fn mali_r56p0_compression_matches_the_tested_build() {
+@@ -257,7 +257,10 @@ fn mali_r56p0_compression_matches_the_tested_build() {
      let driver = vk::DriverId::ARM_PROPRIETARY;
      let version = 0x0e00_0000;
--    let bugs = [DriverBug::OptimalColorAfbc];
-+    let bugs = [DriverBug::OptimalColorAfbc, DriverBug::SeparateBgraLoad];
-     assert_eq!(applying_to(driver, version, MALI_R56P0_XRING_O3), bugs);
-     assert!(applying_to(driver, version - 1, MALI_R56P0_XRING_O3).is_empty());
-     assert!(applying_to(driver, version + 1, MALI_R56P0_XRING_O3).is_empty());
-@@ -435,7 +435,7 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+     let afbc = |driver, version, info| {
+-        applying_to(driver, version, info).contains(&DriverBug::OptimalColorAfbc)
++        let bugs = applying_to(driver, version, info);
++        let afbc = bugs.contains(&DriverBug::OptimalColorAfbc);
++        assert_eq!(bugs.contains(&DriverBug::SeparateBgraLoad), afbc);
++        afbc
+     };
+     assert!(afbc(driver, version, MALI_R56P0_XRING_O3));
+     assert!(!afbc(driver, version - 1, MALI_R56P0_XRING_O3));
+@@ -400,7 +403,7 @@ fn applying_reads_vulkan12_driver_info_exact() {
+     build[len + 1] = 0;
+     assert!(r56(build).is_empty());
+     build[len] = 0;
+-    assert_eq!(r56(build), [DriverBug::OptimalColorAfbc]);
++    assert_eq!(r56(build), [DriverBug::OptimalColorAfbc, DriverBug::SeparateBgraLoad]);
+     build[len - 1] = b'3';
+     assert!(r56(build).is_empty());
+ 
+@@ -457,7 +460,7 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
              && version == 0x0e00_0000
              && info == MALI_R56P0_XRING_O3;
          let want: &[DriverBug] = if mali_r56p0 {

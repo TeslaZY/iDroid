@@ -14,7 +14,7 @@ Signed-off-by: TeslaZY <TeslaZY@outlook.com>
  1 file changed, 45 insertions(+), 6 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 545aca43a857ee7e1b2d5dae207a222965a15cd1..c5833f357fe4a6489d90304650ce8358250abc5d 100644
+index d59f171fc1a3e77eaa3fde9e677ccce81b34b097..062e70e2c4eba17ad55054ed04a4c7da5a917906 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -2382,6 +2382,28 @@ fn full_snapshot(area: vk::Rect2D, reach: [u32; 2]) -> bool {

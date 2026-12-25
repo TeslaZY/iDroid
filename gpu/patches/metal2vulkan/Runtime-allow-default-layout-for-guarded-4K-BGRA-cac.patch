@@ -15,7 +15,7 @@ Signed-off-by: TeslaZY <TeslaZY@outlook.com>
  1 file changed, 87 insertions(+), 27 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index e8c64369946d86374ec75923d9ef0a3167f028ec..c369801c6d4990e778aadde153b1aef2330c08d1 100644
+index f4fb004d15b483b44b64ae511c3b4173dbc0b294..64e3555295b8c612748bbff2f2087fb2045a2edc 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -1263,7 +1263,7 @@ const SHADOW_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
@@ -112,7 +112,7 @@ index e8c64369946d86374ec75923d9ef0a3167f028ec..c369801c6d4990e778aadde153b1aef2
          core.counters.rise(Gauge::Shadows);
          core.counters.rise_by(Gauge::ShadowBytes, bytes);
          let made = Arc::new(Image {
-@@ -3319,10 +3350,29 @@ impl Device {
+@@ -3324,10 +3355,29 @@ impl Device {
                  Err(error) => Err(error),
              },
              None => fit_linear(&mut plan, bind, |plan, bind| {
@@ -143,7 +143,7 @@ index e8c64369946d86374ec75923d9ef0a3167f028ec..c369801c6d4990e778aadde153b1aef2
              }),
          };
          // Where the device's linear image does not take the texture's layout, an image of its own
-@@ -6391,17 +6441,17 @@ unsafe fn make(
+@@ -6422,17 +6472,17 @@ unsafe fn make(
  }
  
  // # Safety
@@ -164,7 +164,7 @@ index e8c64369946d86374ec75923d9ef0a3167f028ec..c369801c6d4990e778aadde153b1aef2
          ..Made::default()
      };
      // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
-@@ -6410,7 +6460,17 @@ unsafe fn make_image(
+@@ -6441,7 +6491,17 @@ unsafe fn make_image(
          // SAFETY: nothing else holds what was made: no descriptor and no command names it.
          unsafe { made.destroy(core) };
      }
@@ -183,7 +183,7 @@ index e8c64369946d86374ec75923d9ef0a3167f028ec..c369801c6d4990e778aadde153b1aef2
  }
  
  /// Whether a texture of `d` and `plan` that holds a second plane ([`Plan::second_of`]) and that
-@@ -7498,7 +7558,7 @@ fn heap_place(
+@@ -7533,7 +7593,7 @@ fn heap_place(
  /// What [`make`] has made so far.
  #[derive(Default)]
  struct Made {
@@ -192,7 +192,7 @@ index e8c64369946d86374ec75923d9ef0a3167f028ec..c369801c6d4990e778aadde153b1aef2
      image: Option<vk::Image>,
      backing: Option<Backing>,
      views: Vec<vk::ImageView>,
-@@ -7522,7 +7582,7 @@ impl Made {
+@@ -7557,7 +7617,7 @@ impl Made {
              vk::ImageCompressionControlEXT::default().flags(vk::ImageCompressionFlagsEXT::DISABLED);
          let mut info = image_info(d, shape, plan, &mut list);
          if core.avoid_optimal_color_afbc
