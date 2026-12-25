@@ -12,11 +12,12 @@ Signed-off-by: TeslaZY <TeslaZY@outlook.com>
 ---
  crates/metal2vulkan-runtime/src/fill.rs       | 118 +++++++++++-------
  .../metal2vulkan-runtime/src/tests/ahead.rs   |  51 ++++++--
+ .../src/tests/coherence.rs                    |  68 ++++++----
  .../metal2vulkan-runtime/src/tests/texture.rs |  29 ++++-
- 3 files changed, 136 insertions(+), 62 deletions(-)
+ 4 files changed, 181 insertions(+), 85 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/fill.rs b/crates/metal2vulkan-runtime/src/fill.rs
-index dde919ed26195fb2749b838ba74f8db6019a8edc..3250da742010e4b4ad208462aeebcc546e6c9dc9 100644
+index dde919ed26195fb2749b838ba74f8db6019a8edc..310f8cd6cd4e1667eb4096210424c0fec9e5896e 100644
 --- a/crates/metal2vulkan-runtime/src/fill.rs
 +++ b/crates/metal2vulkan-runtime/src/fill.rs
 @@ -2,7 +2,7 @@
@@ -178,7 +179,7 @@ index dde919ed26195fb2749b838ba74f8db6019a8edc..3250da742010e4b4ad208462aeebcc54
 +                .map_memory(
 +                    self.zeros_memory,
 +                    0,
-+                    vk::WHOLE_SIZE,
++                    requirements.size,
 +                    vk::MemoryMapFlags::empty(),
 +                )
                  .map_err(Error::vulkan("vkMapMemory"))?;
@@ -293,6 +294,128 @@ index 921640c3a15c6235b491a857f45cdc0b3a02124c..a9f15996ba049ab913f081d9688d85d5
          });
      }
  
+diff --git a/crates/metal2vulkan-runtime/src/tests/coherence.rs b/crates/metal2vulkan-runtime/src/tests/coherence.rs
+index fdcc4974e7b7b5142357c57eb375e6dd39d6787d..4639d0ba59d1e7d4647746b78d0151a9e2a4b2a0 100644
+--- a/crates/metal2vulkan-runtime/src/tests/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/tests/coherence.rs
+@@ -1,14 +1,16 @@
+ //! Shared memory's coherence (`crate::coherence`). Under a device cfg, on every device of the cfg's
+ //! kind: the device holds a coherence state exactly where its Shared type, as it reads it, is not
+-//! host-coherent, and makes no flush or invalidate where it holds none. Where it holds one (every
+-//! device the floor opens through the refused device's view,
+-//! `crate::tests::command::on_device::cached_types_incoherent`): the zero source, in the parameter
+-//! ring's coherent type, is not flushed at its make; a fill into a Shared buffer is flushed over the buffer's atoms before its submission, then
+-//! flushed and invalidated there before its status reads completed, and its bytes are the fill's; a
+-//! fill into a Private buffer makes no call; the bytes a texture's `replace_region` stages are
++//! host-coherent. After initialization, work makes no flush or invalidate where it holds none.
++//! Where it holds one (every device the floor opens through the refused device's view,
++//! `crate::tests::command::on_device::cached_types_incoherent`): a fill into a Shared buffer is
++//! flushed over the buffer's atoms before its submission, then flushed and invalidated there
++//! before its status reads completed, and its bytes are the fill's. A fill into a Private buffer
++//! makes no call. The bytes a texture's `replace_region` stages are
+ //! flushed once, and those its `get_bytes` reads flushed and invalidated once. Each call is counted
+ //! with its bytes, and none fails. A device whose one host-visible, host-cached buffer type also
+-//! holds the parameter ring is refused under the view, with its refusal.
++//! holds the parameter ring is refused under the view, with its refusal. Initialization flushes
++//! the whole zero source allocation at the staging point if its selected type is non-coherent,
++//! independently of whether Shared memory needs a coherence state.
+ //!
+ //! Every count is of calls the device made: each reading of its counters first holds its four
+ //! coherence counters (the flushes, their bytes, the invalidates, their bytes) equal to the
+@@ -21,8 +23,8 @@
+ //! submission, at a retirement, before an event's value is seen, around the runtime's own host
+ //! accesses) sum to the flushed bytes, and the invalidated bytes are the retirements' and the
+ //! events' plus at most the staging's. Each site below asserts its bytes at its own point. A
+-//! device with no coherence state counts nothing at any point and no time in a call; where calls
+-//! ran, the host time inside the flushes and the invalidates is not zero. On every device,
++//! device with no coherence state counts no calls or time after initialization; where work
++//! makes calls, the host time inside the flushes and the invalidates is not zero. On every device,
+ //! lavapipe among them, a coherence state the test makes over the viewed Shared type counts a
+ //! flush and a settle of a Shared buffer's range at each point alone.
+ //!
+@@ -304,8 +306,33 @@ mod on_device {
+         const LEN: u64 = 64;
+         let counters = Seen { name, device };
+         settled(device);
+-        within("the zero source", || device.core().filler.get().is_some());
++        let core = device.core();
++        within("the zero source", || core.filler.get().is_some());
++        let source = core.filler.get().expect("the zero source");
++        let source_flush = core.imports.coherent & (1 << source.memory_type) == 0;
++        let source_bytes = if source_flush {
++            // SAFETY: the filler holds the live transfer buffer on this device.
++            unsafe { core.device.get_buffer_memory_requirements(source.zeros()) }.size
++        } else {
++            0
++        };
+         let made = counters.metrics();
++        assert_eq!(
++            calls(&Metrics::default(), &made),
++            [
++                u64::from(source_flush),
++                source_bytes,
++                0,
++                0,
++                0,
++                0,
++                0,
++                0,
++                source_bytes
++            ],
++            "{name}: the zero source's make in memory type {}",
++            source.memory_type
++        );
+         println!(
+             "coherence: {name}: atom {atom:?}; at the zero source's make: flushes {}, bytes {}",
+             made.shared_flushes, made.shared_flushed_bytes
+@@ -364,11 +391,6 @@ mod on_device {
+         assert!(bytes.iter().all(|&byte| byte == 0x5a), "{name}: the fill");
+         assert_eq!(read, texels, "{name}: the texture's bytes");
+         assert_eq!(into_private, [0; 9], "{name}: a fill into a Private buffer");
+-        assert_eq!(
+-            (made.shared_flushes, made.shared_invalidates),
+-            (0, 0),
+-            "{name}: the zero source's make, in a host-coherent type"
+-        );
+         let Some(atom) = atom else {
+             for (work, calls) in [
+                 ("a fill into a Shared buffer", into_shared),
+@@ -379,14 +401,14 @@ mod on_device {
+             }
+             let total = counters.metrics();
+             assert_eq!(
+-                calls(&Metrics::default(), &total),
++                calls(&made, &total),
+                 [0; 9],
+-                "{name}: no call over the device's life, with no coherence state"
++                "{name}: no call after initialization, with no coherence state"
+             );
+             assert_eq!(
+-                nanos(&Metrics::default(), &total),
++                nanos(&made, &total),
+                 [0; 2],
+-                "{name}: no time in a call, with no coherence state"
++                "{name}: no time in a call after initialization, with no coherence state"
+             );
+             return;
+         };
+@@ -435,12 +457,12 @@ mod on_device {
+             "{name}: get_bytes's settle, at the staging point, invalidating what it flushed"
+         );
+         let total = counters.metrics();
+-        calls(&Metrics::default(), &total);
+-        let [flush, invalidate] = nanos(&Metrics::default(), &total);
++        let after_make = calls(&made, &total);
++        let [flush, invalidate] = nanos(&made, &total);
+         println!(
+-            "coherence: {name}: over the device's life, {} flushes in {flush} ns, {} invalidates \
++            "coherence: {name}: after initialization, {} flushes in {flush} ns, {} invalidates \
+              in {invalidate} ns",
+-            total.shared_flushes, total.shared_invalidates
++            after_make[0], after_make[2]
+         );
+         assert!(
+             flush > 0 && invalidate > 0,
 diff --git a/crates/metal2vulkan-runtime/src/tests/texture.rs b/crates/metal2vulkan-runtime/src/tests/texture.rs
 index b86078ce50e8b77924508a94045635e2362950d9..dbb61654246b34777f33b1f636a95b56c354bcd7 100644
 --- a/crates/metal2vulkan-runtime/src/tests/texture.rs
