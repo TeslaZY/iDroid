@@ -311,12 +311,18 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   Each service has one event queue owner. Matching iterators retain the generation
   of each device so a delayed termination still identifies the departing device.
   Detaching discards undelivered input and releases controls already sent to the reader.
-- **CarPlay touch input.** On an iPhone guest, `airplayd` can register one AirPlay
-  touchscreen through `IOHIDResource`. A separate digitizer in `backboardd` publishes
-  the receiver's `displayUUID` and keeps its contacts apart from the built-in panel.
-  The supported layout is the two-contact, 12-byte report in
-  [carplay_touch.h](../kernel/carplay_touch.h). Reconnecting invalidates the old
-  producer. A late report or close cannot affect the new session. The
+- **CarPlay touch and control input.** On an iPhone guest, `airplayd` can register
+  an AirPlay touchscreen and one or more physical control devices (steering-wheel
+  buttons, telephony keys, D-Pads, hat switches, joystick axes, Consumer Control
+  arrays, and rotary dials/wheels) through `IOHIDResource`. Separate digitizer and
+  control services in `backboardd` publish the receiver's `displayUUID` and keep
+  their input apart from the built-in panel. Both the 109-byte two-contact
+  reference layout and general USB HID 1.11 single-touch, parallel multi-touch
+  (up to five contacts), and serial/split-frame contact-ID layouts are decoded in
+  [carplay_touch.h](../kernel/carplay_touch.h) into full five-contact snapshots.
+  Control events buffer through `backboardd`'s HID queue across discovery and
+  reader stalls, and reconnecting or exiting invalidates the old producer so a
+  late report or close cannot affect the new session. The
   [wireless display](#wireless-carplay-display) has a separate boot option.
 - **External keyboards.** Only connected keyboards publish HID services. The panel sends
   all eight slots on connection, including empty slots for devices unplugged during boot.
@@ -602,11 +608,12 @@ There is no call audio, microphone, AVRCP or LE Audio support.
 
 #### Wireless iAP2 over Bluetooth
 
-On Android 16 or later, add `--carplay-bluetooth` to the phone's
-`ikernel.args` and restart the guest. The option requires the existing
+This transport is on by default on Android 16 or later, as part of
+[wireless CarPlay](#wireless-carplay-display). It requires the existing
 Nearby devices permission, a regular iPhone boot and a head unit already
-paired with Android. It enables the Bluetooth transport only. Display
-output and the switch to a wireless network require separate support.
+paired with Android. `--carplay-bluetooth` in the phone's `ikernel.args`
+keeps the transport and leaves out display output and the switch to a
+wireless network. `--no-carplay` turns off both.
 
 1. Open **Settings → Bluetooth** in the guest. A foreground Classic inquiry
    following panel input opens a secure Wireless iAP service for up to
@@ -628,7 +635,9 @@ output and the switch to a wireless network require separate support.
 After an accepted inquiry (`I`), a separate socket (`J`) keeps the
 selection window open past Inquiry Complete. Controller reset or
 power-off closes that socket, the listener and any unselected connection.
-The listener also closes on selection, timeout and loss of focus.
+The listener also closes on selection, timeout and loss of focus, except
+while Android's visibility prompt or the resulting active Classic pairing
+window for the same Settings page is in progress (`onStop` still closes it).
 
 The selected connection advertises only the Wireless iAP accessory service over
 SDP. The guest opens RFCOMM channel 1 with credit-based flow control.
@@ -636,18 +645,38 @@ The panel passes the byte stream through unchanged. A bounded socket
 reader hands data and EOF to the sink thread. Closing the channel,
 losing focus or ending the boot retires the stream. While Android asks
 about the accessory's Wi-Fi, a request that the guest approved keeps the
-stream open without the focus until that request ends. `BluetoothSinkTest`
-exercises the protocol and reader with in-memory packets.
+stream open without the focus until that request ends. For a selected
+CarPlay session, the virtual ACL also stays alive across a bounded RFCOMM
+reconnect window (and while the approved CarPlay Wi-Fi request or route
+remains active), with a peer-restricted listener so a head unit can open a
+replacement RFCOMM socket without another inquiry, keeping the session's
+one-shot Wi-Fi handoff target and falling back to 250 ms polling once
+RFCOMM disconnects. Once a Wi-Fi handoff has been spent and no Wi-Fi
+request or route remains active (including pre-approved networks that show
+no dialog), the session retires on EOF or on a fresh foreground inquiry so
+normal guest selection can create a new handoff target. `BluetoothSinkTest`
+exercises the protocol, restart state machine and reader with in-memory
+packets.
 
 #### Wireless CarPlay display
 
-The [optional display](../guest/carplay/README.md#wireless-setup) adds a Wi-Fi
+The [display](../guest/carplay/README.md#wireless-setup) adds a Wi-Fi
 handoff to the same Bluetooth transport. When the guest has not opened RFCOMM,
 the serial-only sink can also query the guest's advertised iAP service and
 initiate the channel. The original packets reach the guest unchanged.
-`BluetoothHandoff` reads the selected stream's Wi-Fi parameters. Only a
-complete start-session message with a usable IPv4 peer and port can trigger
-`WifiNetworkSpecifier`. Android retains control of network consent.
+`BluetoothHandoff` reads the selected stream's Wi-Fi parameters. A complete
+start-session message (`0x4301`) with a usable IPv4 peer and port triggers
+`WifiNetworkSpecifier` immediately; incomplete `0x4301` announcements are
+ignored. Factory head units that send credential-only iAP2 messages (`0x5701`
+or `0x5703`, supporting WPA2 and WPA3) without advertising `0x4301` in `0x1d01`
+also trigger a local-only request and discover the single on-link IPv4 peer
+from DHCP or the interface gateway once associated. If the accessory names its
+Wi-Fi channel, the request passes it on so that Android scans it first; without
+that, a network missed by the first scan takes ten seconds or more to appear in
+Android's dialog. Android retains control of
+network consent, automatic retries stop on user rejection, and `Target.joining()`
+stays true across those retries until the user declines, retries run out, or
+the network ends.
 
 `WifiLink` announces a request with a zero peer and a nonzero request
 identifier in the last eight bytes of its status record. Android starts
@@ -662,8 +691,8 @@ selected Android network. The sender checks the reply before using it.
 The normal default network remains under Android's control. The mDNS
 responder chooses its source per datagram.
 
-The option also restores the phone's CarPlay launch jobs through
-`fwprep job -carplay`. The display's encoder does not depend on it: on any
+The app also restores the phone's CarPlay launch jobs through
+`fwprep job -carplay`. If that fails, CarPlay stays off for that boot. The display's encoder does not depend on it: on any
 iPhone boot the kernel exposes `/dev/idroid-carplay-encoder` to `airplayd`
 and the `H264H7.videoencoder` plug-in registers `ftvc` there, which screen
 mirroring uses too when `airplayd` encodes H.264 itself. The phone's separate

@@ -80,4 +80,6 @@ Use-in-place-XR-blending-past-the-dual-source-attach.patch
 The-input-attachment-reads-row-covers-every-Qualcomm.patch
 Refresh-shader-API-and-runtime-records-for-the-rebas.patch
 Count-an-asynchronous-copy-s-loops-in-32-bits.patch
+Runtime-avoid-optimal-color-compression-on-one-Mali-.patch
+Allow-unordered-in-place-shader-blends-on-BGRA10_XR.patch
 Runtime-choose-the-zero-source-memory-type-from-its-.patch

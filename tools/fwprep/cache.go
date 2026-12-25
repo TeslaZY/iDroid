@@ -1886,7 +1886,12 @@ func refreshMacCachePatches(root string) error {
 var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(\.[0-9]+(\.dyld[a-z]+)?)?$`)
 
 func cloneCache(src, dir string) error {
-	all, err := filepath.Glob(filepath.Join(src, "dyld_shared_cache_arm64e*"))
+	if dir == "" {
+		return errors.New("missing cache destination directory")
+	}
+	// Match the paths filepath.Join will use for each cache file.
+	src, dir = filepath.Clean(src), filepath.Clean(dir)
+	all, err := fs.Glob(os.DirFS(src), "dyld_shared_cache_arm64e*")
 	if err != nil {
 		return err
 	}
@@ -1896,12 +1901,27 @@ func cloneCache(src, dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	for _, p := range all {
-		if !cacheFileName.MatchString(filepath.Base(p)) {
+	// Check the directories before unlinking any destination. Different paths
+	// can name the same cache, including through a symlink.
+	from, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	dest, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if os.SameFile(from, dest) {
+		return errors.New("cache -from requires a separate destination directory")
+	}
+	for _, name := range all {
+		if !cacheFileName.MatchString(name) {
 			continue
 		}
-		to := filepath.Join(dir, filepath.Base(p))
-		os.Remove(to)
+		p, to := filepath.Join(src, name), filepath.Join(dir, name)
+		if err := os.Remove(to); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 		if runtime.GOOS == "darwin" && exec.Command("cp", "-c", p, to).Run() == nil {
 			continue
 		}

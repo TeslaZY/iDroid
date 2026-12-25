@@ -509,21 +509,46 @@ bool jb_rootless_path(const char* p) {
   return strncmp(rel, "/private/var/jb", 15) == 0 && (rel[15] == 0 || rel[15] == '/');
 }
 
+bool is_hex(char c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+bool is_uuid_suffix(std::string_view s) {
+  if (s.size() != 36) return false;
+  for (size_t i = 0; i < 36; ++i) {
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (s[i] != '-') return false;
+    } else if (!is_hex(s[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Matches target-derived sibling temp filenames used for atomic no-clobber publication
-// (`<dst>.tmp`, `<dst>.<suffix>.tmp`, `.<dst>.tmp`, or `.<dst>.<suffix>.tmp` -> `<dst>`).
+// (`<dst>.tmp`, `<dst>.<suffix>.tmp`, `.<dst>.tmp`, `.<dst>.<suffix>.tmp`, or `<dst>.<uuid>` -> `<dst>`).
 bool target_derived_tmp_name(std::string_view src_name, std::string_view dst_name) {
   if (dst_name.empty() || dst_name == "." || dst_name == "..") return false;
-  if (dst_name.ends_with(".tmp") || !src_name.ends_with(".tmp")) return false;
-  std::string_view stem = src_name.substr(0, src_name.size() - 4);
-  auto matches = [&](std::string_view candidate) {
-    if (candidate == dst_name) return true;
-    if (candidate.size() <= dst_name.size() + 1) return false;
-    if (!candidate.starts_with(dst_name) || candidate[dst_name.size()] != '.') return false;
-    std::string_view suffix = candidate.substr(dst_name.size() + 1);
-    return !suffix.empty() && suffix.front() != '.' && suffix.back() != '.';
-  };
-  if (matches(stem)) return true;
-  return dst_name.front() != '.' && stem.starts_with('.') && matches(stem.substr(1));
+  if (!dst_name.ends_with(".tmp") && src_name.ends_with(".tmp")) {
+    std::string_view stem = src_name.substr(0, src_name.size() - 4);
+    auto matches = [&](std::string_view candidate) {
+      if (candidate == dst_name) return true;
+      if (candidate.size() <= dst_name.size() + 1) return false;
+      if (!candidate.starts_with(dst_name) || candidate[dst_name.size()] != '.') return false;
+      std::string_view suffix = candidate.substr(dst_name.size() + 1);
+      return !suffix.empty() && suffix.front() != '.' && suffix.back() != '.';
+    };
+    if (matches(stem)) return true;
+    return dst_name.front() != '.' && stem.starts_with('.') && matches(stem.substr(1));
+  }
+  // Same-directory `<dst>.<uuid>` atomic publication (e.g. ChatGPT Local Work executor).
+  if (src_name.size() == dst_name.size() + 1 + 36 &&
+      src_name.starts_with(dst_name) &&
+      src_name[dst_name.size()] == '.' &&
+      is_uuid_suffix(src_name.substr(dst_name.size() + 1))) {
+    return true;
+  }
+  return false;
 }
 
 bool staged_tmp_publish_link(const char* src, const char* dst) {
