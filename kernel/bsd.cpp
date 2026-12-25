@@ -279,7 +279,10 @@ Sys send_video_surface(int fd, uint64_t arg) {
   if (!iosurface::ram_pixels(frame.id, frame.y, bytes, &at) ||
       !gpu::surface_ram(&ram, &capacity) || at > capacity || bytes > capacity - at || at > INT32_MAX)
     return Sys::fail(d::EINVAL_);
+  // The app writes the pages itself, and does not stop where this process is killed.
+  if (!iosurface::keep(frame.id)) return Sys::fail(d::EINVAL_);
   auto result = avc::write_surface(fd, ram, static_cast<uint32_t>(at), static_cast<uint32_t>(frame.uv - frame.y));
+  iosurface::let_go(frame.id);
   if (result == avc::Transfer::Fallback) return Sys::fail(d::EIO_);
   return Sys::ok(result == avc::Transfer::Complete ? 0 : 1);
 }
@@ -4237,6 +4240,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (cpath[0] && cpath[0] != '/') return Sys::fail(d::EINVAL_);
         if (!proc::set_container(static_cast<int32_t>(args[0]), cpath)) return Sys::fail(d::ESRCH_);
         return Sys::ok();
+      }
+      // With a yes, a program takes its temporary directory inside its container. The argument's
+      // shape is only known from an iOS guest, so the other systems keep the answer below.
+      if (strcmp(policy, "Sandbox") == 0 && call == 0x43 && identity::ios()) {
+        const int e = sandbox::container_expected(a[2]);
+        return e ? Sys::fail(e) : Sys::ok();
       }
       if (strcmp(policy, "Sandbox") == 0 && (call == 0 || call == 1 || call == 0x1e)) {
         // sandbox_apply_bytecode, sandbox_init_with_parameters, sandbox_init_from_pid: the

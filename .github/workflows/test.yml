@@ -135,7 +135,9 @@ jobs:
             # Host Python fixtures also exercise sources that need another job above.
             case "$f" in
               app/jni/display.c|\
+              app/src/dev/idroid/panel/BluetoothCarPlay.java|app/src/dev/idroid/panel/BluetoothPairing.java|\
               app/src/dev/idroid/panel/BluetoothInquiry.java|app/src/dev/idroid/panel/BluetoothDiscovery.java|\
+              app/src/dev/idroid/panel/BluetoothCarPlay.java|app/src/dev/idroid/panel/BluetoothRfcomm.java|\
               app/src/dev/idroid/panel/BluetoothHandoff.java|app/src/dev/idroid/panel/BootWait.java|\
               app/src/dev/idroid/panel/CarPlay.java|app/src/dev/idroid/panel/CarPlayRoute.java|\
               app/src/dev/idroid/panel/LocalSocketInput.java|\
@@ -195,6 +197,10 @@ jobs:
           javac --release 8 -encoding UTF-8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/PhoneDisplay.java tests/android/PhoneDisplayTest.java \
             app/src/dev/idroid/panel/AudioCatchUp.java tests/android/AudioCatchUpTest.java \
+            app/src/dev/idroid/panel/AudioIdlePolicy.java app/tests/AudioIdlePolicyTest.java \
+            app/src/dev/idroid/panel/AlarmPair.java app/tests/AlarmPairTest.java \
+            app/src/dev/idroid/panel/CountdownPair.java app/tests/CountdownPairTest.java \
+            app/src/dev/idroid/panel/StopwatchPair.java app/tests/StopwatchPairTest.java \
             app/src/dev/idroid/panel/RealPath.java \
             app/src/dev/idroid/panel/SileoBootstrap.java app/src/dev/idroid/panel/SileoDownload.java app/src/dev/idroid/panel/Pin.java tests/host/PinTest.java \
             tests/host/SileoBootstrapTest.java \
@@ -219,6 +225,8 @@ jobs:
             app/src/dev/idroid/panel/IpaPayload.java app/src/dev/idroid/panel/IpaSpace.java \
             tests/host/IpaSpaceTest.java tests/host/IpaPayloadTest.java \
             app/src/dev/idroid/panel/InstallJobs.java tests/host/InstallJobsTest.java \
+            app/src/dev/idroid/panel/GamepadRumble.java tests/host/GamepadRumbleTest.java \
+            app/src/dev/idroid/panel/GamepadTouch.java tests/host/GamepadTouchTest.java \
             app/src/dev/idroid/panel/MotionAxes.java tests/host/MotionAxesTest.java \
             app/src/dev/idroid/panel/BundleAssets.java tests/host/BundleAssetsTest.java \
             app/src/dev/idroid/panel/FirmwareRange.java tests/host/FirmwareRangeTest.java \
@@ -251,9 +259,11 @@ jobs:
             app/src/dev/idroid/panel/LockScreen.java tests/android/LockScreenTest.java \
             app/src/dev/idroid/panel/CellularMapping.java tests/android/CellularMappingTest.java
           for cls in SileoBootstrapTest PhoneDisplayTest AudioCatchUpTest PosterCacheTest IconCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
+                     AudioIdlePolicyTest AlarmPairTest CountdownPairTest StopwatchPairTest \
                      ExternalTrackpadTest AvcProtocolTest BluetoothDiscoveryTest BluetoothAttributesTest \
                      BluetoothSinkTest BluetoothHandoffTest TorchLinkTest FirmwareChunkLogTest \
                      FirmwareConnectionsTest IpaSpaceTest IpaPayloadTest \
+                     GamepadRumbleTest GamepadTouchTest \
                      InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest PanelOutputTest \
                      VolumeKeysTest RimTouchTest OrientationLockSyncTest IosFileTreeTest SendToAndroidStateTest FirmwareStagingTest \
                      AppCrashesTest \

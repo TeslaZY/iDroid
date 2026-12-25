@@ -55,6 +55,9 @@ int main(int argc, char** argv) {
     int r = sandbox_container_path_for_pid(getpid(), cpath, sizeof cpath);
     int in_c = _sandbox_in_a_container();
     if (r != 0 || in_c != 1 || strcmp(cpath, argv[2]) != 0) return 1;
+    // A container known only from the environment is not an expected one (call 0x43).
+    uint64_t first = 1, second = 1, answers[2] = {(uint64_t)&first, (uint64_t)&second};
+    if (__mac_syscall("Sandbox", 0x43, answers) != 0 || first != 0 || second != 0) return 17;
     if (argc < 6) return 0;
 
     // Drop to non-root mobile UID to verify cross-app container isolation and HMAC extensions.

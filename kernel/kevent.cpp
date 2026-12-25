@@ -25,6 +25,7 @@
 #include <climits>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <vector>
 
 #include "commpage.h"
@@ -313,7 +314,6 @@ void wl_hash_insert(uint64_t id, int kq) {
 }
 
 int g_epoll = -1;
-pthread_t g_epoll_thread;
 constexpr int kSockBits = 65536;
 uint64_t g_sock_connecting[kSockBits / 64];
 auto& g_waiting = g_t->waiting;
@@ -326,8 +326,8 @@ uint64_t g_timer_wake_mono_ns = UINT64_MAX;
 std::atomic<uint64_t> g_ever_tracked_fd[kSockBits / 64];
 std::atomic<int> g_nwaiting_atomic{0};
 std::atomic<uint32_t> g_timer_seq{0};
-pthread_t g_timer_thread;
-bool g_threads_started = false;
+bool g_epoll_started, g_timer_started, g_proc_started;  // the helper threads that run (g_lock)
+bool g_threads_started = false;                         // all of them
 bool g_wl_watch_armed = false;  // guarded by g_lock: run wl_watchdog() while workloops are active
 
 inline void mark_tracked_fd(int fd) {
@@ -1041,7 +1041,6 @@ void proc_scan() {
   if (n) flush();
 }
 
-pthread_t g_proc_thread;
 // Process-private and sticky: a fork inherits the parent's value but gets a different
 // guest pid. Exec keeps the pid and may still have children to look after.
 std::atomic<int32_t> g_proc_watch_pid{0};
@@ -1070,13 +1069,33 @@ void* proc_main(void*) {
   return nullptr;
 }
 
-void start_threads() {
-  if (g_threads_started) return;
-  g_threads_started = true;
-  g_epoll = epoll_create1(EPOLL_CLOEXEC);
-  create_host_thread(&g_epoll_thread, nullptr, epoll_main, nullptr);
-  create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr);
-  create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr);
+bool start_helper(bool& started, const char* name, void* (*main)(void*)) {
+  if (started) return true;
+  pthread_t t;
+  if (int err = create_host_thread(&t, nullptr, main, nullptr)) {
+    logf("ikernel: kevent: no %s thread: %s", name, strerror(err));
+    return false;
+  }
+  return started = true;
+}
+
+// The epoll instance and the threads behind the filters. False if the host lacks room for one
+// (kqueue_create tells its `epoll_error`): without it knotes would register and never fire, so
+// the call that needs them fails with ENOMEM before it changes anything, and the next one makes
+// those still missing. (libdispatch waits a second and calls again, but ends the process if it
+// was its first call.)
+bool start_threads(int* epoll_error = nullptr) {
+  if (g_threads_started) return true;
+  if (g_epoll < 0 && (g_epoll = epoll_create1(EPOLL_CLOEXEC)) < 0) {
+    const int err = errno;
+    logf("ikernel: kevent: no epoll instance: %s", strerror(err));
+    if (epoll_error) *epoll_error = err;
+  }
+  // Each on its own: watch_network makes do with those there are.
+  const bool epoll = g_epoll >= 0 && start_helper(g_epoll_started, "epoll", epoll_main);
+  const bool timer = start_helper(g_timer_started, "timer", timer_main);
+  const bool proc = start_helper(g_proc_started, "process watcher", proc_main);
+  return g_threads_started = epoll && timer && proc;
 }
 
 void kick_timers() {
@@ -1584,11 +1603,13 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       // the knote stays active unless nothing arrived since.
       uint32_t seen = k.activations;
       if (k.kev.fflags & MACH_RCV_MSG) {
+        const bool use_data_out = !k.kev.ext[1] && data_top;
         uint64_t buf = k.kev.ext[0];
-        uint32_t cap = static_cast<uint32_t>(k.kev.ext[1]);
+        uint32_t cap = k.kev.ext[1] > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(k.kev.ext[1]);
         uint64_t opts = k.kev.fflags | 0x4 /*LARGE*/;
-        if (!cap && data_top) {
-          cap = static_cast<uint32_t>(*data_top - data_bottom);
+        if (use_data_out) {
+          const uint64_t room = *data_top > data_bottom ? *data_top - data_bottom : 0;
+          cap = room > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(room);
           buf = data_bottom;  // filled from the bottom, then moved to the top
         }
         temp_unlock();
@@ -1601,15 +1622,25 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
           sync_active(i);
           return false;
         }
-        if (r == 0 && stack_data && !k.kev.ext[1] && data_top) {
-          uint32_t full = got + 68;
-          uint64_t dst = (*data_top - full) & ~7ull;
-          std::vector<uint8_t> tmp(full);
-          if (trap::copy_in(tmp.data(), buf, full) && trap::copy_out(dst, tmp.data(), full)) {
-            buf = dst;
-            *data_top = dst;
-          } else {
+        if (r == 0 && stack_data && use_data_out) {
+          const uint64_t room = *data_top > data_bottom ? *data_top - data_bottom : 0;
+          const uint64_t full = uint64_t{got} + ipc::trailer_size(opts);
+          if (full > room) {
             r = 0x10004008;  // MACH_RCV_INVALID_DATA
+          } else {
+            uint64_t dst = (*data_top - full) & ~7ull;
+            if (dst < data_bottom) dst = data_bottom;
+            if (dst == buf) {
+              *data_top = dst;
+            } else {
+              std::vector<uint8_t> tmp(full);
+              if (trap::copy_in(tmp.data(), buf, full) && trap::copy_out(dst, tmp.data(), full)) {
+                buf = dst;
+                *data_top = dst;
+              } else {
+                r = 0x10004008;  // MACH_RCV_INVALID_DATA
+              }
+            }
           }
         }
         if (r) ILOG(kMissing, "machport knote %#x: receive %#llx (cap %u got %u, stack %d, ext %#llx/%#llx)", name,
@@ -2509,7 +2540,7 @@ void reset_after_fork() {
   reset_queues(false);
   if (g_epoll >= 0) close(g_epoll);
   g_epoll = -1;
-  g_threads_started = false;
+  g_threads_started = g_epoll_started = g_timer_started = g_proc_started = false;
 }
 
 void reset_after_exec() {
@@ -2530,7 +2561,7 @@ void watch_processes() {
 
 bool watch_network(int fd) {
   KevHold h;
-  start_threads();
+  start_threads();  // it needs only one of them, and a later call makes those that failed
   kick_timers();
   if (fd < 0) return true;  // periodic checks only
   epoll_event ev{};
@@ -2546,7 +2577,9 @@ bool is_kqueue(int fd) {
 
 trap::Sys kqueue_create() {
   KevHold h;
-  start_threads();
+  int epoll_error = 0;
+  if (!start_threads(&epoll_error))
+    return trap::Sys::fail(epoll_error ? d::err(epoll_error) : d::ENOMEM_);
   for (int pass = 0; pass < 2; ++pass) {
     if (pass == 1 && reclaim_closed_kqs() == 0) break;
     for (int i = 0; i < kMaxKqs; ++i) {
@@ -2619,6 +2652,7 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
     // kevent_id(id, changelist, nchanges, eventlist, nevents, data_out, data_available, flags)
     int out = 0;
     KevHold h;
+    if (!start_threads()) return trap::Sys::fail(d::ENOMEM_);
     int wkq = find_workloop(a[0], true);
     if (wkq < 0) return trap::Sys::fail(d::ENOMEM_);
     for (int i = 0; i < nchanges; ++i) {
@@ -2650,7 +2684,7 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
   bool done_now = false;
   {
     KevHold h;
-    start_threads();
+    if (!start_threads()) return trap::Sys::fail(d::ENOMEM_);
     if (flags & (KEVENT_FLAG_WORKQ | KEVENT_FLAG_WORKQ_MANAGER)) kq = workq_kq();
     else kq = kq_from_fd(static_cast<int>(a[0]));
     if (kq < 0) return trap::Sys::fail(d::EBADF_);
@@ -2708,27 +2742,52 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
   };
 
   // Wait for events.
+  constexpr int64_t kNsPerSec = 1000000000ll;
   int64_t timeout_ns = -1;
-  if (flags & KEVENT_FLAG_IMMEDIATE) timeout_ns = 0;
-  if (timeout_ptr) {
+  if (flags & KEVENT_FLAG_IMMEDIATE) {
+    timeout_ns = 0;
+  } else if (timeout_ptr) {
     int64_t ts[2];
     if (!trap::copy_in(ts, timeout_ptr, 16)) {
       release_active();
       return trap::Sys::fail(d::EFAULT_);
     }
-    timeout_ns = ts[0] * 1000000000 + ts[1];
+    if (ts[0] < 0 || ts[1] < 0 || ts[1] >= kNsPerSec) {
+      release_active();
+      return trap::Sys::fail(d::EINVAL_);
+    }
+    if (ts[0] > (INT64_MAX - ts[1]) / kNsPerSec) {
+      timeout_ns = INT64_MAX;
+    } else {
+      timeout_ns = ts[0] * kNsPerSec + ts[1];
+    }
   }
-  struct timespec deadline;
+  struct timespec deadline{};
   if (timeout_ns > 0) {
     clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_sec += timeout_ns / 1000000000;
-    deadline.tv_nsec += timeout_ns % 1000000000;
-    if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+    int64_t add_sec = timeout_ns / kNsPerSec;
+    int64_t add_nsec = timeout_ns % kNsPerSec;
+    if (deadline.tv_nsec + add_nsec >= kNsPerSec) {
+      add_nsec -= kNsPerSec;
+      if (add_sec < INT64_MAX) ++add_sec;
+    }
+    const int64_t max_sec = std::numeric_limits<time_t>::max();
+    if (add_sec > max_sec - static_cast<int64_t>(deadline.tv_sec)) {
+      deadline.tv_sec = std::numeric_limits<time_t>::max();
+      deadline.tv_nsec = kNsPerSec - 1;
+    } else {
+      deadline.tv_sec += add_sec;
+      deadline.tv_nsec += add_nsec;
+    }
   }
   uint64_t data_top = 0, data_bottom = 0;
   if (which == 374 && a[5] && a[6]) {
     uint64_t avail = 0;
     if (!trap::copy_in(&avail, a[6], 8)) {
+      release_active();
+      return trap::Sys::fail(d::EFAULT_);
+    }
+    if (avail > UINT64_MAX - a[5]) {
       release_active();
       return trap::Sys::fail(d::EFAULT_);
     }
@@ -2784,15 +2843,20 @@ trap::Sys kevent(trap::Ctx&, int which, const uint64_t* a) {
     if (timeout_ns > 0) {
       struct timespec now;
       clock_gettime(CLOCK_MONOTONIC, &now);
-      int64_t left = (deadline.tv_sec - now.tv_sec) * 1000000000ll + (deadline.tv_nsec - now.tv_nsec);
-      if (left <= 0) {
+      int64_t sec_diff = static_cast<int64_t>(deadline.tv_sec) - static_cast<int64_t>(now.tv_sec);
+      int64_t nsec_diff = static_cast<int64_t>(deadline.tv_nsec) - static_cast<int64_t>(now.tv_nsec);
+      if (nsec_diff < 0) {
+        --sec_diff;
+        nsec_diff += kNsPerSec;
+      }
+      if (sec_diff < 0 || (sec_diff == 0 && nsec_diff <= 0)) {
         g_kqs[kq].waiters.fetch_sub(1, std::memory_order_release);
         KevHold h;
         --g_kqs[kq].active_refs;
         try_reclaim_closed_kq(kq);
         return trap::Sys::ok(0);
       }
-      rel = {static_cast<time_t>(left / 1000000000), static_cast<long>(left % 1000000000)};
+      rel = {static_cast<time_t>(sec_diff), static_cast<long>(nsec_diff)};
       tp = &rel;
     }
     {

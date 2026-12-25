@@ -435,4 +435,7 @@
     <string name="settings_right_edge_home_off">Cử chỉ vuốt cạnh phải được tách khỏi phím Quay lại Android và gửi vào iOS</string>
     <string name="settings_right_edge_home_on">Vuốt từ cạnh phải Android sẽ bấm nút Home của iOS thay vì gửi vào iOS</string>
     <string name="status_failed_phantom">Có thể đã bị giới hạn 32 tiến trình con của Android dừng. Hãy gỡ giới hạn trong Tùy chọn nhà phát triển hoặc bằng ADB.</string>
+    <string name="settings_mac_orientation">Hướng hiển thị</string>
+    <string name="settings_mac_orientation_landscape">Ngang</string>
+    <string name="settings_mac_orientation_portrait">Dọc</string>
 </resources>

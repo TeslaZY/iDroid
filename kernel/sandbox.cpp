@@ -320,6 +320,21 @@ int consume_extension(const char* tok, size_t tok_len, int64_t* handle_out,
   return 0;
 }
 
+int container_expected(uint64_t uargs) {
+  uint64_t out[2];
+  if (!trap::copy_in(out, uargs, sizeof out)) return d::EFAULT_;
+  // The first answer is whether the caller was given a container. The second one's meaning is
+  // not known; zero is what the caller finds when nothing is written.
+  const uint64_t answer[2] = {proc::container_expected() ? 1u : 0u, 0};
+  // Both or neither: the second target is tried with its own bytes before the first is written.
+  uint64_t old;
+  if (out[1] && (!trap::copy_in(&old, out[1], sizeof old) || !trap::copy_out(out[1], &old, sizeof old)))
+    return d::EFAULT_;
+  for (int i = 0; i < 2; ++i)
+    if (out[i] && !trap::copy_out(out[i], &answer[i], sizeof answer[i])) return d::EFAULT_;
+  return 0;
+}
+
 void assign_container(int64_t handle, const char* path) {
   if (proc::consume_container(path)) return;
   std::lock_guard<std::mutex> lock(g_ext_mu);

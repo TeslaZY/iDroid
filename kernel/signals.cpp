@@ -32,6 +32,7 @@
 #include "avc.h"
 #include "iokit.h"
 #include "commpage.h"
+#include "cpu_topo.h"
 #include "darwin.h"
 #include "ipc.h"
 #include "home_cores.h"
@@ -1229,6 +1230,9 @@ ThreadHost* thread_prepare() {
   th->qos_policy_state = 0;
   th->nice_delta = INT32_MIN;
   th->nice_lock = 0;
+  static std::atomic<uint32_t> threads{0};
+  const auto& topo = cpu_topo::info();
+  th->cpu_register = cpu_topo::cpu_register(topo, cpu_topo::thread_cpu(topo, threads.fetch_add(1)));
   g_tls_th = th;
   live_add(th);
   stack_t ss{};

@@ -89,6 +89,9 @@ struct ThreadHost {
   uint32_t qos_policy_state;
   int32_t nice_delta;
   int32_t nice_lock;
+  // What the shared cache's reads of TPIDR_EL0 get: the thread's CPU and cluster
+  // (cpu_topo.h cpu_register, loader.cpp patch_shared_cache_fast_svc).
+  uint64_t cpu_register;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);

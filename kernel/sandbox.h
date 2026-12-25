@@ -634,6 +634,9 @@ inline bool should_deny_macos_sip_write(bool macos_ssv, const char* guest_path, 
 
 CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool need_write);
 bool caller_may_manage_containers();
+// Sandbox call 0x43, which _container_init makes as sandbox_get_container_expected(): the
+// argument holds two pointers to 64-bit answers. Returns 0 or a Darwin errno.
+int container_expected(uint64_t uargs);
 
 // Returns 0 on success or a Darwin errno (EPERM, EINVAL, ENOMEM).
 int issue_extension(const char* ext_class, uint32_t type, const char* subject, uint64_t flags,
