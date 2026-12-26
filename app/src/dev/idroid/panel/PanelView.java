@@ -321,6 +321,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private volatile boolean naturalScroll;
     private final TrackpadScroll trackpadScroll = new TrackpadScroll();
     private Integer swallowedTrackpadSecondary;
+    private long swallowedTrackpadDownTime;
     private final TrackpadSecondary trackpadSecondary = new TrackpadSecondary();
     private final Runnable commitTrackpadSecondary = () -> trackpadSecondary.commit(this::sendTrackpadSecondary);
 
@@ -2605,18 +2606,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         boolean twoFingerSwipe = Build.VERSION.SDK_INT >= 29
                 && e.getClassification() == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE;
         if (twoFingerSwipe) {
-            if (trackpadSecondary.owns(deviceId)) cancelTrackpadSecondary();
             // Android supplies relative scroll distances, including the samples it batches.
             // The synthetic pointer in this gesture must not move the Mac cursor.
             if (action == MotionEvent.ACTION_MOVE) {
+                if (trackpadSecondary.owns(deviceId)) cancelTrackpadSecondary();
                 float density = getResources().getDisplayMetrics().density;
                 for (int h = 0; h < e.getHistorySize(); h++) {
-                    trackpadScroll.move(deviceId, timeOf(e, h),
+                    trackpadScroll.move(deviceId, e.getDownTime(), timeOf(e, h),
                             e.getHistoricalAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE, h),
                             e.getHistoricalAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE, h),
                             density, this::sendTrackpadScroll);
                 }
-                trackpadScroll.move(deviceId, timeOf(e),
+                trackpadScroll.move(deviceId, e.getDownTime(), timeOf(e),
                         e.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE),
                         e.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE),
                         density, this::sendTrackpadScroll);
@@ -2629,9 +2630,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int reported = e.getButtonState(), changed = e.getActionButton();
         boolean secondaryPressed = (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS)
                 && ((reported | changed) & secondary) != 0;
-        if (secondaryPressed && trackpadScroll.justScrolled(deviceId, timeOf(e))) {
+        long downTime = e.getDownTime();
+        if (swallowedTrackpadSecondary != null && swallowedTrackpadSecondary == deviceId
+                && swallowedTrackpadDownTime != downTime) {
+            swallowedTrackpadSecondary = null;
+        }
+        if (secondaryPressed && trackpadScroll.justScrolled(deviceId, downTime, timeOf(e))) {
             if (trackpadSecondary.owns(deviceId)) cancelTrackpadSecondary();
             swallowedTrackpadSecondary = deviceId;
+            swallowedTrackpadDownTime = downTime;
         }
         boolean suppressSecondary = swallowedTrackpadSecondary != null && swallowedTrackpadSecondary == deviceId;
         if (suppressSecondary) {

@@ -21,7 +21,7 @@ final class TrackpadScroll {
 
     private int device;
     private boolean active;
-    private long lastSample = -1;
+    private long lastSample = -1, downTime;
     private long coastStart, lastFrame;
     private float velocityX, velocityY;
 
@@ -29,14 +29,15 @@ final class TrackpadScroll {
         return active && coastStart == 0 && device == deviceId;
     }
 
-    boolean justScrolled(int deviceId, long nanos) {
-        return lastSample >= 0 && device == deviceId && nanos >= lastSample
+    boolean justScrolled(int deviceId, long gestureStart, long nanos) {
+        return lastSample >= 0 && device == deviceId && downTime == gestureStart && nanos >= lastSample
                 && nanos - lastSample <= SECONDARY_CLICK_DEBOUNCE_NS;
     }
 
-    void move(int deviceId, long nanos, float dx, float dy, float density, Sink sink) {
+    void move(int deviceId, long gestureStart, long nanos, float dx, float dy, float density, Sink sink) {
         if (!Float.isFinite(dx) || !Float.isFinite(dy) || (dx == 0f && dy == 0f)) return;
-        if (active && (!owns(deviceId) || nanos - lastSample > GESTURE_GAP_NS)) finish(nanos, true, sink);
+        if (active && (!owns(deviceId) || downTime != gestureStart || nanos - lastSample > GESTURE_GAP_NS))
+            finish(nanos, true, sink);
         float ms = active ? (nanos - lastSample) / 1_000_000f : DEFAULT_SAMPLE_MS;
         if (ms <= 0) return;
         float points = 1f / Math.max(1f, density);
@@ -59,6 +60,7 @@ final class TrackpadScroll {
         }
         sink.send(nanos, y, x, active ? CHANGED : BEGAN);
         device = deviceId;
+        downTime = gestureStart;
         lastSample = nanos;
         lastFrame = 0;
         active = true;
