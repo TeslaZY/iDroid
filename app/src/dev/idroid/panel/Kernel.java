@@ -125,6 +125,11 @@ final class Kernel {
         return true;
     }
 
+    // Called under the same lock as boot() after needsSetup().
+    static synchronized boolean coldStart(Context c) {
+        return !shuttingDown && hasFirmware(c) && !running(c);
+    }
+
     /** Whether the system runs already, so that {@link #boot} would start nothing. */
     static synchronized boolean running(Context c) {
         return process != null && process.isAlive() || hasFirmware(c) && runsWithoutHandle(c);
