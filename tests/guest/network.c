@@ -22,21 +22,113 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <SystemConfiguration/SystemConfiguration.h>
 
 enum { ip_out_if = 0x25e0 };  // Darwin private IP_OUT_IF
+
+static int loopback_route_dump(int family, int op, int filter, unsigned expected) {
+  int mib[] = {CTL_NET, PF_ROUTE, 0, family, op, filter};
+  // Offsets from Darwin's rt_msghdr and rt_msghdr2.
+  enum { header = 92, local = 0x200000, subnet4 = 1, host4 = 2, host6 = 4 };
+  const uint8_t ipv4_subnet[] = {127, 0, 0, 0};
+  const uint8_t ipv4_host[] = {127, 0, 0, 1};
+  uint8_t data[640];
+  size_t len = sizeof data;
+  if (sysctl(mib, 6, data, &len, NULL, 0)) return 1;
+  unsigned seen = 0;
+  for (size_t offset = 0; offset < len;) {
+    if (len - offset < header) return 1;
+    const uint8_t* entry = data + offset;
+    uint16_t length, index;
+    uint32_t flags, addrs, mtu;
+    memcpy(&length, entry, sizeof length);
+    memcpy(&index, entry + 4, sizeof index);
+    memcpy(&flags, entry + 8, sizeof flags);
+    memcpy(&addrs, entry + 12, sizeof addrs);
+    memcpy(&mtu, entry + 40, sizeof mtu);
+    if (length < header || length > len - offset) return 1;
+    offset += length;
+    if (index != 1) continue;
+    if (entry[2] != 5 || entry[3] != (op == 7 ? 20 : 4) || mtu != 16384 ||
+        (filter && !(flags & filter))) return 1;
+
+    const uint8_t* dst = entry + header;
+    unsigned kind;
+    if (addrs == 0x27 && family != AF_INET6 && length == header + 56) {
+      const uint8_t mask[] = {5, 0xff, 0xff, 0xff, 0xff, 0, 0, 0};
+      if (dst[0] != 16 || dst[1] != AF_INET || memcmp(dst + 4, ipv4_subnet, sizeof ipv4_subnet) ||
+          memcmp(dst + 32, mask, sizeof mask) || memcmp(dst + 16, dst + 40, 16) ||
+          memcmp(dst + 20, ipv4_host, sizeof ipv4_host) || (flags & local)) return 1;
+      kind = subnet4;
+    } else if (addrs == 0x23 && family != AF_INET6 && length == header + 48) {
+      if (dst[0] != 16 || dst[1] != AF_INET || memcmp(dst + 4, ipv4_host, sizeof ipv4_host) ||
+          memcmp(dst, dst + 16, 16) || memcmp(dst, dst + 32, 16) || !(flags & local)) return 1;
+      kind = host4;
+    } else if (addrs == 0x23 && family != AF_INET && length == header + 84) {
+      if (dst[0] != 28 || dst[1] != AF_INET6 || memcmp(dst + 8, &in6addr_loopback, 16) ||
+          memcmp(dst, dst + 28, 28) || memcmp(dst, dst + 56, 28) || !(flags & local)) return 1;
+      kind = host6;
+    } else return 1;
+    if (seen & kind) return 1;
+    seen |= kind;
+  }
+  return seen != expected;
+}
+
+static int loopback_iflist(int op) {
+  enum { ifa_header = 20, link_len = 20, ifa_route = 1, addr_bits = 0xa4 };
+  int mib[] = {CTL_NET, PF_ROUTE, 0, AF_UNSPEC, op, 1};
+  uint8_t data[512];
+  size_t len = sizeof data;
+  if (sysctl(mib, 6, data, &len, NULL, 0)) return 1;
+
+  // net/if.h: if_msghdr or if_msghdr2, then the link address.
+  const size_t if_header = op == 3 ? 112 : 160;
+  const size_t if_data_offset = op == 3 ? 16 : 32;
+  const size_t ipv4 = if_header + link_len;
+  const size_t ipv6 = ipv4 + ifa_header + 8 + 2 * sizeof(struct sockaddr_in);
+  const size_t end6 = ipv6 + ifa_header + 3 * sizeof(struct sockaddr_in6);
+  if (len < end6) return 1;
+  uint16_t msg_len, addr4_len, addr6_len;
+  uint32_t flags4, flags6, addrs4, addrs6;
+  memcpy(&msg_len, data, sizeof msg_len);
+  memcpy(&addr4_len, data + ipv4, sizeof addr4_len);
+  memcpy(&addr6_len, data + ipv6, sizeof addr6_len);
+  memcpy(&addrs4, data + ipv4 + 4, sizeof addrs4);
+  memcpy(&addrs6, data + ipv6 + 4, sizeof addrs6);
+  memcpy(&flags4, data + ipv4 + 8, sizeof flags4);
+  memcpy(&flags6, data + ipv6 + 8, sizeof flags6);
+  return msg_len != ipv4 || data[if_data_offset + 4] != 4 || data[if_header] != link_len ||
+         addr4_len != ipv6 - ipv4 || addr6_len != end6 - ipv6 ||
+         addrs4 != addr_bits || addrs6 != addr_bits || flags4 != ifa_route || flags6 != ifa_route ||
+         data[ipv4 + ifa_header] != 5 || data[ipv4 + ifa_header + 4] != 255 ||
+         memcmp(data + end6 - 2 * sizeof(struct sockaddr_in6),
+                data + end6 - sizeof(struct sockaddr_in6), sizeof(struct sockaddr_in6));
+}
 
 // Darwin arm64 layouts and constants from net/if_mib.h, net/route.h and sys/sockio.h.
 // The iOS SDK omits the routing headers. No external connection is required.
 static int interfaces(void) {
   struct ifaddrs* list;
   if (getifaddrs(&list)) { perror("getifaddrs"); return 1; }
-  int loop = 0, link = 0, bad = 0;
+  int loop = 0, loop6 = 0, link = 0, bad = 0;
+  struct in6_addr host_mask;
+  memset(&host_mask, 0xff, sizeof host_mask);
   uint32_t ip = 0, mask = 0;
   for (struct ifaddrs* i = list; i; i = i->ifa_next) {
     if (!i->ifa_addr) continue;
     if (!strcmp(i->ifa_name, "lo0") && i->ifa_addr->sa_family == AF_INET)
       loop = ((struct sockaddr_in*)i->ifa_addr)->sin_addr.s_addr == htonl(INADDR_LOOPBACK) &&
              i->ifa_dstaddr && ((struct sockaddr_in*)i->ifa_dstaddr)->sin_addr.s_addr == htonl(INADDR_LOOPBACK);
+    if (!strcmp(i->ifa_name, "lo0") && i->ifa_addr->sa_family == AF_INET6) {
+      const struct sockaddr_in6* addr = (const struct sockaddr_in6*)i->ifa_addr;
+      const struct sockaddr_in6* netmask = (const struct sockaddr_in6*)i->ifa_netmask;
+      if (IN6_IS_ADDR_LOOPBACK(&addr->sin6_addr))
+        loop6 = addr->sin6_scope_id == 0 && netmask &&
+                IN6_ARE_ADDR_EQUAL(&netmask->sin6_addr, &host_mask) &&
+                i->ifa_dstaddr && i->ifa_dstaddr->sa_family == AF_INET6 &&
+                IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6*)i->ifa_dstaddr)->sin6_addr);
+    }
     if (strcmp(i->ifa_name, "en0")) continue;
     if (i->ifa_addr->sa_family == AF_LINK) link = 1;
     if (i->ifa_addr->sa_family == AF_INET) {
@@ -46,8 +138,12 @@ static int interfaces(void) {
   }
   freeifaddrs(list);
   unsigned index = if_nametoindex("en0");
-  bad |= !link || !loop || index != 4 || if_nametoindex("lo0") != 1;
-  printf("interfaces: lo0 %d en0 %u addr %08x mask %08x\n", loop, index, ntohl(ip), ntohl(mask));
+  bad |= !link || !loop || !loop6 || index != 4 || if_nametoindex("lo0") != 1;
+  printf("interfaces: lo0 IPv4 %d IPv6 %d en0 %u addr %08x mask %08x\n",
+         loop, loop6, index, ntohl(ip), ntohl(mask));
+  int loop_iflists = loopback_iflist(3) | loopback_iflist(6);
+  printf("loopback interface records: %s\n", loop_iflists ? "failed" : "ok");
+  bad |= loop_iflists;
 
   const char* key = "net.link.generic.system.ifcount";
   int mib[6] = {0}, expected[] = {4, 18, 0, 1, 1}, count = 0;
@@ -66,17 +162,28 @@ static int interfaces(void) {
   bad |= sysctl(route, 6, data, &len, NULL, 0) || (len && (len != 140 || data[4] != index));
   if (len == 140) printf("default gateway %u.%u.%u.%u\n", data[112], data[113], data[114], data[115]);
 
-  size_t gateway_len = len;
+  const size_t gateway_len = len;
+  uint8_t dump[512];
   route[4] = 1;  // NET_RT_DUMP includes directly attached defaults
   route[5] = 0;
-  len = sizeof data;
-  bad |= sysctl(route, 6, data, &len, NULL, 0) || (len && data[4] != index);
+  len = sizeof dump;
+  int dump_error = sysctl(route, 6, dump, &len, NULL, 0);
+  uint16_t default_len = 0;
+  bad |= dump_error != 0;
+  if (!dump_error && len >= 92 && dump[4] == index) memcpy(&default_len, dump, sizeof default_len);
   if (gateway_len) {
-    bad |= len != 140 || !(data[8] & 2) || data[109] != AF_INET;
-  } else if (len) {
-    bad |= len != 144 || (data[8] & 2) || data[109] != AF_LINK || data[110] != index;
-    printf("direct default link %u\n", data[110]);
+    bad |= default_len != 140 || !(dump[8] & 2) || dump[109] != AF_INET;
+  } else if (default_len) {
+    bad |= default_len != 144 || (dump[8] & 2) || dump[109] != AF_LINK || dump[110] != index;
+    printf("direct default link %u\n", dump[110]);
   }
+  int loop_routes = loopback_route_dump(AF_UNSPEC, 1, 0, 7) |
+                    loopback_route_dump(AF_INET, 7, 0, 3) |
+                    loopback_route_dump(AF_INET6, 7, 0, 4) |
+                    loopback_route_dump(AF_UNSPEC, 2, 0x200000, 6) |
+                    loopback_route_dump(AF_UNSPEC, 2, 2, 0);
+  printf("loopback route dump: %s\n", loop_routes ? "failed" : "ok");
+  bad |= loop_routes;
 
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) return 1;
@@ -96,6 +203,53 @@ static int interfaces(void) {
   close(fd);
   printf("interface queries: %s\n", bad ? "failed" : "ok");
   return bad;
+}
+
+static int localhost_route(int fd, int family, int include_interface) {
+  enum { header = 92, link_len = 20 };
+  uint8_t request[header + 28 + link_len] = {0, 0, 5, 4};  // RTM_VERSION, RTM_GET
+  uint8_t reply[header + 3 * 28 + link_len] = {};
+  struct sockaddr_in ipv4 = {.sin_len = sizeof ipv4, .sin_family = AF_INET};
+  struct sockaddr_in6 ipv6 = {.sin6_len = sizeof ipv6, .sin6_family = AF_INET6};
+  ipv4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ipv6.sin6_addr = in6addr_loopback;
+  const void* address = family == AF_INET ? (const void*)&ipv4 : (const void*)&ipv6;
+  const size_t address_len = family == AF_INET ? sizeof ipv4 : sizeof ipv6;
+  uint16_t request_len = header + address_len + (include_interface ? link_len : 0);
+  uint32_t requested = 0x01 | (include_interface ? 0x10 : 0);  // RTA_DST, RTA_IFP
+  const int32_t sequence = 72;
+  memcpy(request, &request_len, sizeof request_len);
+  memcpy(request + 12, &requested, sizeof requested);
+  memcpy(request + 20, &sequence, sizeof sequence);
+  memcpy(request + header, address, address_len);
+  if (include_interface) {
+    request[header + address_len] = link_len;
+    request[header + address_len + 1] = AF_LINK;
+  }
+  struct pollfd ready = {.fd = fd, .events = POLLIN};
+  if (write(fd, request, request_len) != request_len || poll(&ready, 1, 3000) != 1) return 1;
+
+  size_t expected = header + 2 * address_len + (include_interface ? link_len + address_len : 0);
+  uint16_t reply_len, index;
+  uint32_t flags, addresses, mtu;
+  int32_t reply_sequence, error;
+  if (read(fd, reply, sizeof reply) != (ssize_t)expected) return 1;
+  memcpy(&reply_len, reply, sizeof reply_len);
+  memcpy(&index, reply + 4, sizeof index);
+  memcpy(&flags, reply + 8, sizeof flags);
+  memcpy(&addresses, reply + 12, sizeof addresses);
+  memcpy(&reply_sequence, reply + 20, sizeof reply_sequence);
+  memcpy(&error, reply + 24, sizeof error);
+  memcpy(&mtu, reply + 40, sizeof mtu);
+  if (reply_len != expected || reply[2] != 5 || reply[3] != 4 || index != 1 ||
+      (flags & 0x200045) != 0x200045 || addresses != (include_interface ? 0x33 : 0x03) ||
+      reply_sequence != sequence || error || mtu != 16384 ||
+      memcmp(reply + header, address, address_len) ||
+      memcmp(reply + header + address_len, address, address_len)) return 1;
+  if (!include_interface) return 0;
+  const uint8_t* link = reply + header + 2 * address_len;
+  return link[0] != link_len || link[1] != AF_LINK || link[4] != 24 || link[5] != 3 ||
+         memcmp(link + 8, "lo0", 3) || memcmp(link + link_len, address, address_len);
 }
 
 // A route reply follows the socket through dup and fork, including after the
@@ -122,6 +276,10 @@ static int routing_socket(void) {
   bad |= waitpid(child, &status, 0) != child || status || poll(&ready, 1, 3000) != 1 ||
          read(fd, query, sizeof query) != sizeof query || !(query[8] & 0x40) ||
          memcmp(query + 16, &child, sizeof child);
+  for (int include_interface = 0; include_interface <= 1; ++include_interface) {
+    bad |= localhost_route(fd, AF_INET, include_interface);
+    bad |= localhost_route(fd, AF_INET6, include_interface);
+  }
   // A full acknowledgement queue must fail instead of silently dropping a reply.
   int i = 0;
   while (i < 8192 && write(fd, query, sizeof query) == sizeof query) ++i;
@@ -239,13 +397,46 @@ static int through_dup(int edge);
 static int evfilt_sock_through_dup(void);
 static int http(int port);
 
+static int loopback_reachability(const struct sockaddr* address) {
+  const SCNetworkReachabilityFlags expected = kSCNetworkReachabilityFlagsReachable |
+      kSCNetworkReachabilityFlagsIsLocalAddress | kSCNetworkReachabilityFlagsIsDirect;
+  SCNetworkReachabilityRef target = SCNetworkReachabilityCreateWithAddress(NULL, address);
+  SCNetworkReachabilityFlags flags = 0;
+  int bad = !target || !SCNetworkReachabilityGetFlags(target, &flags) || (flags & expected) != expected;
+  if (target) CFRelease(target);
+  printf("Local reachability family %d: %s\n", address->sa_family, bad ? "failed" : "ok");
+  return bad;
+}
+
+static int bound_interface(int family, int level, int option) {
+  int fd = socket(family, SOCK_STREAM, 0);
+  if (fd < 0) return 1;
+  unsigned index = if_nametoindex("lo0");
+  unsigned missing = 0x7fffffff;
+  unsigned readback = 0, clear = 0;
+  socklen_t n = sizeof readback;
+  int bad = !index || setsockopt(fd, level, option, &index, sizeof index) ||
+            setsockopt(fd, level, option, &missing, sizeof missing) != -1 || errno != ENXIO ||
+            getsockopt(fd, level, option, &readback, &n) || n != sizeof readback || readback != index;
+  n = sizeof readback;
+  bad |= setsockopt(fd, level, option, &clear, sizeof clear) ||
+         getsockopt(fd, level, option, &readback, &n) || n != sizeof readback || readback != 0;
+  printf("Bound interface family %d: %s\n", family, bad ? "failed" : "ok");
+  close(fd);
+  return bad;
+}
+
 int main(int argc, char** argv) {
+  enum { ipv6_bound_if = 125 };  // Darwin netinet6/in6.h
   struct sockaddr_in v4 = {.sin_len = sizeof v4, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   struct sockaddr_in6 v6 = {.sin6_len = sizeof v6, .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
-  int bad = datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
+  int bad = loopback_reachability((const struct sockaddr*)&v4) |
+            loopback_reachability((const struct sockaddr*)&v6) |
+            datagram((struct sockaddr*)&v4) | datagram((struct sockaddr*)&v6) | sockopts_and_close_reuse() |
             listener() | through_dup(0) | through_dup(1) | evfilt_sock_through_dup() | interfaces() |
             path_dns() | routing_socket() | refused() | socket_pair_type(SOCK_STREAM) |
-            socket_pair_type(SOCK_DGRAM) | dontfrag();
+            socket_pair_type(SOCK_DGRAM) | dontfrag() | bound_interface(AF_INET, IPPROTO_IP, IP_BOUND_IF) |
+            bound_interface(AF_INET6, IPPROTO_IPV6, ipv6_bound_if);
   if (argc == 2) bad |= http(atoi(argv[1]));
   puts(bad ? "FAILED" : "done");
   return bad;
@@ -344,6 +535,14 @@ static int listener(void) {
   char buf[8];
   struct pollfd p = {s, POLLIN, 0};
   int bad = write(c, "ping", 4) != 4 || poll(&p, 1, 2000) != 1 || read(s, buf, sizeof buf) != 4 || memcmp(buf, "ping", 4);
+  unsigned out_if = 0;
+  socklen_t out_if_len = sizeof out_if;
+  unsigned loop = if_nametoindex("lo0");
+  bad |= !loop || getsockopt(c, IPPROTO_IP, ip_out_if, &out_if, &out_if_len) ||
+         out_if_len != sizeof out_if || out_if != loop;
+  out_if_len = sizeof out_if;
+  bad |= getsockopt(s, IPPROTO_IP, ip_out_if, &out_if, &out_if_len) ||
+         out_if_len != sizeof out_if || out_if != loop;
   struct sockaddr_in dst;
   struct ConnInfo info = {.dst = &dst, .dst_len = sizeof dst};
   bad |= ioctl(c, 0xc0407398ul, &info) || info.index != 1 || info.error || !(info.flags & 2) ||

@@ -3,12 +3,16 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.content.res.Configuration;
 import android.hardware.display.DisplayManager;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -34,6 +38,9 @@ public class MainActivity extends Activity {
     private final BluetoothPower bluetooth = new BluetoothPower(this);
     private MotionLink motionLink;
     private AudioLink sound;
+    private MediaSession macMedia;
+    private MacMediaKeys macMediaKeys;
+    private int macMediaState = PlaybackState.STATE_NONE;
     private CameraLink camera;
     private HapticLink haptics;         // iOS's haptics, for this device's motor
     private VolumeLink volume;          // iOS's volume, for the phone's media volume
@@ -275,7 +282,7 @@ public class MainActivity extends Activity {
             public void onFocus(boolean focused) {
                 syncKeyCapture();
                 if (!focused) {
-                    scheduleKeyRelease();
+                    scheduleMacInputRelease();
                     if (!panelHasFocus() && panel != null) panel.cancelTouches();
                 }
             }
@@ -376,20 +383,20 @@ public class MainActivity extends Activity {
         if (external != null) external.refreshState();
     }
 
-    private final Runnable releaseKeysIfUnfocused = () -> {
-        if (macControls == null) return;
-        if (!hasWindowFocus() && (external == null || !external.hasWindowFocus())) {
+    private final Runnable releaseMacInputIfUnfocused = () -> {
+        if (macControls != null && !panelHasFocus()) {
             macControls.releaseAllKeys();
+            if (panel != null) panel.cancelTouches();
         }
     };
 
-    private void scheduleKeyRelease() {
+    private void scheduleMacInputRelease() {
         View decor = getWindow().peekDecorView();
         if (decor != null) {
-            decor.removeCallbacks(releaseKeysIfUnfocused);
-            decor.post(releaseKeysIfUnfocused);
+            decor.removeCallbacks(releaseMacInputIfUnfocused);
+            decor.post(releaseMacInputIfUnfocused);
         } else {
-            releaseKeysIfUnfocused.run();
+            releaseMacInputIfUnfocused.run();
         }
     }
 
@@ -719,6 +726,7 @@ public class MainActivity extends Activity {
         // Android can offer a chord here instead of dispatchKeyEvent. System-reserved
         // shortcuts that never reach this window remain Android's.
         if (!watch && !mac && link != null && (gamepad.key(e) || panel.mouseKey(e) || link.keyboard.key(e))) return true;
+        if (macControls != null) macControls.cancelShiftTap();
         return super.dispatchKeyShortcutEvent(e);
     }
 
@@ -767,15 +775,14 @@ public class MainActivity extends Activity {
                     volumeKeys.handle(e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP,
                             e.getAction() == KeyEvent.ACTION_DOWN, e.isCanceled(), !mac);
                 return true;
-            // A headset's or keyboard's media keys: the consumer page's, as an iPhone's accessories send them.
-            case KeyEvent.KEYCODE_HEADSETHOOK:
-            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE: usage = PanelLink.USAGE_PLAY_PAUSE; break;
-            case KeyEvent.KEYCODE_MEDIA_PLAY: usage = PanelLink.USAGE_PLAY; break;
-            case KeyEvent.KEYCODE_MEDIA_PAUSE: usage = PanelLink.USAGE_PAUSE; break;
-            case KeyEvent.KEYCODE_MEDIA_NEXT: usage = PanelLink.USAGE_NEXT; break;
-            case KeyEvent.KEYCODE_MEDIA_PREVIOUS: usage = PanelLink.USAGE_PREVIOUS; break;
-            case KeyEvent.KEYCODE_VOLUME_MUTE: usage = PanelLink.USAGE_MUTE; break;
-            default: return super.dispatchKeyEvent(e);
+            default:
+                usage = mediaUsage(e.getKeyCode());
+                if (usage == 0) return super.dispatchKeyEvent(e);
+                if (mac && macMedia != null) {
+                    if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0)
+                        sendMacMediaKey(macMedia, usage);
+                    return true;
+                }
         }
         // A watch has no volume keys: this device's turn its Digital Crown, one way each, and
         // go on turning it while held (the crown is pressed, and the side button, on the case).
@@ -789,6 +796,20 @@ public class MainActivity extends Activity {
         return true;
     }
 
+    private static int mediaUsage(int key) {
+        // The HID consumer page, as a guest keyboard would send these keys.
+        switch (key) {
+            case KeyEvent.KEYCODE_HEADSETHOOK:
+            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE: return PanelLink.USAGE_PLAY_PAUSE;
+            case KeyEvent.KEYCODE_MEDIA_PLAY: return PanelLink.USAGE_PLAY;
+            case KeyEvent.KEYCODE_MEDIA_PAUSE: return PanelLink.USAGE_PAUSE;
+            case KeyEvent.KEYCODE_MEDIA_NEXT: return PanelLink.USAGE_NEXT;
+            case KeyEvent.KEYCODE_MEDIA_PREVIOUS: return PanelLink.USAGE_PREVIOUS;
+            case KeyEvent.KEYCODE_VOLUME_MUTE: return PanelLink.USAGE_MUTE;
+            default: return 0;
+        }
+    }
+
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
         if (!watch && !mac && e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e)) return true;
@@ -800,6 +821,10 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
+        int action = e.getActionMasked();
+        if (macControls != null && (action == MotionEvent.ACTION_SCROLL
+                || action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE))
+            macControls.cancelShiftTap();
         if (!watch && !mac && ((e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e))
                 || gamepad.motion(e))) return true;
         return super.dispatchGenericMotionEvent(e);
@@ -813,7 +838,10 @@ public class MainActivity extends Activity {
             new android.hardware.input.InputManager.InputDeviceListener() {
                 @Override public void onInputDeviceAdded(int id) { inputDevicesChanged(); }
                 @Override public void onInputDeviceRemoved(int id) {
-                    if (macControls != null) macControls.inputDeviceRemoved(id);
+                    if (macControls != null) {
+                        macControls.inputDeviceRemoved(id);
+                        if (panel != null) panel.macMouseDeviceRemoved(id);
+                    }
                     if (tv && panel != null) panel.tvInputDeviceRemoved(id);
                     inputDevicesChanged();
                 }
@@ -1231,6 +1259,7 @@ public class MainActivity extends Activity {
         // Unpinning can pause the panel for device credentials and return straight
         // here. Only rearm automatic pinning when the user actually leaves.
         pinAttemptedThisVisit = false;
+        if (mic != null) mic.focus(false);
         if (Build.VERSION.SDK_INT >= 31 || panel == null || watch || isFinishing()
                 || isInPictureInPictureMode() || !hasPip(this) || !wantsPip()) return;
         try { enterPictureInPictureMode(pipParams()); }
@@ -1277,7 +1306,8 @@ public class MainActivity extends Activity {
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
         // 画中画和窗口焦点回调的顺序因系统而异，缩小时立即停止采集。
-        if (mic != null) mic.focus(!small && resumed && hasWindowFocus());
+        if (small && mic != null) mic.focus(false);
+        else syncMic(hasWindowFocus());
         bluetooth.focus(resumed && hasWindowFocus() && !small);
         if (panel == null) return;
         if (quickActions != null) quickActions.setActive(resumed && !small);
@@ -1312,13 +1342,13 @@ public class MainActivity extends Activity {
         if (link != null) link.refreshDisplayRotation();
         if (motionLink != null) motionLink.refreshDisplay(this);
         syncGuestDisplay();
+        if (mac && macControls != null) macControls.updateHardwareKeyboard(newConfig);
         if (newConfig.densityDpi != lastDensityDpi) {
             lastDensityDpi = newConfig.densityDpi;
             if (panel != null) panel.onDensityChanged();
             if (watchCase != null) watchCase.onDensityChanged();
             if (mac && macRoot != null && macControls != null) rebuildMacControls();
         }
-        if (mac && macControls != null) macControls.updateHardwareKeyboard(newConfig);
         if (panel != null && !mac && !watch) panel.syncRotation();
     }
 
@@ -1382,12 +1412,13 @@ public class MainActivity extends Activity {
         }
         resumed = true;
         if (mac && external != null) external.resumed(true);
+        WifiLink.refreshInForeground();
         refreshPowerState();
         bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
         syncGuestDisplay();
         syncDisplayRefreshRate();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
-        if (mic != null) mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
+        syncMic(hasWindowFocus());
         if (mac && panel != null) panel.reloadMacPrefs();
         if (mac) requestMetaKeys();
         if (mac && macControls != null) {
@@ -1428,16 +1459,18 @@ public class MainActivity extends Activity {
     protected void onPause() {
         resumed = false;
         if (mac && external != null) external.resumed(false);
+        releaseMacMediaSession();
         bluetooth.focus(false);
         returnKey.cancel();
         inputFocus(false);
+        if (mac && panel != null) panel.cancelTouches();
         volumeKeys.cancel();
         if (panel != null) panel.cancelTouches();
         if (bootHelp != null) bootHelp.hide();
         if (performance != null) performance.stop();
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
-        if (mic != null) mic.focus(false);
+        syncMic(false);
         pendingQuickActions = false;
         if (quickActions != null) quickActions.setActive(false);
         super.onPause();
@@ -1452,16 +1485,33 @@ public class MainActivity extends Activity {
         @Override void chord(int... changes) { link.consumerChord(changes); }
     };
 
+    private void syncMic(boolean hasFocus) {
+        if (mic == null) return;
+        android.app.KeyguardManager lock = getSystemService(android.app.KeyguardManager.class);
+        View decor = getWindow().peekDecorView();
+        if (isFinishing() || isInPictureInPictureMode() || powerManager == null
+                || !powerManager.isInteractive() || lock == null || lock.isKeyguardLocked()) {
+            mic.focus(false);
+        } else if (resumed && hasFocus) {
+            mic.focus(true);
+        } else if (mac && !isInMultiWindowMode() && decor != null && decor.isShown()
+                && decor.getWindowVisibility() == View.VISIBLE) {
+            mic.obscured();
+        } else {
+            mic.focus(false);
+        }
+    }
+
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         View decor = getWindow().peekDecorView();
-        if (mic != null) mic.focus(resumed && hasFocus && !isInPictureInPictureMode());
+        syncMic(hasFocus);
         bluetooth.focus(resumed && hasFocus && !isInPictureInPictureMode());
         if (hasFocus) GuestClipboard.onPanelFocus(this);
         inputFocus(panelHasFocus() && resumed && !isInPictureInPictureMode());
         if (hasFocus) {
-            if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
+            if (decor != null) decor.removeCallbacks(releaseMacInputIfUnfocused);
             applyPanelBrightness();
             if (pendingQuickActions) {
                 pendingQuickActions = false;
@@ -1474,7 +1524,7 @@ public class MainActivity extends Activity {
             returnKey.cancel();
             volumeKeys.cancel();
             if (!panelHasFocus() && panel != null) panel.cancelTouches();
-            if (macControls != null) scheduleKeyRelease();
+            if (macControls != null) scheduleMacInputRelease();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
         }
     }
@@ -1496,6 +1546,8 @@ public class MainActivity extends Activity {
         }
         if (Build.VERSION.SDK_INT >= 29) registerThermalListener();
         android.content.IntentFilter powerSaveFilter = new android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
+        powerSaveFilter.addAction(android.content.Intent.ACTION_SCREEN_OFF);
+        powerSaveFilter.addAction(android.content.Intent.ACTION_USER_PRESENT);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerSaveMode, powerSaveFilter, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(powerSaveMode, powerSaveFilter);
         registerLockReceiver();
@@ -1562,7 +1614,7 @@ public class MainActivity extends Activity {
                     // this boot thread (same link kept up for a settling lock).
                     if (!bootCallbackCurrent(startLink, generation)) return;
                     mic = new MicLink(this);
-                    mic.focus(resumed && hasWindowFocus() && !isInPictureInPictureMode());
+                    syncMic(hasWindowFocus());
                 });
             }
             BootStats current = Kernel.stats;
@@ -1662,6 +1714,14 @@ public class MainActivity extends Activity {
     private final android.content.BroadcastReceiver powerSaveMode = new android.content.BroadcastReceiver() {
         @Override
         public void onReceive(android.content.Context context, android.content.Intent intent) {
+            if (android.content.Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
+                if (mic != null) mic.focus(false);
+                return;
+            }
+            if (android.content.Intent.ACTION_USER_PRESENT.equals(intent.getAction())) {
+                syncMic(hasWindowFocus());
+                return;
+            }
             powerSave = powerManager != null && powerManager.isPowerSaveMode();
             syncDisplayRefreshRate();
         }
@@ -1673,6 +1733,7 @@ public class MainActivity extends Activity {
         public void run() {
             panel.sampleFrames();
             syncDisplayRefreshRate();
+            if (mac) syncMacMediaSession();
             if (bootHelp != null && resumed && !isInPictureInPictureMode()) bootHelp.update();
             float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
             boolean landing = android.os.SystemClock.uptimeMillis() - guestAt < 1500;
@@ -1692,6 +1753,66 @@ public class MainActivity extends Activity {
         }
     };
 
+    private void syncMacMediaSession() {
+        boolean playing = sound != null && sound.playingWithMediaFocus();
+        // Hold a pause requested by this session while the guest stays in front.
+        // Once an Android player is active, cede the buttons to that player.
+        boolean keep = macMediaKeys == null ? playing
+                : macMediaKeys.keepSession(playing, !playing && audio.isMusicActive());
+        if (!resumed || link == null || !keep) {
+            releaseMacMediaSession();
+            return;
+        }
+        if (macMedia == null) {
+            macMediaKeys = new MacMediaKeys();
+            MediaSession session = new MediaSession(this, "iDroid macOS");
+            session.setCallback(new MediaSession.Callback() {
+                @Override @SuppressWarnings("deprecation")
+                public boolean onMediaButtonEvent(Intent intent) {
+                    KeyEvent event = intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                    if (event == null) return false;
+                    int usage = mediaUsage(event.getKeyCode());
+                    if (usage == 0) return false;
+                    if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0)
+                        sendMacMediaKey(session, usage);
+                    return true;
+                }
+
+                @Override public void onPlay() { sendMacMediaKey(session, PanelLink.USAGE_PLAY); }
+                @Override public void onPause() { sendMacMediaKey(session, PanelLink.USAGE_PAUSE); }
+                @Override public void onSkipToNext() { sendMacMediaKey(session, PanelLink.USAGE_NEXT); }
+                @Override public void onSkipToPrevious() { sendMacMediaKey(session, PanelLink.USAGE_PREVIOUS); }
+            }, volumeHandler);
+            macMedia = session;
+        }
+        int state = playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
+        if (state != macMediaState) {
+            macMediaState = state;
+            macMedia.setPlaybackState(new PlaybackState.Builder()
+                    .setActions(PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
+                            | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS)
+                    .setState(state, PlaybackState.PLAYBACK_POSITION_UNKNOWN, playing ? 1f : 0f)
+                    .build());
+        }
+        if (!macMedia.isActive()) macMedia.setActive(true);
+    }
+
+    private void sendMacMediaKey(MediaSession session, int usage) {
+        if (session != macMedia || !resumed || link == null) return;
+        int mapped = macMediaKeys.translate(usage);
+        if (mapped == 0) return;
+        android.util.Log.d("iDroidMacMedia", "Consumer usage " + usage + " -> " + mapped);
+        link.keyPair(PanelLink.PAGE_CONSUMER, mapped, true, mapped, false);
+    }
+
+    private void releaseMacMediaSession() {
+        if (macMedia == null) return;
+        macMedia.release();
+        macMedia = null;
+        macMediaState = PlaybackState.STATE_NONE;
+        macMediaKeys = null;
+    }
+
     /** Retain the existing route-change policy on macOS and watchOS. */
     private final android.media.AudioDeviceCallback deviceCallback = new android.media.AudioDeviceCallback() {
         @Override public void onAudioDevicesAdded(android.media.AudioDeviceInfo[] added) { update(); }
@@ -1710,8 +1831,9 @@ public class MainActivity extends Activity {
         else if (request == LocationLink.REQUEST) {
             if (Device.current(this).ios())
                 LocationLink.start(this);
-            else if (Device.current(this) == Device.MAC)
-                WifiLink.refresh();
+            else if (Device.current(this) == Device.MAC) {
+                WifiLink.refreshInForeground();
+            }
         } else if (request == BluetoothPower.PERMISSION)
             bluetooth.permissionResult(results.length > 0);
         else if (request == BluetoothPairing.PERMISSION)
@@ -1878,7 +2000,7 @@ public class MainActivity extends Activity {
         bluetooth.stop();
         if (mic != null) { mic.focus(false); mic = null; }
         View decor = getWindow().peekDecorView();
-        if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
+        if (decor != null) decor.removeCallbacks(releaseMacInputIfUnfocused);
         if (macControls != null) macControls.releaseAllKeys();
         volumeKeys.cancel();
         if (motionLink != null) { motionLink.release(); motionLink = null; }

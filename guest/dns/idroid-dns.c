@@ -309,9 +309,13 @@ extern int necp_client_action(int necp_fd, uint32_t action, uint8_t* client_id,
     __asm__("_necp_client_action");
 
 #define SERVICE_KEY "State:/Network/Service/dev.idroid.en0/"
+#define SERVICE_SETUP_KEY "Setup:/Network/Service/dev.idroid.en0/Interface"
 #define PROXY_KEY "State:/Network/Global/Proxies"
 
-enum { kNetRtFlags = 2, kRtfGateway = 0x2, kRtaxDst = 0, kRtaxGateway = 1, kRtaxMax = 8 };
+enum {
+  kNetRtDump = 1, kRtfUp = 0x1, kRtfGateway = 0x2, kRtfHost = 0x4,
+  kRtaxDst = 0, kRtaxGateway = 1, kRtaxNetmask = 2, kRtaxMax = 8
+};
 struct RouteMessage {
   uint16_t msglen;
   uint8_t version, type;
@@ -344,6 +348,46 @@ static void read_host_dns4(struct DnsServers* out) {
   }
 }
 
+static struct in_addr default_router(const char* table, size_t size, unsigned index,
+                                     const struct Lease* lease) {
+  (void)lease;
+  while (size >= sizeof(struct RouteMessage)) {
+    const struct RouteMessage* rtm = (const struct RouteMessage*)table;
+    const size_t msglen = rtm->msglen;
+    if (msglen < sizeof *rtm || msglen > size) break;
+    const char* sa = table + sizeof *rtm;
+    const char* end = table + msglen;
+    table = end;
+    size -= msglen;
+    if (rtm->index != index || !(rtm->flags & kRtfUp) || (rtm->flags & kRtfHost)) continue;
+
+    const struct sockaddr* found[kRtaxMax] = {0};
+    for (int bit = 0; bit < kRtaxMax && end - sa >= 2; ++bit) {
+      if (!(rtm->addrs & (1 << bit))) continue;
+      size_t sa_len = (uint8_t)sa[0];
+      size_t span = sa_len ? (sa_len + 3) & ~(size_t)3 : 4;
+      if (span > (size_t)(end - sa)) break;
+      found[bit] = (const struct sockaddr*)sa;
+      sa += span;
+    }
+    const struct sockaddr* dst = found[kRtaxDst];
+    const struct sockaddr* gw = found[kRtaxGateway];
+    const struct sockaddr* mask = found[kRtaxNetmask];
+    if (!dst || dst->sa_family != AF_INET || dst->sa_len < 8 ||
+        ((const struct sockaddr_in*)dst)->sin_addr.s_addr || !gw ||
+        !mask || mask->sa_len < 8 || ((const struct sockaddr_in*)mask)->sin_addr.s_addr) continue;
+    if ((rtm->flags & kRtfGateway) && gw->sa_family == AF_INET && gw->sa_len >= 8)
+      return ((const struct sockaddr_in*)gw)->sin_addr;
+#if defined(IDROID_DNS_MAC)
+    // IPMonitor interprets the interface address as an on-link default when
+    // the mask is not /32. Report it only for a published direct default route.
+    if (!(rtm->flags & kRtfGateway) && gw->sa_family == AF_LINK &&
+        lease->mask.s_addr != INADDR_BROADCAST) return lease->addr;
+#endif
+  }
+  return (struct in_addr){0};
+}
+
 // 1 for a complete lease, 0 for no service. A failed snapshot (-1) must not
 // withdraw the working resolver while a link change is still being observed.
 static int read_lease(struct Lease* lease) {
@@ -359,7 +403,7 @@ static int read_lease(struct Lease* lease) {
   freeifaddrs(list);
   if (!lease->addr.s_addr) return 0;
   unsigned index = if_nametoindex("en0");
-  int mib[6] = {CTL_NET, PF_ROUTE, 0, AF_INET, kNetRtFlags, kRtfGateway};
+  int mib[6] = {CTL_NET, PF_ROUTE, 0, AF_INET, kNetRtDump, 0};
   size_t size = 0;
   if (!index || sysctl(mib, 6, NULL, &size, NULL, 0) != 0) return -1;
   if (!size) return 1;
@@ -368,29 +412,7 @@ static int read_lease(struct Lease* lease) {
     free(table);
     return -1;
   }
-  // Each message: its header, then its addresses in RTA_ bit order, each rounded up to 4 bytes.
-  for (char* at = table; at + sizeof(struct RouteMessage) <= table + size;) {
-    struct RouteMessage* rtm = (struct RouteMessage*)at;
-    if (rtm->msglen < sizeof *rtm || at + rtm->msglen > table + size) break;
-    char* end = at + rtm->msglen;
-    struct sockaddr* found[kRtaxMax] = {0};
-    char* sa = (char*)(rtm + 1);
-    for (int bit = 0; bit < kRtaxMax && sa + 2 <= end; ++bit) {
-      if (!(rtm->addrs & (1 << bit))) continue;
-      size_t sa_len = (uint8_t)sa[0];
-      if (sa + (sa_len ? sa_len : 4) > end) break;
-      found[bit] = (struct sockaddr*)sa;
-      sa += sa_len ? ((sa_len + 3) & ~(size_t)3) : 4;
-    }
-    struct sockaddr* dst = found[kRtaxDst];
-    struct sockaddr* gw = found[kRtaxGateway];
-    if (rtm->index == index && dst && dst->sa_family == AF_INET && dst->sa_len >= 8 && gw &&
-        gw->sa_family == AF_INET && gw->sa_len >= 8 && !((struct sockaddr_in*)dst)->sin_addr.s_addr) {
-      lease->router = ((struct sockaddr_in*)gw)->sin_addr;
-      break;
-    }
-    at = end;
-  }
+  lease->router = default_router(table, size, index, lease);
   free(table);
   return 1;
 }
@@ -428,8 +450,24 @@ static CFDictionaryRef dictionary(const void** keys, const void** values, CFInde
                             &kCFTypeDictionaryValueCallBacks);
 }
 
+static bool needs_supplemental_dns(SCDynamicStoreRef store, const struct Lease* lease) {
+  if (!lease->router.s_addr) return true;
+#if defined(IDROID_DNS_MAC)
+  // macOS only configures its native Wi-Fi service. After it re-evaluates the
+  // primary service on a link change, our dynamic service can be scoped to
+  // en0, even with a router. Publish a root-domain resolver for those requests.
+  CFPropertyListRef setup = store_copy(store, CFSTR(SERVICE_SETUP_KEY));
+  if (!setup) return true;
+  CFRelease(setup);
+#else
+  (void)store;
+#endif
+  return false;
+}
+
 // Sets en0's service (lease) or takes it away (NULL); 1 where the store took the change.
-static int publish(SCDynamicStoreRef store, const struct Lease* lease, const struct DnsServers* dns_list) {
+static int publish(SCDynamicStoreRef store, const struct Lease* lease, const struct DnsServers* dns_list,
+                   bool supplemental_dns) {
   CFStringRef ipv4_key = CFSTR(SERVICE_KEY "IPv4"), dns_key = CFSTR(SERVICE_KEY "DNS");
   Boolean done;
   if (!lease) {
@@ -442,14 +480,14 @@ static int publish(SCDynamicStoreRef store, const struct Lease* lease, const str
                router = one_address(lease->router), servers = server_addresses(dns_list);
     const void* ipv4_keys[] = {CFSTR("Addresses"), CFSTR("SubnetMasks"), CFSTR("InterfaceName"), CFSTR("Router")};
     const void* ipv4_values[] = {addresses, masks, CFSTR("en0"), CFArrayGetValueAtIndex(router, 0)};
-    // Direct links have no router for IPMonitor to elect as primary. Ask
-    // configd for a supplemental resolver matching the root domain instead.
+    // A supplemental resolver matches the root domain when the service
+    // would otherwise only get a scoped resolver.
     const void* root = CFSTR("");
     CFArrayRef domains = CFArrayCreate(NULL, &root, 1, &kCFTypeArrayCallBacks);
     const void* dns_keys[] = {CFSTR("ServerAddresses"), CFSTR("SupplementalMatchDomains")};
     const void* dns_values[] = {servers, domains};
     CFDictionaryRef ipv4 = dictionary(ipv4_keys, ipv4_values, lease->router.s_addr ? 4 : 3);
-    CFDictionaryRef dns = dictionary(dns_keys, dns_values, lease->router.s_addr ? 1 : 2);
+    CFDictionaryRef dns = dictionary(dns_keys, dns_values, supplemental_dns ? 2 : 1);
     CFRelease(domains);
     const void* keys[] = {ipv4_key, dns_key};
     const void* values[] = {ipv4, dns};
@@ -638,7 +676,8 @@ static int publish_proxy(SCDynamicStoreRef store) {
 #endif  // !defined(IDROID_DNS_MAC)
 
 // Whether the store still has en0's service with the expected DNS ServerAddresses.
-static int still_published(SCDynamicStoreRef store, const struct DnsServers* dns_list) {
+static int still_published(SCDynamicStoreRef store, const struct DnsServers* dns_list,
+                           bool supplemental_dns) {
   CFPropertyListRef dns = store_copy(store, CFSTR(SERVICE_KEY "DNS"));
   if (!dns) return 0;
   int ok = 0;
@@ -661,6 +700,12 @@ static int still_published(SCDynamicStoreRef store, const struct DnsServers* dns
         }
       }
     }
+    if (ok && supplemental_dns) {
+      CFTypeRef domains = CFDictionaryGetValue((CFDictionaryRef)dns, CFSTR("SupplementalMatchDomains"));
+      ok = domains && CFGetTypeID(domains) == CFArrayGetTypeID() &&
+           CFArrayGetCount((CFArrayRef)domains) == 1 &&
+           CFEqual(CFArrayGetValueAtIndex((CFArrayRef)domains, 0), CFSTR(""));
+    }
   }
   CFRelease(dns);
   if (!ok) return 0;
@@ -677,6 +722,7 @@ static void publish_service(void) {
   __block SCDynamicStoreRef store = NULL;
   __block struct Lease last;
   __block struct DnsServers last_dns;
+  __block bool last_supplemental_dns = false;
   memset(&last, 0, sizeof last);
   memset(&last_dns, 0, sizeof last_dns);
   __block int have = -1;  // what the store has: -1 unknown, 0 nothing, 1 the lease in last
@@ -696,13 +742,15 @@ static void publish_service(void) {
     struct DnsServers dns;
     memset(&dns, 0, sizeof dns);
     if (up) read_host_dns4(&dns);
+    bool supplemental_dns = up && needs_supplemental_dns(store, &now);
     if (up == have &&
         (!up || (!memcmp(&now, &last, sizeof now) && !memcmp(&dns, &last_dns, sizeof dns) &&
-                 still_published(store, &dns)))) {
+                 supplemental_dns == last_supplemental_dns &&
+                 still_published(store, &dns, supplemental_dns)))) {
       return;
     }
     // Remembered only once the store has it, so a refused change is made again next time.
-    if (!publish(store, up ? &now : NULL, &dns)) {
+    if (!publish(store, up ? &now : NULL, &dns, supplemental_dns)) {
       CFRelease(store);
       store = NULL;
       have = -1;
@@ -710,6 +758,7 @@ static void publish_service(void) {
     }
     last = now;
     last_dns = dns;
+    last_supplemental_dns = supplemental_dns;
     have = up;
   };
 

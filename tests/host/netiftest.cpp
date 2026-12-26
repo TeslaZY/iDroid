@@ -20,6 +20,7 @@ bool control_plane() { return false; }
 }
 namespace idroid::proc { int32_t self_pid() { return 1; } Transfers& transfers() { static Transfers value{}; return value; } }
 namespace idroid::path { const char* root() { return "/"; } size_t root_len() { return 1; } }
+namespace idroid::identity { bool mac() { return false; } }
 namespace idroid::trap {
 static NetworkRoute fixture;
 NetworkRoute network_route() { return fixture; }
@@ -35,25 +36,36 @@ int main() {
   fixture.addr = 1; fixture.mask = 0xffffff; fixture.published = true; fixture.flags = 0x0864;
   const int name[] = {4,17,0,2,1,0};
   unsigned char bytes[512] = {};
-  auto dump = [&] {
+  auto en0_route_size = [&]() -> uint64_t {
     uint64_t size = sizeof bytes;
     auto result = net_mib(name, 6, reinterpret_cast<uint64_t>(bytes), reinterpret_cast<uint64_t>(&size));
-    return result.err ? UINT64_MAX : size;
+    if (result.err) return UINT64_MAX;
+    // The routing dump also contains independent loopback entries.
+    for (uint64_t at = 0; at < size;) {
+      uint16_t length, index;
+      if (size - at < 6) return UINT64_MAX;
+      memcpy(&length, bytes + at, sizeof length);
+      memcpy(&index, bytes + at + 4, sizeof index);
+      if (length < 6 || length > size - at) return UINT64_MAX;
+      if (index == 4) return bytes[at + 2] == 5 && bytes[at + 3] == 4 ? length : UINT64_MAX;
+      at += length;
+    }
+    return 0;
   };
-  if (!fixture.routed() || dump() != 0) {
+  if (!fixture.routed() || en0_route_size() != 0) {
     fprintf(stderr, "NET_RT_DUMP published nondefault omitted: FAILED\n"); return 1;
   }
   fixture.flags |= 1;
-  if (!fixture.routed() || dump() != 144 || bytes[2] != 5 || bytes[3] != 4) return 2;
+  if (!fixture.routed() || en0_route_size() != 144) return 2;
   fixture.addr = 0;
-  if (fixture.routed() || dump() != 0) return 3;
+  if (fixture.routed() || en0_route_size() != 0) return 3;
   // CarPlay is an extra local address for the sender. Both copies of
   // getifaddrs see it, but NET_RT_DUMP and the default address stay intact.
   using idroid::wifi::active;
   active = {htonl(0xc0a80132), htonl(0xffffff00), htonl(0xc0a80116), 1};
-  if (dump() != 0) return 4;
+  if (en0_route_size() != 0) return 4;
   fixture.addr = htonl(0x0a000002);
-  if (dump() != 144) return 5;
+  if (en0_route_size() != 144) return 5;
   uint32_t addr, mask;
   if (!net_en0_ipv4(&addr, &mask) || addr != fixture.addr || mask != fixture.mask) return 6;
   for (int op : {3, 6}) {

@@ -123,6 +123,8 @@ Transfers& transfers() {
 }
 bool g_sileo_enabled = true;  // the packages' IOKit services are published
 int32_t self_pid() { return 4242; }
+int32_t guest_pid_of(int32_t) { return -1; }
+bool path_of(int32_t, char*, size_t) { return false; }
 }  // namespace proc
 
 namespace commpage {
@@ -169,6 +171,8 @@ bool pci_ids(uint32_t* vendor_id, uint32_t* device_id) {
   return true;
 }
 bool has_host() { return hosted; }
+uint64_t utilization(uint64_t) { return 0; }
+const gpulink::Activity* activity() { return nullptr; }
 bool kept_from(const char* name) { return excluded && !strcmp(name, "cameracaptured"); }
 bool kept_from_here() { return excluded; }
 int32_t open(uint32_t) { return 0; }
@@ -276,6 +280,7 @@ bool sensor_interval_of(Sensor s, uint32_t* out_us) {
 }
 static bool (*g_front_lock)(Picture*) = nullptr;
 static void (*g_front_unlock)() = nullptr;
+void scanout_size(uint32_t, uint32_t) {}
 void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
   g_front_lock = lock;
   g_front_unlock = unlock;
@@ -3032,12 +3037,19 @@ int main() {
                         Val::arrOf({}))}))}))}));
   // Legacy physical disk fixture without an IOBlockStorageDevice wrapper: size_disk()
   // inserts one so parent iteration from disk0s1 finds it and its child IOMedia size.
+  Val dataVolume = Val::dictOf({
+      {"name", Val("Data")}, {"class", Val("AppleAPFSVolume")},
+      {"chain", Val::arrOf({Val("AppleAPFSVolume"), Val("IOMedia"), Val("IOService")})},
+      {"id", Val(22)}, {"planes", Val(1)},
+      {"props", Val::dictOf({{"BSD Name", Val("disk0s1s2")}, {"Content", Val("test-apfs")}, {"Leaf", Val(true)}})},
+      {"children", Val::arrOf({})},
+  });
   Val containerMedia = Val::dictOf({
       {"name", Val("Container")}, {"class", Val("IOMedia")},
       {"chain", Val::arrOf({Val("IOMedia"), Val("IOStorage"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
       {"id", Val(16)}, {"planes", Val(1)},
       {"props", Val::dictOf({{"BSD Name", Val("disk0s1")}, {"Whole", Val(false)}, {"Size", Val(uint64_t{128} << 30)}})},
-      {"children", Val::arrOf({apfsScheme})},
+      {"children", Val::arrOf({dataVolume, apfsScheme})},
   });
   Val physicalDisk = Val::dictOf({
       {"name", Val("APPLE SSD")}, {"class", Val("IOMedia")},
@@ -3094,6 +3106,36 @@ int main() {
   iokit::init_panel_power();
   path::set_root(root);
 
+  // Load a fresh registry in each child. Exercise the same match and ancestor
+  // lookup that Disk Arbitration uses, keeping the iOS registry unchanged.
+  for (bool mac : {false, true}) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      g_test_mac = mac;
+      std::string query;
+      putCStr(query, "<dict><key>BSD Name</key><string>disk0s1s2</string></dict>");
+      const auto data = ask_port(2873, mig::Kobj::kIoMain, 0, query);
+      expect("Data media", data != ~0ull, 1);
+      if (data != ~0ull) {
+        std::string criteria, reply;
+        putCStr(criteria, "<dict><key>Content Hint</key><string>test-apfs</string>"
+                          "<key>Leaf</key><true/><key>BSD Unit</key><integer>0</integer></dict>");
+        expect("Data matching request", ask(2844, data, criteria, &reply), 0);
+        expect("Mac Data has unit and APFS hint", reply.size() >= 4 && u32At(reply, 0), mac);
+        std::string icon;
+        putCStr(icon, "IOService");
+        putCStr(icon, "IOMediaIcon");
+        put32(icon, 3);  // recursive parent search
+        expect("Mac Data inherits media icon", ask(2879, data, icon, &reply) == 0, mac);
+      }
+      fflush(stdout);
+      _exit(failures ? 1 : 0);
+    }
+    int status = 0;
+    expect(mac ? "Mac disk properties" : "iOS disk properties",
+           child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
   {
     fflush(stdout);
     pid_t child = fork();

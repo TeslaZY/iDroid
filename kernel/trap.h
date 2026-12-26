@@ -243,6 +243,7 @@ struct EventFile {
 };
 // After a file or directory was made at host.
 void event_created(const char* host);
+void event_modified(int fd);
 
 // The audit user id (auid) for an audit session id (bsd_misc.cpp), or -1 (AU_DEFAUDITID).
 int32_t audit_auid_of(int32_t asid);

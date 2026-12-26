@@ -42,7 +42,7 @@ import java.util.Map;
 /**
  * The client end of ikernel's Wi-Fi link (kernel/hostlink.h): mirrors Android's live
  * Wi-Fi state, nearby scan tables, link properties, security type, and signal metrics
- * into iOS's en0 bridge (kernel/wifi.h), and triggers fresh scans on guest scan
+ * into the guest's en0 bridge (kernel/wifi.h), and triggers fresh scans on guest scan
  * requests using public Android SDK APIs. Without location permission Android redacts
  * SSID, BSSID, and scan results, in which case the guest receives the synthetic
  * "Android Wi-Fi" identity.
@@ -89,6 +89,7 @@ final class WifiLink {
     private byte[] lastScans;
     private boolean fresh;
     private boolean freshScans;
+    private boolean refreshFromAndroid;
     private int reportSeq, scanSeq;
     private LocalSocket socket;
     private boolean started = true;
@@ -153,6 +154,17 @@ final class WifiLink {
     static void refresh() {
         WifiLink cur = instance;
         if (cur != null) cur.publish();
+    }
+
+    /** Re-read the connection and scan cache when foreground location access is available again. */
+    static void refreshInForeground() {
+        WifiLink cur = instance;
+        if (cur == null) return;
+        synchronized (cur.lock) {
+            if (!cur.started) return;
+            cur.refreshFromAndroid = true;
+            cur.lock.notifyAll();
+        }
     }
 
     private void begin() {
@@ -834,8 +846,9 @@ final class WifiLink {
             byte[] packet = null;
             LocalSocket s;
             int seenPoke;
+            boolean refreshState;
             synchronized (lock) {
-                while (started && !fresh && !freshScans) {
+                while (started && !fresh && !freshScans && !refreshFromAndroid) {
                     try {
                         lock.wait();
                     } catch (InterruptedException e) {
@@ -844,14 +857,21 @@ final class WifiLink {
                 }
                 if (!started) return;
                 seenPoke = pokeGen;
-                if (fresh && last != null) {
+                refreshState = refreshFromAndroid;
+                refreshFromAndroid = false;
+                if (!refreshState && fresh && last != null) {
                     packet = last;
                     fresh = false;
-                } else if (freshScans && lastScans != null) {
+                } else if (!refreshState && freshScans && lastScans != null) {
                     packet = lastScans;
                     freshScans = false;
                 }
                 s = socket;
+            }
+            if (refreshState) {
+                publish();
+                publishScans();
+                continue;
             }
             if (packet == null) continue;
             try {

@@ -409,12 +409,22 @@ Sys open_haptic(int flags) {
   return host(fd);
 }
 
+bool guest_audio_server() {
+  if (!identity::mac()) return !strcmp(g_exe_path, "/usr/libexec/audiomxd");
+  // macOS may load the HAL plug-in in Core Audio's separate driver service.
+  constexpr char kMacDriverHelper[] =
+      "/System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/"
+      "com.apple.audio.Core-Audio-Driver-Service.helper.xpc/Contents/MacOS/"
+      "com.apple.audio.Core-Audio-Driver-Service.helper";
+  return !strcmp(g_exe_path, "/usr/sbin/coreaudiod") || !strcmp(g_exe_path, kMacDriverHelper);
+}
+
 // Guest processes share the host UID. Keep both FIFOs outside the guest root and
-// restrict the device nodes to the iPhone audio service.
+// restrict the device nodes to the guest audio service.
 Sys open_microphone(int dflags, bool demand) {
   // Keep a reader on the demand pipe even when the panel loses focus. PCM is read-only.
   const int mode = demand ? d::O_RDWR_ : d::O_RDONLY_;
-  if (!identity::phone() || strcmp(g_exe_path, "/usr/libexec/audiomxd") ||
+  if ((!identity::phone() && !identity::mac()) || !guest_audio_server() ||
       dflags != (mode | d::O_NONBLOCK_ | d::O_CLOEXEC_))
     return Sys::fail(d::EACCES_);
   char fifo[path::kMax];
@@ -1073,16 +1083,8 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, "/dev/idroid-mic-demand")) return open_microphone(dflags, true);
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
-    // so nothing else may hold it first. On macOS 15+, CoreAudio hosts third-party HAL plug-ins
-    // out-of-process in com.apple.audio.Core-Audio-Driver-Service.helper.
-    static constexpr const char* kMacDriverHelper =
-        "/System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/"
-        "com.apple.audio.Core-Audio-Driver-Service.helper.xpc/Contents/MacOS/"
-        "com.apple.audio.Core-Audio-Driver-Service.helper";
-    bool allowed = identity::mac()
-                       ? (!strcmp(g_exe_path, "/usr/sbin/coreaudiod") || !strcmp(g_exe_path, kMacDriverHelper))
-                       : !strcmp(g_exe_path, "/usr/libexec/audiomxd");
-    if (!allowed) return Sys::fail(d::EPERM_);
+    // so nothing else may hold it first.
+    if (!guest_audio_server()) return Sys::fail(d::EPERM_);
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
@@ -1117,6 +1119,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (fd >= 0 && narrow && creating) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
   if (fd >= 0 && creating) event_created(host_path);
+  else if (fd >= 0 && (lflags & O_TRUNC)) event_modified(fd);
   // A new pair: its number may be one a closed pair had, whose grant is not this one's.
   if (unsigned ptn = 0; fd >= 0 && !strcmp(host_path, "/dev/ptmx") && ioctl(fd, 0x80045430u, &ptn) == 0)
     proc::forget_pty_owner(ptn);
@@ -3099,7 +3102,9 @@ static bool is_loopback_darwin_addr(uint64_t addr, uint64_t len) {
 // estimated from byte lengths using a 1460-byte MSS; loopback transfers are charged
 // to lo0 rather than en0.
 static Sys transfer(int fd, bool write, Sys result, uint64_t darwin_peer = 0, uint64_t darwin_peer_len = 0) {
-  if (result.err || !result.v0 || !identity::mac()) return result;
+  if (result.err || !result.v0) return result;
+  if (write) event_modified(fd);
+  if (!identity::mac()) return result;
   struct stat st{};
   if (fstat(fd, &st)) return result;
   if (S_ISREG(st.st_mode)) {
@@ -4967,7 +4972,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       char cached[path::kMax], local[path::kMax];
       // APFS object 2 names the mount itself. Don't walk its contents.
       const char* known = a[3] == 2 ? mount_point(dev) : loader::known_path(fsid[0], a[3]);
-      if (!known && lookup_inode_path(dev, a[3], cached, sizeof cached)) {
+      const bool have_cached = !known && lookup_inode_path(dev, a[3], cached, sizeof cached);
+      if (have_cached) {
         if (matches_live(cached)) {
           known = cached;
         } else if (lookup_local_inode_path(dev, a[3], local, sizeof local) &&
@@ -4975,12 +4981,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           known = local;
         }
       }
-      // A file the cache has not seen: the volume's own tree is walked for the inode, once,
-      // near the bottom of the volume (the containers an app works in are three levels down).
-      // Foundation asks for a path by inode before replacing a file in place, and the answer
-      // decides whether the replacement happens at all.
+      // As with openbyid_np, a stale path can still locate a renamed file in its
+      // former directory, including directories outside the bounded fallback walk.
       char walked[path::kMax];
-      if (!known && find_inode_path(static_cast<int32_t>(fsid[0]), a[3], walked, sizeof walked)) {
+      if (!known && find_inode_path(dev, a[3], walked, sizeof walked, have_cached ? cached : nullptr)) {
         known = walked;
       }
       if (!known) {

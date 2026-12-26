@@ -117,7 +117,9 @@ STUBS.update({
             if (r != null) r.run();
             return connectionInfo;
         }
+        public boolean scanDenied;
         public java.util.List<ScanResult> getScanResults() {
+            if (scanDenied) throw new SecurityException("location is foreground only");
             ScanResult result = new ScanResult(); result.level = level;
             Runnable r = duringScan; duringScan = null;
             if (r != null) r.run();
@@ -222,9 +224,7 @@ public class WifiReplay {
     static LocalSocket snapshot(boolean associated) throws Exception {
         LocalSocket s = take(LocalSocket.opened);
         report(s, associated);
-        ByteBuffer b = ByteBuffer.wrap(take(s.packets)).order(ByteOrder.LITTLE_ENDIAN);
-        if (b.getInt(0) != 0x53574449 || b.getInt(8) != 1 || b.getInt(12) != app.wm.level)
-            throw new AssertionError("wrong scan table");
+        scan(s, true);
         return s;
     }
 
@@ -274,6 +274,13 @@ public class WifiReplay {
             WifiLink.refresh();
         }
         identity(s, "Android Wi-Fi", fallback);
+    }
+
+    static void scan(LocalSocket socket, boolean hasResult) throws Exception {
+        ByteBuffer b = ByteBuffer.wrap(take(socket.packets)).order(ByteOrder.LITTLE_ENDIAN);
+        if (b.getInt(0) != 0x53574449 || b.getInt(8) != (hasResult ? 1 : 0)
+                || (hasResult && b.getInt(12) != app.wm.level))
+            throw new AssertionError("wrong scan table");
     }
 
     static void await(CountDownLatch latch) {
@@ -353,6 +360,24 @@ public class WifiReplay {
             WifiLink.refresh();
             if (report(s, true).getLong(80) != 0)
                 throw new AssertionError("cancelled request still on the wire");
+
+            // The permission can change while the old capabilities remain redacted.
+            // Returning to the guest refreshes both the connection and cached scan results.
+            app.wm.scanDenied = true;
+            app.receiver.onReceive(app, new Intent());
+            scan(s, false);
+            app.wm.scanDenied = false;
+            app.wm.level = -38;
+            app.fine = true;
+            WifiInfo foreground = new WifiInfo();
+            foreground.ssid = "foreground-ap";
+            foreground.bssid = "02:11:22:33:44:55";
+            app.wm.connectionInfo = foreground;
+            WifiLink.refreshInForeground();
+            identity(s, "foreground-ap", new byte[]{2, 0x11, 0x22, 0x33, 0x44, 0x55});
+            scan(s, true);
+            app.wm.connectionInfo = null;
+            app.fine = false;
             old.onLost(wifi);
             WifiLink.refresh();
             report(s, true);

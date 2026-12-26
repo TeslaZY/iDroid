@@ -211,6 +211,10 @@
     <string name="settings_cat_controls">導航與輸入</string>
     <string name="settings_cat_apps">應用與檔案</string>
     <string name="settings_cat_hardware">硬體與權限</string>
+    <string name="settings_mac_host_wifi">Android Wi-Fi</string>
+    <string name="settings_mac_host_wifi_detail">在 Android 設定中選擇網路。macOS 隨平板的連線切換。</string>
+    <string name="settings_mac_host_bluetooth">Android 藍牙</string>
+    <string name="settings_mac_host_bluetooth_detail">在 Android 設定中配對耳機、鍵盤和滑鼠。macOS 透過 Android 接收音訊和輸入。</string>
     <string name="settings_cat_support">反饋與診斷</string>
     <string name="settings_cat_about">關於與更新</string>
     <string name="settings_advanced">進階</string>

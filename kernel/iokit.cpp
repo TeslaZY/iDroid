@@ -550,6 +550,7 @@ struct Node {
 std::vector<Node> g_nodes;
 int g_dt_root = -1;
 int g_battery = -1;  // the power source (kernel/battery.h)
+int g_gpu_client = -1;  // Template for the accelerator's unregistered user clients.
 std::atomic<bool> g_loaded{false};
 bool g_native_island = false;
 Lock g_load_lock;
@@ -903,6 +904,19 @@ void add_virtual_services() {
   n.parent = gpu_parent;
   g_nodes[gpu_parent].children.push_back(static_cast<int>(g_nodes.size()));
   g_nodes.push_back(std::move(n));
+  if (identity::mac() && gpu::activity()) {
+    // One template, with each live client identified by its own generation
+    // in the port's upper word. These children are not matchable services.
+    Node client;
+    client.parent = static_cast<int>(g_nodes.size()) - 1;
+    client.name = client.cls = "IOGPUDeviceUserClient";
+    client.chain = {client.cls, "IOUserClient", "IOService", "IORegistryEntry", "OSObject"};
+    client.id = ++top;
+    client.planes = 1;
+    client.props.t = Value::kDict;
+    g_gpu_client = static_cast<int>(g_nodes.size());
+    g_nodes.push_back(std::move(client));
+  }
 }
 
 bool conforms(const Node& n, const std::string& cls);
@@ -1307,6 +1321,16 @@ void size_disk() {
     if (n.cls != "IOMedia" && n.cls != "AppleAPFSMedia" && n.cls != "AppleAPFSVolume") continue;
     if (n.cls == "IOMedia" && conforms(n, "AppleAPFSMedia") && identity::homeview() && !formatted_container())
       std::erase(n.chain, "AppleAPFSMedia");
+    // fwprep's Mac APFS volumes are slices of disk0. Disk Arbitration needs the
+    // unit to publish a disk and matches the filesystem on Content Hint and Leaf.
+    // Complete installed registries too, without changing an explicit property.
+    if (identity::mac() && n.cls == "AppleAPFSVolume") {
+      const Value* bsd = n.props.get("BSD Name");
+      if (bsd && bsd->s.starts_with("disk0s") && !n.props.get("BSD Unit"))
+        set_prop(n.props, "BSD Unit", make_num(0, 32));
+      if (const Value* content = n.props.get("Content"); content && !n.props.get("Content Hint"))
+        set_prop(n.props, "Content Hint", *content);
+    }
     for (auto& kv : n.props.dict)
       if (kv.first == "Size") kv.second.num = size;
     if (whole_disk < 0 && n.cls == "IOMedia") {
@@ -1320,6 +1344,16 @@ void size_disk() {
   // in IOService for an IOBlockStorageDevice and then down to its child IOMedia ("Size").
   // Ensure existing registries also sit the whole physical disk beneath one.
   if (whole_disk >= 0) {
+    // Disk Arbitration searches the IOService parents for the media icon.
+    // Reference the guest's own internal-drive resource on the whole disk.
+    if (identity::mac() && !g_nodes[whole_disk].props.get("IOMediaIcon")) {
+      auto str = [](const char* s) { Value v; v.t = Value::kString; v.s = s; return v; };
+      Value icon;
+      icon.t = Value::kDict;
+      icon.dict = {{"CFBundleIdentifier", str("com.apple.iokit.IOStorageFamily")},
+                   {"IOBundleResourceFile", str("Internal.icns")}};
+      set_prop(g_nodes[whole_disk].props, "IOMediaIcon", std::move(icon));
+    }
     bool has_blk = false;
     for (int p = g_nodes[whole_disk].parent; p >= 0; p = g_nodes[p].parent) {
       if (conforms(g_nodes[p], "IOBlockStorageDevice")) { has_blk = true; break; }
@@ -1944,10 +1978,15 @@ uint64_t cached_gpu_utilization(const GpuBusyState& state, uint64_t now_ns) {
   return state.last_util;
 }
 
-bool read_kgsl_gpubusy(char* buf, size_t size, void*) {
+bool read_gpu_busy(char* buf, size_t size, void* context) {
   if (!buf || size < 2) return false;
   int fd = ::open("/sys/class/kgsl/kgsl-3d0/gpubusy", O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
+  if (fd < 0) {
+    // The vGPU host reports a percentage on GPUs without KGSL, including Mali.
+    const auto percent = gpu::utilization(*static_cast<const uint64_t*>(context));
+    int n = snprintf(buf, size, "%llu 100", static_cast<unsigned long long>(percent));
+    return n >= 0 && static_cast<size_t>(n) < size;
+  }
   ssize_t n = ::read(fd, buf, size - 1);
   ::close(fd);
   if (n <= 0) return false;
@@ -1960,10 +1999,9 @@ uint64_t read_gpu_utilization(bool allow_sample) {
   shm::Hold hold(g_gpu_busy->lock);
   timespec ts{};
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  const uint64_t now_ns =
+  uint64_t now_ns =
       static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(ts.tv_nsec);
-  return iokit::sample_gpu_utilization(g_gpu_busy->state, now_ns, allow_sample, read_kgsl_gpubusy,
-                                       nullptr);
+  return iokit::sample_gpu_utilization(g_gpu_busy->state, now_ns, allow_sample, read_gpu_busy, &now_ns);
 }
 
 // HomeView has one extra, directory-backed User volume. newfs_apfs and
@@ -1994,6 +2032,35 @@ std::string volume_label(const Node& n) {
   return user_label();
 }
 
+uint64_t mach_time_of(uint64_t ns);
+
+// IOService plane, as observed on macOS with ioreg -r -c AGXDeviceUserClient.
+// The GPU monitor enumerates these alongside its separate PerformanceStatistics sample.
+void gpu_client_properties(uint32_t key, Value& snapshot) {
+  const auto* activity = gpu::activity();
+  if (!activity) return;
+  const auto usage = activity->usage(key);
+  if (!usage.pid) return;
+  const int pid = proc::guest_pid_of(usage.pid);
+  char path[path::kMax];
+  if (pid <= 0 || !proc::path_of(pid, path, sizeof path) || !activity->usage(key).pid) return;
+  const char* slash = strrchr(path, '/');
+  Value creator, api, entry, apps;
+  creator.t = api.t = Value::kString;
+  creator.s = "pid " + std::to_string(pid) + ", " + (slash ? slash + 1 : path);
+  api.s = "Metal";
+  // Estimate the last submission from the latest completed GPU start.
+  const uint64_t last = usage.last_start ?
+      commpage::ticks_to_ns_saturating(mach_time_of(usage.last_start)) : 0;
+  entry.t = Value::kDict;
+  entry.dict = {{"API", std::move(api)}, {"accumulatedGPUTime", make_num(usage.ns)},
+                {"lastSubmittedTime", make_num(last)}};
+  apps.t = Value::kArray;
+  apps.arr.push_back(std::move(entry));
+  snapshot.t = Value::kDict;
+  snapshot.dict = {{"IOUserClientCreator", std::move(creator)}, {"AppUsage", std::move(apps)}};
+}
+
 const Value& node_properties(int node, Value& snapshot, const uint32_t* generation = nullptr,
                              bool sample_gpu = true) {
   const Value& props = g_nodes[node].props;
@@ -2003,6 +2070,11 @@ const Value& node_properties(int node, Value& snapshot, const uint32_t* generati
     name.t = Value::kString;
     name.s = label;
     set_prop(snapshot, "FullName", name);
+    return snapshot;
+  }
+  if (node == g_gpu_client && generation) {
+    snapshot = props;
+    gpu_client_properties(*generation, snapshot);
     return snapshot;
   }
   uint32_t rate_us = 0;
@@ -2017,8 +2089,8 @@ const Value& node_properties(int node, Value& snapshot, const uint32_t* generati
     return snapshot;
   }
   if (g_nodes[node].cls == "RgfxAccelerator") {
-    // Expose aggregate hardware GPU utilization from Qualcomm KGSL when readable so
-    // macOS Activity Monitor's GPU History graph renders live load.
+    // Prefer KGSL when available. Other hosts report the virtual GPU's
+    // completed work across guest processes, excluding unrelated host apps.
     const uint64_t util = read_gpu_utilization(sample_gpu);
     Value stats;
     stats.t = Value::kDict;
@@ -2235,6 +2307,7 @@ bool prop_match(const Value& props, const Value& want) {
 }
 
 bool matches(int i, const Value& m) {
+  if (i == g_gpu_client) return false;
   const Node& n = g_nodes[i];
   // A program kept from the GPU finds no accelerator, and Metal gives it no device.
   if (n.cls == "RgfxAccelerator" && gpu::kept_from_here()) return false;
@@ -6376,6 +6449,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::string plane = rd.cstr();
       int bit = plane_bit(plane);
       std::vector<int> items;
+      if (rq.id == 2813 && bit == 1 && g_gpu_client >= 0 && node == g_nodes[g_gpu_client].parent &&
+          !gpu::kept_from_here() && gpu::activity()) {
+        std::vector<uint64_t> objects;
+        for (int child : children_in(node, bit)) objects.push_back(object_data(child));
+        for (uint32_t key : gpu::activity()->client_keys())
+          objects.push_back((uint64_t(key) << 32) | uint32_t(g_gpu_client));
+        out.ports.push_back(ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(objects))));
+        return true;
+      }
       if (rq.id == 2813 && node >= 0) items = children_in(node, bit);
       if (rq.id == 2814 && node >= 0 && g_nodes[node].parent >= 0) items.push_back(g_nodes[node].parent);
       if (rq.id == 2833 || rq.id == 2806) {

@@ -9,6 +9,7 @@
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -19,6 +20,7 @@
 
 #include "darwin.h"
 #include "device_id.h"
+#include "identity.h"
 #include "path.h"
 #include "network_route.h"
 #include "proc.h"
@@ -32,12 +34,30 @@ namespace d = idroid::darwin;
 struct NetIfInfo {
   uint32_t addr = 0, mask = 0, gateway = 0;  // network byte order
   bool has_default = false;
+  bool point_to_point = false;
 };
 
 int en0_flags(const NetIfInfo& info) {
   bool up = info.addr != 0;
   if (!up && wifi::enabled()) up = wifi::powered();
-  return up ? 0x8863 : 0x8822;
+  int flags = up ? 0x8863 : 0x8822;
+  if (info.point_to_point) {
+    // Darwin bsd/net/if.h: a point-to-point IP tunnel has no IPv4 broadcast.
+    flags = (flags & ~0x2) | 0x10;
+  }
+  return flags;
+}
+
+// Check the interface backing the exact Android source selected by the socket.
+// A direct default route alone does not distinguish a TUN link from Ethernet.
+bool is_point_to_point(unsigned index) {
+  ifreq req{};
+  if (!index || !if_indextoname(index, req.ifr_name)) return false;
+  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
+  bool result = ioctl(fd, SIOCGIFFLAGS, &req) == 0 && (req.ifr_flags & IFF_POINTOPOINT);
+  close(fd);
+  return result;
 }
 
 // Without a panel (shell and local targets), ask Linux for this route. A direct
@@ -100,7 +120,15 @@ uint32_t ipv4_source(uint32_t destination) {
 
 NetIfInfo net_if_info() {
   const auto route = network_route();
-  if (!route.addr || route.published) return {route.addr, route.mask, route.gateway, (route.flags & 1) != 0};
+  if (!route.addr) return {};
+  if (route.published) {
+    const bool has_default = (route.flags & 1) != 0;
+    // macOS IPConfiguration uses the point-to-point path for a routed tunnel.
+    // The associated Android Wi-Fi radio remains a separate control-plane view.
+    const bool point_to_point = has_default && !route.gateway && identity::mac() &&
+                                is_point_to_point(route.flags >> 8);
+    return {route.addr, route.mask, route.gateway, has_default, point_to_point};
+  }
   NetIfInfo info{route.addr};
   const uint32_t dest = htonl(0xc0000201);
 
@@ -142,6 +170,11 @@ void put_sin(uint8_t* dst, uint32_t ip) {
 }
 
 constexpr uint16_t kEn0Index = 4;
+constexpr uint32_t kLoopbackMtu = 16384;
+constexpr uint32_t kLoopbackHostFlags = 0x200005u;  // UP | HOST | LOCAL
+constexpr uint32_t kLoopbackV4Flags = kLoopbackHostFlags | 0x10000000u;  // ROUTER
+constexpr uint32_t kLoopbackV6Flags = kLoopbackHostFlags | 0x400u;  // LLINFO
+constexpr uint8_t kLoopbackV6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
 
 struct In6Addr {
   uint8_t addr[16], mask[16];
@@ -174,6 +207,58 @@ void put_sin6(uint8_t* dst, const uint8_t* addr, uint32_t scope) {
   dst[1] = 30;  // Darwin AF_INET6
   memcpy(dst + 8, addr, 16);
   memcpy(dst + 24, &scope, 4);
+}
+
+// Darwin RTM_GET for the two localhost addresses. Requests for other routes
+// and route changes retain the existing acknowledgement behavior.
+void loopback_route_reply(std::vector<uint8_t>& packet) {
+  constexpr size_t header = 92;  // rt_msghdr
+  constexpr uint32_t dst = 0x01, gateway = 0x02, ifp = 0x10, ifa = 0x20;
+  if (packet[3] != 4 /* RTM_GET */ || packet.size() < header + 16) return;
+  uint16_t index;
+  uint32_t addresses;
+  memcpy(&index, packet.data() + 4, sizeof index);
+  memcpy(&addresses, packet.data() + 12, sizeof addresses);
+  if ((index && index != 1) || !(addresses & dst)) return;
+
+  const uint8_t* requested = packet.data() + header;
+  constexpr uint8_t ipv4[4] = {127, 0, 0, 1};
+  const bool local4 = requested[0] == 16 && requested[1] == 2 &&
+                      !memcmp(requested + 4, ipv4, sizeof ipv4);
+  const bool local6 = packet.size() >= header + 28 && requested[0] == 28 &&
+                      requested[1] == 30 && !memcmp(requested + 8, kLoopbackV6, sizeof kLoopbackV6);
+  if (!local4 && !local6) return;
+
+  const bool include_interface = addresses & (ifp | ifa);
+  const size_t addr_len = local4 ? 16 : 28;
+  constexpr size_t link_len = 20;
+  packet.resize(header);
+  packet.resize(header + 2 * addr_len + (include_interface ? link_len + addr_len : 0), 0);
+  uint16_t length = static_cast<uint16_t>(packet.size());
+  index = 1;
+  const uint32_t flags = local4 ? kLoopbackV4Flags : kLoopbackV6Flags;
+  addresses = dst | gateway | (include_interface ? ifp | ifa : 0);
+  memcpy(packet.data(), &length, sizeof length);
+  memcpy(packet.data() + 4, &index, sizeof index);
+  memcpy(packet.data() + 8, &flags, sizeof flags);
+  memcpy(packet.data() + 12, &addresses, sizeof addresses);
+  memset(packet.data() + 28, 0, header - 28);    // rtm_use, rtm_inits and rtm_rmx
+  memcpy(packet.data() + 40, &kLoopbackMtu, sizeof kLoopbackMtu);  // rtm_rmx.rmx_mtu
+
+  uint8_t* endpoint = packet.data() + header;
+  if (local4) put_sin(endpoint, htonl(0x7f000001u));
+  else put_sin6(endpoint, kLoopbackV6, 0);
+  memcpy(endpoint + addr_len, endpoint, addr_len);
+  if (include_interface) {
+    uint8_t* link = endpoint + 2 * addr_len;
+    link[0] = link_len;
+    link[1] = 18;  // AF_LINK
+    memcpy(link + 2, &index, sizeof index);
+    link[4] = 24;  // IFT_LOOP
+    link[5] = 3;
+    memcpy(link + 8, "lo0", 3);
+    memcpy(link + link_len, endpoint, addr_len);
+  }
 }
 
 // NET_RT_IFLIST (op == 3) and NET_RT_IFLIST2 (op == 6): Darwin arm64 interface
@@ -214,7 +299,11 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
     // RTM_NEWADDR: ifa_msghdr then its sockaddrs in RTA bit order.
     // configd reads the destination on loopback as well as the broadcast
     // address on Ethernet. Both occupy the RTA_BRD slot in RTM_NEWADDR.
-    constexpr size_t amsg_len = 20 + 3 * 16;
+    const bool loopback = index == 1;
+    // Darwin trims the /8 loopback netmask to the first address byte,
+    // then rounds the record's netmask slot to the next 4-byte boundary.
+    const size_t netmask_len = loopback ? 8 : 16;
+    const size_t amsg_len = 20 + netmask_len + 2 * 16;
     size_t abase = out.size();
     out.resize(abase + amsg_len, 0);
     uint8_t* a = out.data() + abase;
@@ -224,21 +313,44 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
     a[3] = 0x0c;  // RTM_NEWADDR
     int32_t aaddrs = 0x04 | 0x20 | 0x80;  // RTA_NETMASK | RTA_IFA | RTA_BRD
     memcpy(a + 4, &aaddrs, 4);
-    int32_t aflags = 0;
+    int32_t aflags = loopback ? 1 : 0;  // IFA_ROUTE
     memcpy(a + 8, &aflags, 4);
     memcpy(a + 12, &index, 2);
-    put_sin(a + 20, mask_be);
-    put_sin(a + 36, ip_be);
-    put_sin(a + 52, has_brd ? ip_be | ~mask_be : ip_be);
+    uint8_t netmask[16];
+    put_sin(netmask, mask_be);
+    if (loopback) netmask[0] = 5;
+    memcpy(a + 20, netmask, netmask_len);
+    put_sin(a + 20 + netmask_len, ip_be);
+    put_sin(a + 36 + netmask_len, has_brd ? ip_be | ~mask_be : ip_be);
+  };
+  auto append_ipv6_addr = [&](uint16_t index, const In6Addr& v6) {
+    const bool loopback = index == 1;
+    const size_t amsg_len = 20 + (loopback ? 3 : 2) * 28;
+    size_t abase = out.size();
+    out.resize(abase + amsg_len, 0);
+    uint8_t* a = out.data() + abase;
+    uint16_t alen16 = static_cast<uint16_t>(amsg_len);
+    memcpy(a + 0, &alen16, 2);
+    a[2] = 5;     // RTM_VERSION
+    a[3] = 0x0c;  // RTM_NEWADDR
+    int32_t aaddrs = 0x04 | 0x20 | (loopback ? 0x80 : 0);  // RTA_NETMASK | RTA_IFA | RTA_BRD
+    memcpy(a + 4, &aaddrs, 4);
+    int32_t aflags = loopback ? 1 : 0;  // IFA_ROUTE
+    memcpy(a + 8, &aflags, 4);
+    memcpy(a + 12, &index, 2);
+    put_sin6(a + 20, v6.mask, 0);
+    bool link_local = v6.addr[0] == 0xfe && (v6.addr[1] & 0xc0) == 0x80;
+    put_sin6(a + 48, v6.addr, link_local ? index : 0);
+    if (loopback) put_sin6(a + 76, v6.addr, 0);
   };
   auto append_if = [&](uint16_t index, const char* ifname, uint8_t iftype, int32_t flags,
                        uint32_t mtu, const uint8_t* mac, uint8_t mac_len, bool has_ipv4,
                        uint32_t ip_be, uint32_t mask_be, bool has_brd) {
     if (idx_filter && idx_filter != index) return;
-    // Darwin arm64 ABI: if_msghdr (112B) or if_msghdr2 (160B) followed by 24B sockaddr_dl.
+    // Darwin arm64 ABI: if_msghdr (112B) or if_msghdr2 (160B) followed by sockaddr_dl.
     const bool v2 = (op == 6);
     const size_t hdr_len = v2 ? 160 : 112;
-    const size_t sdl_len = 24;
+    const size_t sdl_len = index == 1 ? 20 : 24;
     const size_t msg_len = hdr_len + sdl_len;
     size_t base = out.size();
     out.resize(base + msg_len, 0);
@@ -255,10 +367,10 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
     uint8_t* id = m + (v2 ? 32 : 16);
     id[0] = iftype;                 // ifi_type
     id[3] = mac_len;                // ifi_addrlen
-    id[4] = mac_len ? 14 : 0;       // ifi_hdrlen
+    id[4] = index == 1 ? 4 : 14;    // ifi_hdrlen: loopback AF header or Ethernet header
     memcpy(id + 8, &mtu, 4);        // ifi_mtu
     if (index == 1 || index == 4) interface_stats(id, v2, index == 1);
-    // sockaddr_dl (AF_LINK = 18), padded to 24 bytes (divisible by both 4 and 8).
+    // sockaddr_dl (AF_LINK = 18), aligned to 4 bytes.
     uint8_t* sdl = m + hdr_len;
     size_t nlen = strlen(ifname);
     sdl[0] = static_cast<uint8_t>(sdl_len);
@@ -285,25 +397,16 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
         append_ipv4_addr(index, ip_be, mask_be, has_brd);
       }
     }
-    // en0's IPv6 addresses are the host interface's: guest sockets use them as their
-    // source, and callers look a socket's local address up here (CoreUtils'
-    // SocketGetInterfaceInfo, for AirPlay). Link-local ones carry en0's scope, as
-    // getsockname reports them.
-    if (index == kEn0Index && (af == 0 || af == 30)) {
-      for (const auto& v6 : en0_v6) {
-        constexpr size_t amsg_len = 20 + 2 * 28;
-        size_t abase = out.size();
-        out.resize(abase + amsg_len, 0);
-        uint8_t* a = out.data() + abase;
-        uint16_t alen16 = static_cast<uint16_t>(amsg_len);
-        memcpy(a + 0, &alen16, 2);
-        a[2] = 5;     // RTM_VERSION
-        a[3] = 0x0c;  // RTM_NEWADDR
-        int32_t aaddrs = 0x04 | 0x20;  // RTA_NETMASK | RTA_IFA
-        memcpy(a + 4, &aaddrs, 4);
-        memcpy(a + 12, &index, 2);
-        put_sin6(a + 20, v6.mask, 0);
-        put_sin6(a + 48, v6.addr, v6.addr[0] == 0xfe && (v6.addr[1] & 0xc0) == 0x80 ? kEn0Index : 0);
+    if (af == 0 || af == 30) {
+      if (index == 1) {
+        In6Addr loopback{};
+        loopback.addr[15] = 1;
+        memset(loopback.mask, 0xff, sizeof loopback.mask);
+        append_ipv6_addr(index, loopback);
+      } else if (index == kEn0Index) {
+        // CoreUtils' SocketGetInterfaceInfo looks up the host address used by
+        // the guest socket. Link-local addresses carry the guest scope.
+        for (const auto& v6 : en0_v6) append_ipv6_addr(index, v6);
       }
     }
   };
@@ -311,52 +414,87 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
   append_if(1, "lo0", 0x18 /* IFT_LOOP */, 0x8049, 16384, nullptr, 0, true,
             htonl(0x7f000001u), htonl(0xff000000u), false);
   append_if(4, "en0", 0x06 /* IFT_ETHER */, en0_flags(info), 1500, en0_mac, 6,
-            info.addr != 0, info.addr, info.mask, info.mask != UINT32_MAX);
+            info.addr != 0, info.addr, info.mask, !info.point_to_point && info.mask != UINT32_MAX);
 
   return read_blob(out.data(), out.size(), oldp, oldlenp);
 }
 
 // NET_RT_DUMP (op == 1), NET_RT_DUMP2 (op == 7), and NET_RT_FLAGS[_PRIV] (op == 2, 10):
 // Darwin arm64 routing table dump (XNU bsd/net/route.h rt_msghdr / rt_msghdr2, 92 bytes).
-// Emits a default IPv4 route via en0 (index 4) when online so SCNetworkReachability and
-// configd see a default path.
+// The loopback routes are present independently of en0's default route.
 Sys net_rt_dump(int af, int op, int flags_arg, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   const NetIfInfo info = net_if_info();
   std::vector<uint8_t> out;
-  const int32_t flags = 0x1 | 0x40 | 0x800 | (info.gateway ? 0x2 : 0);  // UP, DONE, STATIC, [GATEWAY]
-  const bool want_flags = (op != 2 && op != 10) || (flags & flags_arg) != 0;
-  if (want_flags && info.addr && info.has_default && (af == 0 || af == 2)) {
-    const bool v2 = (op == 7);
-    constexpr size_t kHdrLen = 92;
-    const size_t gwlen = info.gateway ? 16 : 20;  // sockaddr_in or sockaddr_dl
-    out.resize(kHdrLen + 16 + gwlen + 16, 0);
-    uint8_t* m = out.data();
-    uint16_t msglen16 = static_cast<uint16_t>(out.size());
+  const bool v2 = op == 7;
+  const auto want = [&](uint32_t flags) { return (op != 2 && op != 10) || (flags & flags_arg) != 0; };
+  constexpr size_t kHdrLen = 92;
+  auto append_route = [&](uint16_t index, uint32_t flags, uint32_t addrs, uint32_t mtu, size_t body) {
+    const size_t base = out.size();
+    const uint16_t msglen16 = static_cast<uint16_t>(kHdrLen + body);
+    out.resize(base + msglen16, 0);
+    uint8_t* m = out.data() + base;
     memcpy(m + 0, &msglen16, 2);
     m[2] = 5;                             // RTM_VERSION
     m[3] = v2 ? 0x14 : 0x04;              // RTM_GET2 / RTM_GET
-    uint16_t idx = 4;                     // en0
-    memcpy(m + 4, &idx, 2);
+    memcpy(m + 4, &index, 2);
     memcpy(m + 8, &flags, 4);
-    int32_t addrs = 0x1 | 0x2 | 0x4;      // RTA_DST | RTA_GATEWAY | RTA_NETMASK
     memcpy(m + 12, &addrs, 4);
     if (v2) {
       int32_t refcnt = 1;
       memcpy(m + 16, &refcnt, 4);
     }
-    put_sin(m + kHdrLen + 0, 0);          // DST: 0.0.0.0
-    uint8_t* gw = m + kHdrLen + 16;
+    memcpy(m + 40, &mtu, 4);
+    return m + kHdrLen;
+  };
+  constexpr uint32_t kDestinationGateway = 0x03;  // RTA_DST | RTA_GATEWAY
+  constexpr uint32_t kNetmask = 0x04;
+  constexpr uint32_t kInterfaceAddress = 0x20;
+  const uint32_t default_flags = 0x1 | 0x40 | 0x800 | (info.gateway ? 0x2 : 0);
+  if (want(default_flags) && info.addr && info.has_default && (af == 0 || af == 2)) {
+    const size_t gwlen = info.gateway ? 16 : 20;  // sockaddr_in or sockaddr_dl
+    uint8_t* dst = append_route(kEn0Index, default_flags, kDestinationGateway | kNetmask,
+                                0, 16 + gwlen + 16);
+    put_sin(dst, 0);
+    uint8_t* gw = dst + 16;
     if (info.gateway) {
       put_sin(gw, info.gateway);
     } else {
       // A direct route names the link in RTA_GATEWAY without RTF_GATEWAY.
       gw[0] = static_cast<uint8_t>(gwlen);
       gw[1] = 18;  // AF_LINK
-      memcpy(gw + 2, &idx, 2);
+      memcpy(gw + 2, &kEn0Index, 2);
       gw[4] = 6;   // IFT_ETHER
     }
     put_sin(gw + gwlen, 0);              // NETMASK: 0.0.0.0
+  }
+  if (af == 0 || af == 2) {
+    // Darwin encodes the /8 netmask as a compact sockaddr padded to 4 bytes.
+    constexpr uint8_t mask[] = {5, 0xff, 0xff, 0xff, 0xff, 0, 0, 0};
+    constexpr uint32_t subnet_flags = 0x901;  // UP | CLONING | STATIC
+    const uint32_t local = htonl(0x7f000001u);
+    if (want(subnet_flags)) {
+      uint8_t* dst = append_route(1, subnet_flags, kDestinationGateway | kNetmask | kInterfaceAddress,
+                                  kLoopbackMtu, 3 * 16 + sizeof mask);
+      put_sin(dst, htonl(0x7f000000u));
+      put_sin(dst + 16, local);
+      memcpy(dst + 32, mask, sizeof mask);
+      put_sin(dst + 32 + sizeof mask, local);
+    }
+    if (want(kLoopbackV4Flags)) {
+      uint8_t* dst = append_route(1, kLoopbackV4Flags, kDestinationGateway | kInterfaceAddress,
+                                  kLoopbackMtu, 3 * 16);
+      put_sin(dst, local);
+      put_sin(dst + 16, local);
+      put_sin(dst + 32, local);
+    }
+  }
+  if ((af == 0 || af == 30) && want(kLoopbackV6Flags)) {
+    uint8_t* dst = append_route(1, kLoopbackV6Flags, kDestinationGateway | kInterfaceAddress,
+                                kLoopbackMtu, 3 * 28);
+    put_sin6(dst,      kLoopbackV6, 0);
+    put_sin6(dst + 28, kLoopbackV6, 0);
+    put_sin6(dst + 56, kLoopbackV6, 0);
   }
   return read_blob(out.data(), out.size(), oldp, oldlenp);
 }
@@ -385,7 +523,7 @@ Sys net_if_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
     uint8_t* d = p + 52;
     d[0] = (idx == 1) ? 0x18 : 0x06;  // ifi_type (IFT_LOOP / IFT_ETHER)
     d[3] = (idx == 1) ? 0 : 6;        // ifi_addrlen
-    d[4] = (idx == 1) ? 0 : 14;       // ifi_hdrlen
+    d[4] = (idx == 1) ? 4 : 14;       // ifi_hdrlen
     uint32_t mtu = (idx == 1) ? 16384u : 1500u;
     memcpy(d + 8, &mtu, 4);
     if (idx == 1 || idx == 4) interface_stats(d, true, idx == 1);
@@ -419,8 +557,8 @@ Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp) {
   return Sys::fail(d::ENOENT_);
 }
 
-// configd listens for its own route acknowledgements. As the actual route belongs
-// to Android, requests don't change it. Return an error if no reply could be queued.
+// configd listens for route replies. Requests don't alter Android's routing
+// table. Return an error if the reply could not be queued.
 Sys net_route_write(int fd, uint64_t buf, size_t len) {
   if (len < 92 || len > UINT16_MAX) return Sys::fail(d::EINVAL_);
   std::vector<uint8_t> packet(len);
@@ -428,12 +566,13 @@ Sys net_route_write(int fd, uint64_t buf, size_t len) {
   uint16_t size;
   memcpy(&size, packet.data(), 2);
   if (size != len || packet[2] != 5) return Sys::fail(d::EINVAL_);
+  loopback_route_reply(packet);
   packet[8] |= 0x40;  // RTF_DONE
   int32_t pid = proc::self_pid();
   memcpy(packet.data() + 16, &pid, 4);
   memset(packet.data() + 24, 0, 4);
-  ssize_t n = send(fd, packet.data(), len, MSG_DONTWAIT | MSG_NOSIGNAL);
-  return n < 0 ? Sys::fail(d::err(errno)) : Sys::ok(n);
+  ssize_t n = send(fd, packet.data(), packet.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+  return n < 0 ? Sys::fail(d::err(errno)) : Sys::ok(len);
 }
 
 // SIOCGIFCONF on Darwin arm64 uses 4-byte packing, including the user pointer.
@@ -604,7 +743,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
         info.addr = link.local;
         info.mask = link.mask;
       }
-      if (!info.addr || (lo && cmd == 0xc0206923u)) {
+      if (!info.addr || ((lo || info.point_to_point) && cmd == 0xc0206923u)) {
         *out = Sys::fail(d::EADDRNOTAVAIL_);
         return true;
       }
