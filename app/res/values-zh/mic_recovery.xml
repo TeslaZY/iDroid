@@ -1,0 +1,8 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="mic_recovery_title">需要麦克风权限</string>
+    <string name="mic_recovery_body">iDroid 的麦克风开关已打开，但 Android 录音权限已失效。如需在本次启动时使用麦克风，请前往系统设置，在「权限」中允许使用麦克风。</string>
+    <string name="mic_recovery_settings">打开设置</string>
+    <string name="mic_recovery_disable">关闭麦克风</string>
+    <string name="mic_recovery_skip">本次跳过</string>
+</resources>
