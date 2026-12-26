@@ -318,6 +318,9 @@
     <string name="mac_bar_handle_desc">Open Mac controls bar</string>
     <string name="settings_mac_resolution">Display resolution</string>
     <string name="settings_mac_resolution_auto_detail">Auto (%1$s)</string>
+    <string name="settings_mac_resolution_native_detail">Built-in native (%1$s)</string>
+    <string name="settings_mac_external_independent">Run macOS on the external display</string>
+    <string name="settings_mac_external_independent_detail">Use other Android apps on the built-in screen. Turn off to use it as a trackpad. Reconnect the display to apply.</string>
     <string name="settings_mac_resolution_desktop_override">Overridden by Desktop on a computer</string>
     <string name="settings_mac_orientation">Display orientation</string>
     <string name="settings_mac_orientation_landscape">Landscape</string>

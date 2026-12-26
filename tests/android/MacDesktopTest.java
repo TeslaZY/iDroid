@@ -18,6 +18,7 @@ public final class MacDesktopTest {
     }
 
     public static void main(String[] args) {
+        testExternalRoute();
         // Default mode per Android API level
         check(MacDesktop.Mode.defaultModeForApi(26) == MacDesktop.Mode.MIRROR_SDK, "API 26");
         check(MacDesktop.Mode.defaultModeForApi(28) == MacDesktop.Mode.MIRROR_SDK, "API 28");
@@ -92,11 +93,23 @@ public final class MacDesktopTest {
         localOff.enabled = false;
         checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, false, 1440, 1800, 2880, 320)),
                 "1440x900@144", "local mode applies local cap on built-in display");
-        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, true, 1440, 3840, 2160, 300)),
-                "2560x1440@300", "external monitor ignores local cap");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, true, 1440, 3840, 2160, 224)),
+                "3840x2160@224", "UHD external monitor uses native pixels and ignores local cap");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, true, 1440, 5120, 2880, 160)),
+                "3840x2160@220", "5K external monitor is capped at UHD with HiDPI default");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, true, 1440, 1920, 1080, 160)),
+                "1920x1080@160", "FHD external monitor keeps its normal density");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, false, 0, 3840, 2160, 224)),
+                "2560x1440@224", "built-in UHD panel still observes the local cap");
         MacDesktop.Config desktopOn = new MacDesktop.Config();
         desktopOn.enabled = true;
+        desktopOn.mode = MacDesktop.Mode.EXTERNAL_DISPLAY;
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(desktopOn, true, 1440, 3840, 2160, 160)),
+                "3840x2160@220", "explicit external mode auto uses UHD with HiDPI default");
         desktopOn.preset = MacDesktop.Preset.FHD_16_9;
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(desktopOn, true, 1440, 3840, 2160, 224)),
+                "1920x1080@160", "explicit external resolution overrides UHD auto");
+        desktopOn.mode = MacDesktop.Mode.VIRTUAL_UHID;
         checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(desktopOn, false, 1440, 1800, 2880, 320)),
                 "1920x1080@160", "desktop mode overrides local cap");
 
@@ -109,7 +122,7 @@ public final class MacDesktopTest {
         checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, false, 1440, 1800, 2880, 320, true)),
                 "900x1440@144", "portrait on local display");
         checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, true, 1440, 3840, 2160, 300, true)),
-                "2560x1440@300", "external display overrides portrait");
+                "3840x2160@300", "external UHD display overrides portrait");
         checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(desktopOn, false, 1440, 1800, 2880, 320, true)),
                 "1920x1080@160", "Desktop overrides portrait");
         // Chooser deduplication and selection on different display sizes
@@ -129,6 +142,21 @@ public final class MacDesktopTest {
         check(narrowChoices[0] == 0 && narrowChoices[1] == 1280, "1280x800 choices");
         checkEq(MacDesktop.selectedLocalResolutionIndex(narrowChoices, 1600, 800, 1280, 240), 1,
                 "saved 1600 on 1280x800 maps to 1280");
+
+        int nativeCap = MacDesktop.LOCAL_NATIVE;
+        int[] nativeChoices = MacDesktop.localResolutionChoiceCaps(new int[] {0, nativeCap, 1920}, 2272, 3408, 320);
+        checkEq(MacDesktop.selectedLocalResolutionIndex(nativeChoices, nativeCap, 2272, 3408, 320), 1,
+                "native raster appears after Auto on the 3:2 tablet");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, false, nativeCap, 2272, 3408, 320)),
+                "3408x2272@320", "native mode keeps the built-in panel's physical size");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolveLocalGeometry(nativeCap, 2272, 3408, 160, true)),
+                "2272x3408@220", "native mode chooses HiDPI on a low reported density and respects portrait");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, true, nativeCap, 3840, 2160, 224)),
+                "3840x2160@224", "the local native setting leaves the external display's mode alone");
+        int[] unsupportedNative = MacDesktop.localResolutionChoiceCaps(new int[] {0, nativeCap}, 3000, 5000, 320);
+        checkEq(unsupportedNative.length, 1, "hide native mode beyond the render limits");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolveLocalGeometry(nativeCap, 3000, 5000, 320)),
+                "2560x1536@320", "an unavailable saved native setting falls back to Auto");
 
         // Fixed presets
         cfg.preset = MacDesktop.Preset.FHD_16_9;
@@ -315,5 +343,34 @@ public final class MacDesktopTest {
 
         cfg.mode = MacDesktop.Mode.EXTERNAL_DISPLAY;
         checkEq(MacDesktop.buildCommand(cfg, 1080, 2400, 420, 35, allCodecs), "", "EXTERNAL_DISPLAY empty command");
+    }
+
+    private static void testExternalRoute() {
+        MacDesktop.Config cfg = new MacDesktop.Config();
+        check(MacDesktop.ExternalRoute.allowed(cfg, true), "prefer a task on a monitor");
+        check(!MacDesktop.ExternalRoute.allowed(cfg, false), "honor local trackpad preference");
+        cfg.enabled = true;
+        for (MacDesktop.Mode mode : MacDesktop.Mode.values()) {
+            cfg.mode = mode;
+            checkEq(MacDesktop.ExternalRoute.allowed(cfg, true), mode == MacDesktop.Mode.EXTERNAL_DISPLAY,
+                    "preserve scrcpy routing " + mode);
+        }
+        MacDesktop.ExternalRoute route = new MacDesktop.ExternalRoute();
+        checkEq(route.decide(0, -1, true, true), MacDesktop.ExternalRoute.Action.LOCAL, "no monitor");
+        checkEq(route.decide(0, 7, true, false), MacDesktop.ExternalRoute.Action.WAIT, "not resumed");
+        checkEq(route.decide(0, 7, true, true), MacDesktop.ExternalRoute.Action.MOVE, "attach");
+        checkEq(route.decide(0, 7, true, true), MacDesktop.ExternalRoute.Action.WAIT, "refresh during move");
+        route.verified();
+        checkEq(route.decide(0, 7, true, true), MacDesktop.ExternalRoute.Action.PRESENT, "OEM ignored move");
+        checkEq(route.decide(0, 7, true, true), MacDesktop.ExternalRoute.Action.PRESENT, "no retry loop");
+        checkEq(route.decide(0, 8, true, true), MacDesktop.ExternalRoute.Action.MOVE, "replacement monitor");
+        checkEq(route.decide(8, 9, true, true), MacDesktop.ExternalRoute.Action.LOCAL, "already on monitor");
+        checkEq(route.decide(8, -1, true, false), MacDesktop.ExternalRoute.Action.LOCAL, "focus on tablet");
+        checkEq(route.decide(0, 8, false, true), MacDesktop.ExternalRoute.Action.PRESENT, "trackpad mode");
+        checkEq(route.decide(0, 8, true, true), MacDesktop.ExternalRoute.Action.MOVE, "reattach");
+        checkEq(route.decide(0, -1, true, true), MacDesktop.ExternalRoute.Action.LOCAL, "unplug during move");
+        checkEq(route.decide(0, 8, true, true), MacDesktop.ExternalRoute.Action.MOVE, "reused display ID");
+        route.reset();
+        checkEq(route.decide(0, 8, true, true), MacDesktop.ExternalRoute.Action.MOVE, "fresh start");
     }
 }

@@ -2327,6 +2327,9 @@ func macScaleResolutions(w, h uint32) [][2]uint32 {
 			candidates = append(candidates, [2]uint32{evenRound(w, f[0], f[1]), evenRound(h, f[0], f[1])})
 		}
 	}
+	// Include the exact panel raster even if its aspect matched a preset list.
+	// CoreDisplay can then offer the corresponding native 2× mode.
+	candidates = append(candidates, [2]uint32{w, h})
 	seen := map[[2]uint32]bool{}
 	out := make([][2]uint32, 0, len(candidates))
 	for _, r := range candidates {

@@ -305,6 +305,9 @@
     <string name="settings_mac_touch">macOS 触控方式</string>
     <string name="settings_mac_resolution">显示分辨率</string>
     <string name="settings_mac_resolution_auto_detail">自动（%1$s）</string>
+    <string name="settings_mac_resolution_native_detail">内屏原生（%1$s）</string>
+    <string name="settings_mac_external_independent">在外屏独立运行 macOS</string>
+    <string name="settings_mac_external_independent_detail">内屏可使用其他 Android 应用。关闭后，内屏作为触控板使用。重新连接外屏后生效。</string>
     <string name="settings_mac_resolution_desktop_override">由电脑桌面模式接管</string>
     <string name="settings_mac_touchscreen">原生触屏</string>
     <string name="settings_mac_trackpad">触控板</string>

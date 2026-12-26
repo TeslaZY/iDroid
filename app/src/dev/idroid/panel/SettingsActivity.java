@@ -1687,11 +1687,9 @@ public final class SettingsActivity extends Activity {
             Device.MacResolutionCap cap = Device.MacResolutionCap.current(this);
             int[] dm = Device.macLocalDisplayMetrics(this);
             int[] geom = MacDesktop.resolveLocalGeometry(cap.maxWidth, dm[0], dm[1], dm[2], portrait);
-            String dims = geom[0] + "\u00d7" + geom[1];
             String detail = desktopOverride
                     ? getString(R.string.settings_mac_resolution_desktop_override)
-                    : cap == Device.MacResolutionCap.AUTO
-                            ? getString(R.string.settings_mac_resolution_auto_detail, dims) : dims;
+                    : macResolutionLabel(cap.maxWidth, geom);
             TextView detailView = ui.row(rate, getString(R.string.settings_mac_resolution), detail,
                     R.string.settings_mac_resolution_help,
                     desktopOverride ? null : v -> chooseMacResolution(cap, dm, portrait));
@@ -1699,6 +1697,13 @@ public final class SettingsActivity extends Activity {
                 LinearLayout rowView = (LinearLayout) detailView.getParent().getParent();
                 rowView.setAlpha(0.55f);
                 if (rowView.getChildCount() > 1) rowView.getChildAt(1).setVisibility(View.GONE);
+            }
+            if (ExternalDisplay.supportsIndependent(this)) {
+                android.content.SharedPreferences panel = getSharedPreferences("panel", MODE_PRIVATE);
+                ui.switchRow(rate, getString(R.string.settings_mac_external_independent),
+                        getString(R.string.settings_mac_external_independent_detail),
+                        panel.getBoolean(ExternalDisplay.INDEPENDENT, true),
+                        (button, checked) -> panel.edit().putBoolean(ExternalDisplay.INDEPENDENT, checked).apply());
             }
         }
         ui.row(rate, getString(R.string.settings_refresh), getString(refresh.detail),
@@ -2236,15 +2241,24 @@ public final class SettingsActivity extends Activity {
         String[] labels = new String[choiceCaps.length];
         for (int i = 0; i < choiceCaps.length; i++) {
             int[] g = MacDesktop.resolveLocalGeometry(choiceCaps[i], dm[0], dm[1], dm[2], portrait);
-            String dims = g[0] + "\u00d7" + g[1];
-            labels[i] = choiceCaps[i] == 0
-                    ? getString(R.string.settings_mac_resolution_auto_detail, dims) : dims;
+            labels[i] = macResolutionLabel(choiceCaps[i], g);
         }
         int checked = MacDesktop.selectedLocalResolutionIndex(choiceCaps, current.maxWidth, dm[0], dm[1], dm[2]);
         ui.choose(getString(R.string.settings_mac_resolution), labels, checked, which -> {
             Device.MacResolutionCap.fromMaxWidth(choiceCaps[which]).save(this);
             render();
         });
+    }
+
+    private String macResolutionLabel(int cap, int[] geometry) {
+        String dims = geometry[0] + "\u00d7" + geometry[1];
+        if (cap == 0) return getString(R.string.settings_mac_resolution_auto_detail, dims);
+        if (cap == MacDesktop.LOCAL_NATIVE) {
+            int label = Math.max(geometry[0], geometry[1]) > 2560
+                    ? R.string.settings_mac_resolution_native_detail : R.string.settings_mac_resolution_auto_detail;
+            return getString(label, dims);
+        }
+        return dims;
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {
@@ -3074,6 +3088,7 @@ public final class SettingsActivity extends Activity {
         for (int i = 0; i < presets.length; i++) {
             if (presets[i] == MacDesktop.Preset.AUTO) {
                 MacDesktop.Config autoCfg = new MacDesktop.Config();
+                autoCfg.mode = cfg.mode;
                 autoCfg.preset = MacDesktop.Preset.AUTO;
                 labels[i] = getString(R.string.mac_desktop_resolution_auto_detail,
                         MacDesktop.resolutionSummary(autoCfg, dm[0], dm[1], dm[2]));

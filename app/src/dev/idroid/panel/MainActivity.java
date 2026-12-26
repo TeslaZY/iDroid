@@ -202,6 +202,7 @@ public class MainActivity extends Activity {
     private KeyboardCapture keyCapture;  // macOS: the whole keyboard while in front
     private TvControls tvControls;
     private ExternalDisplay external;
+    private boolean keepingMacPresentation;
     private final ReturnKey returnKey = new ReturnKey();
     private final java.lang.ref.WeakReference<MainActivity> self = new java.lang.ref.WeakReference<>(this);
     private static java.lang.ref.WeakReference<MainActivity> visible;
@@ -252,6 +253,10 @@ public class MainActivity extends Activity {
             public void onExternalDisplayChanged(boolean available, boolean active, String label) {
                 if (macControls != null) macControls.setExternalDisplay(available, active, label);
                 syncDisplayRefreshRate();
+                if (!active && keepingMacPresentation) {
+                    // Let the display callback finish dismissing its window first.
+                    volumeHandler.post(MainActivity.this::releaseMacPresentation);
+                }
             }
 
             @Override
@@ -1376,6 +1381,7 @@ public class MainActivity extends Activity {
             return;
         }
         resumed = true;
+        if (mac && external != null) external.resumed(true);
         refreshPowerState();
         bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
         syncGuestDisplay();
@@ -1421,6 +1427,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        if (mac && external != null) external.resumed(false);
         bluetooth.focus(false);
         returnKey.cancel();
         inputFocus(false);
@@ -1476,6 +1483,9 @@ public class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         started = true;
+        boolean returningToPresentation = keepingMacPresentation;
+        if (returningToPresentation) unregisterReceiver(presentationScreenOff);
+        keepingMacPresentation = false;
         startGeneration++;
         volumeHandler.removeCallbacks(stopLinkWhenLockSettles);  // back: the link stays
         linkRetiring = false;
@@ -1502,7 +1512,7 @@ public class MainActivity extends Activity {
         // PanelLink's connect handshake never sends its default (ring=true) ahead
         // of the actual Android ringer mode (#1103).
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
-        AudioLink held = BackgroundService.takeAudio();  // it played on while the panel was away
+        AudioLink held = returningToPresentation ? sound : BackgroundService.takeAudio();
         final AudioLink startSound = held != null ? held : new AudioLink();
         sound = startSound;
         syncGuestDisplay();
@@ -1831,10 +1841,30 @@ public class MainActivity extends Activity {
         panel.setLink(link);
     }
 
+    private final android.content.BroadcastReceiver presentationScreenOff = new android.content.BroadcastReceiver() {
+        @Override
+        public void onReceive(android.content.Context context, android.content.Intent intent) {
+            releaseMacPresentation();
+        }
+    };
+
+    private void releaseMacPresentation() {
+        if (!keepingMacPresentation) return;
+        keepingMacPresentation = false;
+        unregisterReceiver(presentationScreenOff);
+        external.stop();
+        stopLink();
+        if (sound != null) sound.stop();
+    }
+
     @Override
     protected void onStop() {
         if (timerWake != null) { timerWake.stop(); timerWake = null; }
         started = false;
+        // Some physical displays allow Presentation windows but cannot host tasks.
+        // Keep their live panel and audio when Android takes over the built-in screen.
+        keepingMacPresentation = external != null && !isFinishing() && !isChangingConfigurations()
+                && powerManager != null && powerManager.isInteractive() && external.keepMacPresentation();
         lockEntryPending = true;  // coming back from here is an entry
         if (panel != null) {
             // Leaving for another app locks iOS, where its Lock Screen is asked for.
@@ -1866,11 +1896,25 @@ public class MainActivity extends Activity {
         audio.unregisterAudioDeviceCallback(deviceCallback);
         unregisterReceiver(ringerMode);
         unregisterReceiver(powerSaveMode);
+        if (keepingMacPresentation) {
+            android.content.IntentFilter screenOff = new android.content.IntentFilter(android.content.Intent.ACTION_SCREEN_OFF);
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(presentationScreenOff, screenOff, android.content.Context.RECEIVER_NOT_EXPORTED);
+            else registerReceiver(presentationScreenOff, screenOff);
+        }
         if (!watch) {
             getSystemService(android.hardware.input.InputManager.class).unregisterInputDeviceListener(inputDevices);
             inputFocus(false);
         }
         if (volume != null) volume.stop();
+        if (!keepingMacPresentation) retirePanel();
+        if (homeReady != null) homeReady.stop();
+        hasSyncedRefresh = false;
+        powerSave = false;
+        thermalStatus = 0;
+        super.onStop();
+    }
+
+    private void retirePanel() {
         if (sound != null && !(visible == self && BackgroundService.keepAudio(sound))) sound.stop();
         if (panel != null && panel.guestLockPending()) {
             // A lock asked for above is still settling (a quick wake-and-leave): the
@@ -1883,16 +1927,12 @@ public class MainActivity extends Activity {
         } else {
             stopLink();
         }
-        if (homeReady != null) homeReady.stop();
         if (external != null) external.stop();
-        hasSyncedRefresh = false;
-        powerSave = false;
-        thermalStatus = 0;
-        super.onStop();
     }
 
     @Override
     protected void onDestroy() {
+        releaseMacPresentation();
         // A replacement activity owns the guest now: a settling lock or deferred
         // link stop from this one must not lock its guest or retire its link.
         volumeHandler.removeCallbacks(stopLinkWhenLockSettles);
