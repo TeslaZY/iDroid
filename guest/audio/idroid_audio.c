@@ -4,8 +4,8 @@
 // public AudioServerPlugIn interface) that audiomxd's HAL loads from
 // /Library/Audio/Plug-Ins/HAL beside the firmware's own drivers. On a phone the built-in
 // devices come from BuiltinAudioPlugin, over the kernel's IOAudio2 family; here there is no
-// such hardware, and this driver stands for it. The optional iPhone input is a separate
-// DigitalMic with a Bottom data source. The host duplicates its mono capture to stereo PCM16.
+// such hardware, and this driver stands for it. The optional input is a separate device.
+// The host duplicates its mono capture to stereo PCM16.
 //
 // What the HAL mixes for the device is written, as it comes, to /dev/idroid-audio, which
 // ikernel has in devfs and passes on to the host (kernel/hostlink.h): first what the
@@ -45,8 +45,8 @@
 #include <unistd.h>
 
 #if IDROID_AUDIO_MAC
-enum { kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3, kObjVolume = 4, kObjMute = 5 };
-enum { kSpeaker, kDeviceCount };
+enum { kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3, kObjVolume, kObjMute, kObjInput, kObjMic };
+enum { kSpeaker, kInput, kDeviceCount };
 #else
 enum {
   kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3, kObjActuator, kObjActuatorStream,
@@ -56,10 +56,10 @@ enum { kSpeaker, kActuator, kInput, kDeviceCount };  // the devices, as the arra
 #endif
 
 #define kDeviceUID CFSTR("Speaker")
+#define kMicUID CFSTR("DigitalMic")
 #if !IDROID_AUDIO_MAC
 #define kHDMIUID CFSTR("HDMI")
 #define kActuatorUID CFSTR("Actuator")
-#define kMicUID CFSTR("DigitalMic")
 #endif
 #define kSampleRate 48000.0
 #define kChannels 2
@@ -84,8 +84,8 @@ static UInt64 gAnchorHostTime[kDeviceCount];  // guarded by gLock: host time of 
 static UInt64 gPeriods[kDeviceCount];         // guarded by gLock: time stamps given so far
 static Float64 gHostTicksPerFrame;
 static int gSpeaker = -1;          // /dev/idroid-audio
-#if !IDROID_AUDIO_MAC
 static int gMic = -1, gDemand = -1;  // opened once at initialization
+#if !IDROID_AUDIO_MAC
 static int gHaptic = -1;           // /dev/idroid-haptic, replaced under gLock
 static atomic_bool gHapticGone = true;  // nobody is at its other end: the IO thread leaves it alone
 #endif
@@ -93,7 +93,7 @@ static int gVolumeDev = -1;        // /dev/idroid-volume: guest volume, one reco
 #if IDROID_AUDIO_MAC
 static float gVolume = 0.75f;      // guarded by gLock: macOS HAL volume scalar (0..1)
 static atomic_bool gMuted = false;
-static UInt32 gBufferFrames = kDefaultBufferFrames;  // guarded by gLock
+static UInt32 gBufferFrames[kDeviceCount] = {kDefaultBufferFrames, kDefaultBufferFrames};  // guarded by gLock
 #else
 static float gVolume = -1;         // what iOS has; -1 until the first reading
 #endif
@@ -157,9 +157,6 @@ static bool is_apple_tv(void) {
   return gIsAppleTV;
 }
 
-// Publish the input only if the host prepared both endpoints for this boot.
-static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }
-
 // The actuator's: the same but for its one channel.
 static const AudioStreamBasicDescription kActuatorFormat = {
     .mSampleRate = kSampleRate,
@@ -172,6 +169,9 @@ static const AudioStreamBasicDescription kActuatorFormat = {
     .mBitsPerChannel = 16,
 };
 #endif
+
+// Publish the input only if the host prepared both endpoints for this boot.
+static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }
 
 static const char* fourcc(UInt32 v, char out[5]) {
   for (int i = 0; i < 4; ++i) {
@@ -402,17 +402,18 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
                          const void* qualifier, UInt32 inSize, UInt32* outSize, void* out) {
   const bool output_side = a->mScope == kAudioObjectPropertyScopeGlobal || a->mScope == kAudioObjectPropertyScopeOutput;
 #if IDROID_AUDIO_MAC
-  static const AudioObjectID kDevices[kDeviceCount] = {kObjDevice};
-  const UInt32 count = kDeviceCount;
-  const bool input = false;
+  static const AudioObjectID kDevices[kDeviceCount] = {kObjDevice, kObjInput};
+  const UInt32 count = mic_available() ? kDeviceCount : kDeviceCount - 1;
+  const bool input = object == kObjInput || object == kObjMic;
+  if (input && !mic_available()) return kAudioHardwareBadObjectError;
   static const AudioObjectID kOwned[3] = {kObjStream, kObjVolume, kObjMute};
   static const AudioObjectID kControls[2] = {kObjVolume, kObjMute};
-  const int index = kSpeaker;
-  const CFStringRef uid = kDeviceUID;
+  const int index = input ? kInput : kSpeaker;
+  const CFStringRef uid = input ? kMicUID : kDeviceUID;
   const AudioStreamBasicDescription* format = &kFormat;
   const UInt32 channels = format->mChannelsPerFrame;
-  const AudioObjectID device[1] = {kObjDevice};
-  const AudioObjectID stream[1] = {kObjStream};
+  const AudioObjectID device[1] = {kDevices[index]};
+  const AudioObjectID stream[1] = {input ? kObjMic : kObjStream};
 #else
   const bool tv = is_apple_tv();
   const CFStringRef output_uid = tv ? kHDMIUID : kDeviceUID;
@@ -459,8 +460,8 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
 #else
           if (wanted && CFEqual(wanted, output_uid)) found = kObjDevice;
           if (!tv && wanted && CFEqual(wanted, kActuatorUID)) found = kObjActuator;
-          if (wanted && mic_available() && CFEqual(wanted, kMicUID)) found = kObjInput;
 #endif
+          if (wanted && mic_available() && CFEqual(wanted, kMicUID)) found = kObjInput;
           PUT(AudioObjectID, found);
         }
         case kAudioPlugInPropertyResourceBundle: PUT(CFStringRef, CFSTR(""));
@@ -493,16 +494,16 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioSelectorControlPropertyItemKind: PUT(UInt32, 0);
       }
       break;
-    case kObjInput:
     case kObjActuator:
 #endif
+    case kObjInput:
     case kObjDevice:
       switch (a->mSelector) {
         case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioDeviceClassID);
         case kAudioObjectPropertyOwner: PUT(AudioObjectID, kObjPlugIn);
 #if IDROID_AUDIO_MAC
-        case kAudioObjectPropertyName: PUT(CFStringRef, CFSTR("iDroid Speakers"));
+        case kAudioObjectPropertyName: PUT(CFStringRef, input ? CFSTR("iDroid Microphone") : CFSTR("iDroid Speakers"));
 #else
         case kAudioObjectPropertyName: PUT(CFStringRef, uid);
 #endif
@@ -531,14 +532,15 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioDevicePropertySafetyOffset: PUT(UInt32, 0);
 #if IDROID_AUDIO_MAC
         case kAudioObjectPropertyOwnedObjects:
+          if (input) return put_array(stream, present, sizeof(AudioObjectID), inSize, outSize, out);
           return put_array(kOwned, output_side ? 3 : 0, sizeof(AudioObjectID), inSize, outSize, out);
         case kAudioDevicePropertyStreams:
-          return put_array(stream, output_side ? 1 : 0, sizeof(AudioObjectID), inSize, outSize, out);
+          return put_array(stream, present, sizeof(AudioObjectID), inSize, outSize, out);
         case kAudioObjectPropertyControlList:
-          return put_array(kControls, output_side ? 2 : 0, sizeof(AudioObjectID), inSize, outSize, out);
+          return put_array(kControls, !input && output_side ? 2 : 0, sizeof(AudioObjectID), inSize, outSize, out);
         case kAudioDevicePropertyBufferFrameSize: {
           pthread_mutex_lock(&gLock);
-          UInt32 frames = gBufferFrames;
+          UInt32 frames = gBufferFrames[index];
           pthread_mutex_unlock(&gLock);
           PUT(UInt32, frames);
         }
@@ -611,9 +613,9 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
       }
       break;
     case kObjStream:
+    case kObjMic:
 #if !IDROID_AUDIO_MAC
     case kObjActuatorStream:
-    case kObjMic:
 #endif
       switch (a->mSelector) {
         case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioObjectClassID);
@@ -624,7 +626,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioStreamPropertyDirection: PUT(UInt32, input);
         case kAudioStreamPropertyTerminalType:
 #if IDROID_AUDIO_MAC
-          PUT(UInt32, kAudioStreamTerminalTypeSpeaker);
+          PUT(UInt32, input ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker);
 #else
           PUT(UInt32, input ? kAudioStreamTerminalTypeMicrophone :
                       index == kActuator ? kAudioStreamTerminalTypeUnknown :
@@ -703,10 +705,11 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
 }
 
 static bool settable(AudioObjectID object, AudioObjectPropertySelector selector) {
+  if ((object == kObjInput || object == kObjMic) && !mic_available()) return false;
 #if IDROID_AUDIO_MAC
-  if (object == kObjDevice)
+  if (object == kObjDevice || object == kObjInput)
     return selector == kAudioDevicePropertyNominalSampleRate || selector == kAudioDevicePropertyBufferFrameSize;
-  if (object == kObjStream)
+  if (object == kObjStream || object == kObjMic)
     return selector == kAudioStreamPropertyIsActive || selector == kAudioStreamPropertyVirtualFormat ||
            selector == kAudioStreamPropertyPhysicalFormat;
   if (object == kObjVolume)
@@ -790,17 +793,18 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
       UInt32 frames = *(const UInt32*)inData;
       if (frames < kMinBufferFrames) frames = kMinBufferFrames;
       if (frames > kMaxBufferFrames) frames = kMaxBufferFrames;
+      const int index = object == kObjInput ? kInput : kSpeaker;
       bool changed = false;
       pthread_mutex_lock(&gLock);
-      if (gBufferFrames != frames) {
-        gBufferFrames = frames;
+      if (gBufferFrames[index] != frames) {
+        gBufferFrames[index] = frames;
         changed = true;
       }
       pthread_mutex_unlock(&gLock);
       if (changed && gHost) {
         static const AudioObjectPropertyAddress addr = {
             kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-        gHost->PropertiesChanged(gHost, kObjDevice, 1, &addr);
+        gHost->PropertiesChanged(gHost, object, 1, &addr);
       }
       return kAudioHardwareNoError;
     }
@@ -864,6 +868,7 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
   gHost = host;
 #if !IDROID_AUDIO_MAC
   (void)speaker_format();
+#endif
   gMic = open("/dev/idroid-mic-pcm", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
   if (gMic >= 0) {
     gDemand = open("/dev/idroid-mic-demand", O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -872,7 +877,6 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
       gMic = -1;
     }
   }
-#endif
   mach_timebase_info_data_t tb;
   mach_timebase_info(&tb);
   gHostTicksPerFrame = (1e9 / kSampleRate) * tb.denom / tb.numer;
@@ -942,10 +946,10 @@ static OSStatus AbortDeviceConfigurationChange(AudioServerPlugInDriverRef driver
 }
 
 static int device_index(AudioObjectID device) {
+  if (device == kObjInput) return mic_available() ? kInput : -1;
 #if IDROID_AUDIO_MAC
   return device == kObjDevice ? kSpeaker : -1;
 #else
-  if (device == kObjInput) return mic_available() ? kInput : -1;
   if (device == kObjActuator) return is_apple_tv() ? -1 : kActuator;
   return device == kObjDevice ? kSpeaker : -1;
 #endif
@@ -958,12 +962,12 @@ static OSStatus StartIO(AudioServerPlugInDriverRef driver, AudioObjectID device,
   if (gIOClients[i]++ == 0) {
     gPeriods[i] = 0;
     gAnchorHostTime[i] = mach_absolute_time();
-#if !IDROID_AUDIO_MAC
     if (i == kInput) {
       // Bound the work spent draining stale audio from the previous recording.
       char stale[4096];
       for (int j = 0; j < 16 && read(gMic, stale, sizeof stale) > 0; ++j) {}
     }
+#if !IDROID_AUDIO_MAC
     if (i == kActuator) haptic_open();  // anew: the app that was there may be gone, or back
 #endif
   }
@@ -1009,9 +1013,7 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef driver, AudioObjectI
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client,
                                   UInt32 operation, Boolean* outWillDo, Boolean* outWillDoInPlace) {
   *outWillDo = operation == kAudioServerPlugInIOOperationWriteMix;
-#if !IDROID_AUDIO_MAC
   if (device == kObjInput) *outWillDo = mic_available() && operation == kAudioServerPlugInIOOperationReadInput;
-#endif
   *outWillDoInPlace = true;
   return kAudioHardwareNoError;
 }
@@ -1021,7 +1023,23 @@ static OSStatus BeginIOOperation(AudioServerPlugInDriverRef driver, AudioObjectI
   return kAudioHardwareNoError;
 }
 
-#if !IDROID_AUDIO_MAC
+#if IDROID_AUDIO_MAC
+static void read_mac_input(Float32* out, UInt32 frames) {
+  const size_t total = (size_t)frames * kChannels;
+  memset(out, 0, total * sizeof(*out));
+  int16_t pcm[kMaxBufferFrames * kChannels];
+  for (size_t offset = 0; offset < total;) {
+    size_t count = total - offset;
+    if (count > sizeof(pcm) / sizeof(*pcm)) count = sizeof(pcm) / sizeof(*pcm);
+    ssize_t bytes = read(gMic, pcm, count * sizeof(*pcm));
+    if (bytes <= 0) break;
+    size_t samples = (size_t)bytes / sizeof(*pcm);
+    for (size_t i = 0; i < samples; ++i) out[offset + i] = pcm[i] / 32768.0f;
+    if (samples < count) break;
+    offset += count;
+  }
+}
+#else
 static int16_t clamp_s16(int32_t v) {
   if (v > 32767) return 32767;
   if (v < -32768) return -32768;
@@ -1032,19 +1050,19 @@ static int16_t clamp_s16(int32_t v) {
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID device, AudioObjectID stream,
                               UInt32 client, UInt32 operation, UInt32 frames, const AudioServerPlugInIOCycleInfo* cycle,
                               void* mainBuffer, void* secondaryBuffer) {
-#if !IDROID_AUDIO_MAC
   if (operation == kAudioServerPlugInIOOperationReadInput && device == kObjInput && stream == kObjMic) {
-    if (!mainBuffer || frames == 0) return kAudioHardwareNoError;
+    if (!mainBuffer || frames == 0 || !mic_available()) return kAudioHardwareNoError;
     // Never wait for the host on the real-time thread. Missing frames stay silent.
+    write(gDemand, "R", 1);
+#if IDROID_AUDIO_MAC
+    read_mac_input(mainBuffer, frames);
+#else
     size_t size = (size_t)frames * kStereoFormat.mBytesPerFrame;
     memset(mainBuffer, 0, size);
-    if (mic_available()) {
-      write(gDemand, "R", 1);
-      read(gMic, mainBuffer, size);
-    }
+    read(gMic, mainBuffer, size);
+#endif
     return kAudioHardwareNoError;
   }
-#endif
   if (operation != kAudioServerPlugInIOOperationWriteMix) return kAudioHardwareNoError;
 #if !IDROID_AUDIO_MAC
   if (stream == kObjActuatorStream) {

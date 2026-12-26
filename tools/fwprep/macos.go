@@ -715,6 +715,8 @@ var macCoreDaemons = map[string]bool{
 // The agent com.apple.replayd is kept on demand too: it serves ScreenCaptureKit, and
 // screencapture goes through it. With the job cut its lookup answers error 3 (No such
 // process) and a capture ends with "could not create image from display" (issue #5266).
+// XProtectUpdateService fetches public rule updates via com.apple.cloudd.system.
+// Keep the system job on demand. The same-label user agent stays disabled below.
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
 	"com.apple.DumpPanicRecoveryOS":              true,
@@ -730,7 +732,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.wifiFirmwareLoader":               true,
 	"com.apple.bluetoothd":                       true,
 	"com.apple.CommCenter":                       true,
-	"com.apple.cloudd":                           true,
 	"com.apple.apsd":                             true,
 	"com.apple.backupd":                          true,
 	"com.apple.homed":                            true,
@@ -838,6 +839,9 @@ var macCoreAgents = map[string]bool{
 	// WidgetKit's timeline daemon. Without it, desktop widgets have no entry to draw and
 	// stay blank white cards. Keep its original event triggers as well.
 	"com.apple.chronod": true,
+	// UserEventAgent wakes rcd on a media key via com.apple.rcdevent.matching.
+	// Its Mach services alone leave the first key without a listener.
+	"com.apple.rcd": true,
 }
 
 // Cloud, Siri/AI, and hardware-only agents that consume gigabytes of RAM or
@@ -938,7 +942,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-18\n"
+const macLaunchdPruneVersion = "mac-18-location\n"
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
