@@ -7,6 +7,8 @@ drivers). For build instructions, architecture overview, and test commands, see
 
 ## Documents
 
+- [玄戒 O3 的 next 分阶段移植记录](xring-o3-next.md) — M367FC 上的堆纹理、登录框和外屏实测。
+
 - [Compiling iOS pipelines ahead of first use](pipeline-precompile.md) — how gpu-host keeps
   each pipeline create across GPU cache wipes and compiles them again in the background after
   a wipe, the narrower cache key, and how to measure
