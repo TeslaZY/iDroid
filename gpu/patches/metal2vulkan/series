@@ -97,3 +97,7 @@ Runtime-preserve-loaded-BGRA-tiles-on-the-verified-M.patch
 Runtime-preserve-BGRA-tiles-in-cached-surface-views.patch
 Runtime-draw-full-BGRA-surface-snapshots-on-Mali-r56.patch
 Runtime-preserve-clipped-BGRA-loads-inside-private-t.patch
+Runtime-allow-default-compression-for-4K-BGRA-snapsh.patch
+Runtime-allow-default-layout-for-guarded-4K-BGRA-cac.patch
+Runtime-reduce-wide-stride-reads-from-private-BGRA-s.patch
+Runtime-allow-default-layout-for-indexed-4096x2176-B.patch

@@ -70,6 +70,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * (onPower). Never raised above it (see saverObserver).
      */
     private volatile int requestedHz;
+    // The guest keeps its high-rate clock. Only lower the internal display's
+    // vote after sustained low frame demand.
+    private static final int MAC_REFRESH_SAMPLE_MS = 350;
+    private final Runnable sampleMacRefresh = this::sampleMacRefresh;
+    private final MacDesktop.RefreshDemand macDemand = new MacDesktop.RefreshDemand();
     private volatile boolean saverOn;  // saver as last applied; any thread
     // Battery saver changes, as Settings.Global's low_power: on, this panel's rate
     // requests cap at 60 Hz; off, they go back to the guest's own rate. The guest's
@@ -435,12 +440,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         getContext().getContentResolver().registerContentObserver(
                 Settings.Global.getUriFor("low_power"), false, saverObserver);
         if (requestedHz > 0) applyRateNow();
+        if (mac) postDelayed(sampleMacRefresh, MAC_REFRESH_SAMPLE_MS);
     }
 
     @Override
     protected void onDetachedFromWindow() {
         if (remote != null) cancelTvRemote(true);
         cancelContacts(SystemClock.uptimeMillis() * 1000000L, true);
+        if (mac) {
+            removeCallbacks(sampleMacRefresh);
+            macDemand.reset();
+        }
         if (phoneDisplayPrefs != null) {
             phoneDisplayPrefs.unregisterOnSharedPreferenceChangeListener(phoneDisplayChanged);
         }
@@ -1990,9 +2000,32 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return pm != null && pm.isPowerSaveMode();
     }
 
-    /** The rate to ask for now: `requestedHz`, capped at the saver rate (60 Hz) under saver. */
+    private void noteMacRefreshDemand() {
+        boolean wasIdle = macDemand.idle();
+        macDemand.input(SystemClock.uptimeMillis());
+        if (wasIdle) applyRateNow();
+    }
+
+    private void sampleMacRefresh() {
+        boolean sampling;
+        synchronized (lock) {
+            sampling = externalHolder == null && surfaceReady && connected && panelOn
+                    && requestedHz > MacDesktop.RefreshDemand.IDLE_HZ;
+        }
+        boolean wasIdle = macDemand.idle();
+        if (!sampling || saverOn || getWindowVisibility() != VISIBLE) macDemand.reset();
+        else macDemand.sample(SystemClock.uptimeMillis(), DisplayLink.frames());
+        if (wasIdle != macDemand.idle()) applyRateNow();
+        postDelayed(sampleMacRefresh, MAC_REFRESH_SAMPLE_MS);
+    }
+
+    /** The rate to ask for now, considering display demand and battery saver. */
     private int effectiveHz(boolean saver) {
-        if (!saver) return requestedHz;
+        if (!saver) {
+            synchronized (lock) {
+                return macDemand.vote(requestedHz, externalHolder != null);
+            }
+        }
         int hz = Math.round(Gpu.allowedRate(getContext(), true));
         if (hz < 10) hz = 60;
         return requestedHz > 0 ? Math.min(hz, requestedHz) : hz;
@@ -2607,6 +2640,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     public boolean onGenericMotionEvent(MotionEvent e) {
         if (!watch && !mac && Mouse.motion(e)) return mouseEvent(e, false);
         int action = e.getActionMasked();
+        if (mac && (action == MotionEvent.ACTION_SCROLL || action == MotionEvent.ACTION_HOVER_MOVE
+                || action == MotionEvent.ACTION_BUTTON_PRESS)) noteMacRefreshDemand();
         if ((pencil || penMouse) && e.getPointerCount() > 0 && isStylus(e, 0)
                 && (action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE)) {
             penButtonClick(e, false);  // the pen's button, clicked or held (penButtonClick)
@@ -2752,6 +2787,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        if (mac && (e.getActionMasked() == MotionEvent.ACTION_DOWN
+                || e.getActionMasked() == MotionEvent.ACTION_MOVE)) noteMacRefreshDemand();
         if (remote != null) {
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
