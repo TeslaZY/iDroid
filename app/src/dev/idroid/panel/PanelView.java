@@ -320,6 +320,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private int mouseSplashDevice;
     private volatile boolean naturalScroll;
     private final TrackpadScroll trackpadScroll = new TrackpadScroll();
+    private final Runnable coastTrackpad = this::coastTrackpad;
+
+    private void coastTrackpad() {
+        if (trackpadScroll.coast(SystemClock.uptimeMillis() * 1_000_000L, this::sendTrackpadScroll))
+            postOnAnimation(coastTrackpad);
+    }
+
+    private void releaseTrackpad(long now, boolean cancelled) {
+        removeCallbacks(coastTrackpad);
+        if (cancelled) trackpadScroll.finish(now, true, this::sendTrackpadScroll);
+        else if (trackpadScroll.release(now, this::sendTrackpadScroll)) postOnAnimation(coastTrackpad);
+    }
 
     private void sendTrackpadScroll(long nanos, float dy, float dx, int phase) {
         if (link != null) link.trackpadScroll(nanos, dy, dx, phase);
@@ -1092,7 +1104,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private void cancelContacts(long now, boolean flushEndingBack) {
-        if (mac) trackpadScroll.finish(now, true, this::sendTrackpadScroll);
+        if (mac) releaseTrackpad(now, true);
         endFling();
         if (menuBar != null) menuBar.cancel();
         if (touchMouse != null) touchMouse.cancel(now);
@@ -2588,15 +2600,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                         e.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE),
                         density, this::sendTrackpadScroll);
             } else {
-                trackpadScroll.finish(timeOf(e), action != MotionEvent.ACTION_UP, this::sendTrackpadScroll);
+                releaseTrackpad(timeOf(e), action != MotionEvent.ACTION_UP);
             }
             return true;
         }
         if (trackpadScroll.owns(deviceId)) {
             // Some devices clear the classification on the synthetic release.
-            trackpadScroll.finish(timeOf(e), action != MotionEvent.ACTION_UP, this::sendTrackpadScroll);
+            releaseTrackpad(timeOf(e), action != MotionEvent.ACTION_UP);
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) return true;
         }
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS)
+            releaseTrackpad(timeOf(e), true);
         if (action == MotionEvent.ACTION_SCROLL) {
             float vy = e.getAxisValue(MotionEvent.AXIS_VSCROLL);
             float hx = e.getAxisValue(MotionEvent.AXIS_HSCROLL);
