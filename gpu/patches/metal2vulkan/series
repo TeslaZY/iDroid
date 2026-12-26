@@ -103,3 +103,7 @@ Runtime-persist-hot-render-record-manifest-and-prelo.patch
 Runtime-skip-eager-home-move-clear-for-pooled-Memory.patch
 Runtime-preserve-DontCare-load-op-for-host-display-d.patch
 Runtime-allow-view-format-list-on-external-drawable-.patch
+Runtime-support-disjoint-image-and-buffer-memory-typ.patch
+Runtime-retire-surplus-image-blocks-after-racing-pla.patch
+Runtime-bind-the-zero-source-to-a-compatible-host-vi.patch
+Runtime-tests-identify-reused-image-only-placements-.patch
