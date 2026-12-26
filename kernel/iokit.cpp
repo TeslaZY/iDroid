@@ -4288,7 +4288,7 @@ struct HidScrollEventData {  // IOHIDScrollEventData, 28 bytes
 };
 static_assert(sizeof(HidScrollEventData) == 28);
 
-void scroll_event(HidService& d, float x, float y, uint64_t timestamp, float z = 0.0f) {
+void scroll_event(HidService& d, float x, float y, uint64_t timestamp, float z = 0.0f, uint32_t options = 0, uint32_t phase = 0) {
   if (!(fabsf(x) < 32768 && fabsf(y) < 32768 && fabsf(z) < 32768)) return;
   struct {
     HidEventHeader h;
@@ -4299,10 +4299,24 @@ void scroll_event(HidService& d, float x, float y, uint64_t timestamp, float z =
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
   q.e.type = 6;  // scroll
+  q.h.options = options;
+  // IOHIDEventTypes.h stores the scroll phase in bits 24–31 of the event data.
+  q.e.options = options | (phase << 24);
   q.e.x = static_cast<int32_t>(roundf(x * 65536.f));
   q.e.y = static_cast<int32_t>(roundf(y * 65536.f));
   q.e.z = static_cast<int32_t>(roundf(z * 65536.f));
   hid_enqueue(d, &q, sizeof q);
+}
+
+// IOHIDEventTypes.h phase and pixel-unit bits and IOHIDScrollEventOptionsNoAcceleration
+// (Apple IOKit). Android has already processed the physical touchpad gesture.
+constexpr uint32_t kScrollBegan = 1, kScrollChanged = 2, kScrollEnded = 4, kScrollCancelled = 8;
+int g_physical_scroll_source = -1;  // g_hid_lock
+
+void physical_scroll(HidService& d, float x, float y, uint32_t phase, uint64_t when) {
+  constexpr uint32_t kPixelUnits = 1 << 2, kNoAcceleration = 1 << 8;
+  scroll_event(d, x, y, mach_time_of(d.input_time, when), 0.f,
+               kPixelUnits | kNoAcceleration, phase);
 }
 
 struct HidMotionEventData {  // IOHIDMotionEventData, 40 bytes (tests/guest/hidmotion.c)
@@ -4840,6 +4854,7 @@ void reset_hid_after_fork() {
   memset(g_car_fingers, 0, sizeof g_car_fingers);
   g_stylus = {};
   g_trackpad = {};
+  g_physical_scroll_source = -1;
 }
 
 // IOHIDEventCreateWithBytesInternal reads doubles and a header per child,
@@ -5406,6 +5421,11 @@ void input_from_host(const hostlink::Input& in) {
     return submit_report(g_mice[in.slot], in);
   }
   if (in.kind == hostlink::Input::kDisconnected) {
+    if (g_physical_scroll_source == in.source) {
+      if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer))
+        physical_scroll(*p, 0.f, 0.f, kScrollCancelled, 0);
+      g_physical_scroll_source = -1;
+    }
     for (auto it = g_key_sources.begin(); it != g_key_sources.end();) {
       it->second.erase(in.source);
       if (it->second.empty()) {
@@ -5683,6 +5703,22 @@ void input_from_host(const hostlink::Input& in) {
       } else {
         pointer_report(*p, in);
       }
+    }
+  } else if (in.kind == hostlink::Input::kTrackpadScroll) {
+    if (!identity::mac()) return;
+    HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
+    if (!p || !(fabsf(in.x) <= 48.f && fabsf(in.y) <= 48.f)) return;
+    if (in.a == kScrollBegan || in.a == kScrollChanged) {
+      if (g_physical_scroll_source != in.source) {
+        if (g_physical_scroll_source >= 0) physical_scroll(*p, 0.f, 0.f, kScrollCancelled, in.time_ns);
+        g_physical_scroll_source = in.source;
+        physical_scroll(*p, in.x, in.y, kScrollBegan, in.time_ns);
+      } else {
+        physical_scroll(*p, in.x, in.y, in.a, in.time_ns);
+      }
+    } else if (g_physical_scroll_source == in.source && (in.a == kScrollEnded || in.a == kScrollCancelled)) {
+      physical_scroll(*p, 0.f, 0.f, in.a, in.time_ns);
+      g_physical_scroll_source = -1;
     }
   } else if (in.kind == hostlink::Input::kWheel) {
     HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);

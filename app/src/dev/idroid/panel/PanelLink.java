@@ -29,6 +29,7 @@ final class PanelLink {
     private static final int KEYBOARD_KEY = 0x4b4b4449; // 'IDKK'
     private static final int KEYBOARD_LEDS = 0x4C4B4449; // 'IDKL'
     private static final int WHEEL = 0x52434449;  // 'IDCR'
+    private static final int TRACKPAD_SCROLL = 0x43534449;  // 'IDSC'
     static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
     static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
     private static final int LOCATION_SENSOR = 8;
@@ -422,6 +423,11 @@ final class PanelLink {
     synchronized void wheel(float dy, float dx) {
         if (!running || socket == null) return;
         packet(WHEEL).putFloat(dy).putFloat(dx).putInt(0).putInt(0);
+    }
+
+    synchronized void trackpadScroll(long nanos, float dy, float dx, int phase) {
+        if (!inputReady) return;
+        sample(nanos, TRACKPAD_SCROLL).putFloat(dy).putFloat(dx).putInt(phase).putInt(0);
     }
 
     synchronized void mouseReport(long nanos, int slot, int buttons, float dx, float dy, float sx, float sy) {

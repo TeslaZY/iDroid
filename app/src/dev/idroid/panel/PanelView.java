@@ -319,6 +319,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean mouseSplashPress;  // a press the splash took: none of it goes to the desktop
     private int mouseSplashDevice;
     private volatile boolean naturalScroll;
+    private final TrackpadScroll trackpadScroll = new TrackpadScroll();
+
+    private void sendTrackpadScroll(long nanos, float dy, float dx, int phase) {
+        if (link != null) link.trackpadScroll(nanos, dy, dx, phase);
+    }
     /**
      * The GPU layer's count of frames when this boot began (clearFailure): a frame since then is
      * this boot's own, and the layer shows the panel. The count is the process's and never goes
@@ -1087,6 +1092,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private void cancelContacts(long now, boolean flushEndingBack) {
+        if (mac) trackpadScroll.finish(now, true, this::sendTrackpadScroll);
         endFling();
         if (menuBar != null) menuBar.cancel();
         if (touchMouse != null) touchMouse.cancel(now);
@@ -2563,21 +2569,33 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 return true;
             }
         }
-        if (Build.VERSION.SDK_INT >= 29
-                && e.getClassification() == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE) {
-            // Android sends a touchpad scroll as a synthetic press, moves and release.
-            // Its scroll axes already follow the Android touchpad direction setting.
-            // Consume the entire gesture so its synthetic position never moves the cursor.
+        int deviceId = e.getDeviceId();
+        boolean twoFingerSwipe = Build.VERSION.SDK_INT >= 29
+                && e.getClassification() == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE;
+        if (twoFingerSwipe) {
+            // Android supplies relative scroll distances, including the samples it batches.
+            // The synthetic pointer in this gesture must not move the Mac cursor.
             if (action == MotionEvent.ACTION_MOVE) {
+                float density = getResources().getDisplayMetrics().density;
                 for (int h = 0; h < e.getHistorySize(); h++) {
-                    sendTrackpadScroll(
+                    trackpadScroll.move(deviceId, timeOf(e, h),
                             e.getHistoricalAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE, h),
-                            e.getHistoricalAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE, h));
+                            e.getHistoricalAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE, h),
+                            density, this::sendTrackpadScroll);
                 }
-                sendTrackpadScroll(e.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE),
-                        e.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE));
+                trackpadScroll.move(deviceId, timeOf(e),
+                        e.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE),
+                        e.getAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE),
+                        density, this::sendTrackpadScroll);
+            } else {
+                trackpadScroll.finish(timeOf(e), action != MotionEvent.ACTION_UP, this::sendTrackpadScroll);
             }
             return true;
+        }
+        if (trackpadScroll.owns(deviceId)) {
+            // Some devices clear the classification on the synthetic release.
+            trackpadScroll.finish(timeOf(e), action != MotionEvent.ACTION_UP, this::sendTrackpadScroll);
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) return true;
         }
         if (action == MotionEvent.ACTION_SCROLL) {
             float vy = e.getAxisValue(MotionEvent.AXIS_VSCROLL);
@@ -2614,13 +2632,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (penMouse(e)) penButtonClick(e, action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE);
         updateMousePointer(e, viewW, viewH, fromExternal, false, penMouse(e) ? penButtons(e) : -1);
         return true;
-    }
-
-    private void sendTrackpadScroll(float dx, float dy) {
-        // Same conversion as the guest's on-screen trackpad: 40 points per Mac wheel unit.
-        if (Float.isFinite(dx) && Float.isFinite(dy) && (dx != 0f || dy != 0f)) {
-            link.wheel(-dy / 40f, -dx / 40f);
-        }
     }
 
     /** A pen over a system that takes no Apple Pencil, as a mouse (penMouse). */
