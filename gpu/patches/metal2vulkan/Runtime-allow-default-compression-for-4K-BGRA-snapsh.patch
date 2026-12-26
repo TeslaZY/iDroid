@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Thu, 24 Dec 2026 03:05:32 +0800
+Subject: [PATCH] Runtime: allow default compression for 4K BGRA snapshots on
+ Mali r56p0
+
+Keep the compression workaround on guest surfaces. Only the tested private BGRA shadow on this driver receives full DONT_CARE draws or transfer updates and is sampled by the seed draw. Let the driver choose its lossless layout there. Retry the previous policy on format rejection or device allocation pressure.
+
+On M367FC at 3840x2160, three 13 s drags of a playing lyric window presented 57.54, 57.00 and 56.46 frames/s. The original APK presented under 50 in both initial control runs. The separate seed and all image barriers remain in place.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 82 ++++++++++++++++++++--
+ 1 file changed, 78 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index fdca7bc926607b061f159c13f8fd3417abc407c4..f4fb004d15b483b44b64ae511c3b4173dbc0b294 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1261,6 +1261,45 @@ const SHADOW_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+     vk::ImageUsageFlags::SAMPLED.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
+ );
+ 
++// The cached surface's snapshot is never loaded as an attachment. Full draws
++// replace it with DONT_CARE + STORE, and partial copies remain transfers.
++// Keep the workaround on the original surface and all untested shapes.
++fn snapshot_compression(
++    usage: vk::ImageUsageFlags,
++    format: vk::Format,
++    extent: [u32; 3],
++    storage: StorageMode,
++) -> bool {
++    usage == (SHADOW_USAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT)
++        && format == vk::Format::B8G8R8A8_UNORM
++        && extent == [3840, 2160, 1]
++        && storage == StorageMode::Private
++}
++
++#[test]
++fn only_the_tested_private_renderable_snapshot_can_use_default_compression() {
++    let usage = SHADOW_USAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT;
++    let format = vk::Format::B8G8R8A8_UNORM;
++    let size = [3840, 2160, 1];
++    let private = StorageMode::Private;
++    assert!(snapshot_compression(usage, format, size, private));
++    assert!(!snapshot_compression(SHADOW_USAGE, format, size, private));
++    assert!(!snapshot_compression(usage, format, size, StorageMode::Shared));
++    assert!(!snapshot_compression(usage, format, [1920, 1080, 1], private));
++    assert!(!snapshot_compression(
++        usage,
++        vk::Format::B8G8R8A8_SRGB,
++        size,
++        private
++    ));
++    assert!(!snapshot_compression(
++        usage | vk::ImageUsageFlags::STORAGE,
++        format,
++        size,
++        private
++    ));
++}
++
+ /// What an image's shadow is made of, and the shadow once a draw made it (`crate::shadow`).
+ struct Shadowing {
+     /// The texture's descriptor and shape, and its plan with the shadow's usage and no view.
+@@ -1956,9 +1995,25 @@ impl Image {
+         let (d, shape, plan) = &shadowing.made;
+         // SAFETY: the device is live, and the texture's plan checked the shadow's usage against
+         // its image format query for the shape (`plan`).
+-        let (image, backing, bytes, usage, _, _) =
+-            unsafe { make(core, d, shape, plan, Bind::Pooled) }
+-                .map_err(|unmade| unmade.error(d))?;
++        let default_compression = core.separate_bgra_load
++            && core.avoid_optimal_color_afbc_via_ext
++            && snapshot_compression(plan.usage, plan.image_format(), shape.extent, d.storage_mode);
++        // SAFETY: same shape, format, usage and pooled binding as the uncompressed shadow.
++        let result = unsafe {
++            make_image(core, d, shape, plan, Bind::Pooled, default_compression)
++        };
++        let (image, backing, bytes, usage, _, _) = match result {
++            Err(Unmade::Failed(Error::Vulkan {
++                result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_FORMAT_NOT_SUPPORTED,
++                ..
++            })) if default_compression => {
++                // SAFETY: the unsuccessful attempt released its objects. A compressed layout
++                // may need extra metadata space. Retry the original allocation policy once.
++                unsafe { make(core, d, shape, plan, Bind::Pooled) }
++            }
++            other => other,
++        }
++        .map_err(|unmade| unmade.error(d))?;
+         core.counters.rise(Gauge::Shadows);
+         core.counters.rise_by(Gauge::ShadowBytes, bytes);
+         let made = Arc::new(Image {
+@@ -6362,7 +6417,24 @@ unsafe fn make(
+     plan: &Plan,
+     bind: Bind,
+ ) -> Result<Objects, Unmade> {
+-    let mut made = Made::default();
++    // SAFETY: the caller's contract.
++    unsafe { make_image(core, d, shape, plan, bind, false) }
++}
++
++// # Safety
++// As for make. Only a renderable snapshot owned by Image::shadow may opt in.
++unsafe fn make_image(
++    core: &Core,
++    d: &TextureDescriptor,
++    shape: &Shape,
++    plan: &Plan,
++    bind: Bind,
++    default_shadow_compression: bool,
++) -> Result<Objects, Unmade> {
++    let mut made = Made {
++        default_shadow_compression,
++        ..Made::default()
++    };
+     // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
+     let objects = unsafe { made.make(core, d, shape, plan, bind) };
+     if objects.is_err() {
+@@ -7461,6 +7533,7 @@ fn heap_place(
+ /// What [`make`] has made so far.
+ #[derive(Default)]
+ struct Made {
++    default_shadow_compression: bool,
+     image: Option<vk::Image>,
+     backing: Option<Backing>,
+     views: Vec<vk::ImageView>,
+@@ -7484,6 +7557,7 @@ impl Made {
+             vk::ImageCompressionControlEXT::default().flags(vk::ImageCompressionFlagsEXT::DISABLED);
+         let mut info = image_info(d, shape, plan, &mut list);
+         if core.avoid_optimal_color_afbc
++            && !self.default_shadow_compression
+             && matches!(bind, Bind::Pooled | Bind::Heap { .. })
+             && info.tiling == vk::ImageTiling::OPTIMAL
+             && info.image_type == vk::ImageType::TYPE_2D

@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Thu, 24 Dec 2026 06:06:58 +0800
+Subject: [PATCH] Runtime: reduce wide-stride reads from private BGRA scratch
+ images
+
+Allow the default Vulkan image layout for the tested 2624x1792 indexed intermediate on the separate BGRA load path. Keep the 4K view-only policy separate. Preserve the exact usage gate, scratch preload, ordering, and allocation fallback. Heap placement and external buffers are unchanged.
+
+An isolated linear-filter workload reproduced the stride sensitivity on M367FC. In matched nine-pass groups during two 4K drags, median 324x222 pass time dropped from 1.787/1.852 ms to 0.300/0.302 ms. Applying the driver default to arbitrary content is not warranted: high-entropy images regressed in the isolated probe. Runtime library tests: 387 passed, 2 ignored.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 82 +++++++++++++++++++---
+ 1 file changed, 71 insertions(+), 11 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 64e3555295b8c612748bbff2f2087fb2045a2edc..0eb802f5495d63fbdd624c04e2947be7590a1a45 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1276,17 +1276,75 @@ fn snapshot_compression(
+         && storage == StorageMode::Private
+ }
+ 
+-// The cache parent also carries transfer-source and input-attachment usage.
+-// Limit this exception to the tested 4K layout. In particular, a storage image
+-// can be modified outside the render pass protected by stage_preload.
+-fn cached_color_compression(
++// Only the tested pairings of reach and extent. A cached surface has no
++// descriptor of its own; the strided reads of the private intermediate use
++// its own index. Keep storage images and every other layout on the workaround.
++fn guarded_color_compression(
++    reach: &Reach,
+     usage: vk::ImageUsageFlags,
+     format: vk::Format,
+     extent: [u32; 3],
+     storage: StorageMode,
+ ) -> bool {
+-    let extra = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::INPUT_ATTACHMENT;
+-    usage.contains(extra) && snapshot_compression(usage & !extra, format, extent, storage)
++    let sampled_color = SHADOW_USAGE
++        | vk::ImageUsageFlags::COLOR_ATTACHMENT
++        | vk::ImageUsageFlags::TRANSFER_SRC
++        | vk::ImageUsageFlags::INPUT_ATTACHMENT;
++    usage == sampled_color
++        && format == vk::Format::B8G8R8A8_UNORM
++        && storage == StorageMode::Private
++        && matches!(
++            (reach, extent),
++            (Reach::Views, [3840, 2160, 1]) | (Reach::Index(Some(_)), [2624, 1792, 1])
++        )
++}
++
++#[test]
++fn strided_color_is_only_the_sampled_private_intermediate() {
++    let usage = SHADOW_USAGE
++        | vk::ImageUsageFlags::COLOR_ATTACHMENT
++        | vk::ImageUsageFlags::TRANSFER_SRC
++        | vk::ImageUsageFlags::INPUT_ATTACHMENT;
++    let size = [2624, 1792, 1];
++    let check = |reach, flags, extent| {
++        guarded_color_compression(
++            &reach,
++            flags,
++            vk::Format::B8G8R8A8_UNORM,
++            extent,
++            StorageMode::Private,
++        )
++    };
++    let sampled = || Reach::Index(Some(1));
++    assert!(check(sampled(), usage, size));
++    assert!(!check(Reach::Views, usage, size));
++    assert!(!check(Reach::Index(None), usage, size));
++    assert!(!check(sampled(), usage, [3840, 2160, 1]));
++    assert!(!check(sampled(), usage, [2624, 1792, 2]));
++    assert!(!check(
++        sampled(),
++        usage | vk::ImageUsageFlags::STORAGE,
++        size
++    ));
++    assert!(!check(
++        sampled(),
++        usage & !vk::ImageUsageFlags::SAMPLED,
++        size
++    ));
++    assert!(!guarded_color_compression(
++        &sampled(),
++        usage,
++        vk::Format::R16G16_UINT,
++        size,
++        StorageMode::Private,
++    ));
++    assert!(!guarded_color_compression(
++        &sampled(),
++        usage,
++        vk::Format::B8G8R8A8_UNORM,
++        size,
++        StorageMode::Shared,
++    ));
+ }
+ 
+ #[test]
+@@ -1296,7 +1354,8 @@ fn cached_color_requires_the_complete_tested_usage() {
+         | vk::ImageUsageFlags::INPUT_ATTACHMENT
+         | vk::ImageUsageFlags::TRANSFER_SRC;
+     let test = |flags| {
+-        cached_color_compression(
++        guarded_color_compression(
++            &Reach::Views,
+             flags,
+             vk::Format::B8G8R8A8_UNORM,
+             [3840, 2160, 1],
+@@ -1307,7 +1366,8 @@ fn cached_color_requires_the_complete_tested_usage() {
+     assert!(!test(usage | vk::ImageUsageFlags::STORAGE));
+     assert!(!test(usage & !vk::ImageUsageFlags::INPUT_ATTACHMENT));
+     assert!(!test(usage & !vk::ImageUsageFlags::TRANSFER_SRC));
+-    assert!(!cached_color_compression(
++    assert!(!guarded_color_compression(
++        &Reach::Views,
+         usage,
+         vk::Format::B8G8R8A8_UNORM,
+         [3840, 2160, 1],
+@@ -3355,12 +3415,11 @@ impl Device {
+                 Err(error) => Err(error),
+             },
+             None => fit_linear(&mut plan, bind, |plan, bind| {
+-                // Only ordinary, pooled cache parents with a separate shadow.
++                // Only ordinary pooled images with the BGRA load workaround.
+                 // Heap sizing and every external memory contract stay unchanged.
+                 let default_compression = core.separate_bgra_load
+                     && core.avoid_optimal_color_afbc_via_ext
+                     && placed
+-                    && matches!(reach, Reach::Views)
+                     && matches!(bind, Bind::Pooled)
+                     && plan.attachment_reads
+                     && !core.feedback_loop
+@@ -3368,7 +3427,8 @@ impl Device {
+                     && d.mipmap_level_count == 1
+                     && d.array_length == 1
+                     && plan.samples == vk::SampleCountFlags::TYPE_1
+-                    && cached_color_compression(
++                    && guarded_color_compression(
++                        &reach,
+                         plan.usage,
+                         plan.image_format(),
+                         shape.extent,
