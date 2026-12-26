@@ -3041,8 +3041,8 @@ void frame_info_enable(bool on) {
 // and IOMobileFramebuffer.framework's kern_SwapSetEventWait and kern_SwapSetEventSignal;
 // measured: its third frame waits for the first surface's event to reach the value its
 // first swap named). A phone's framebuffer driver does both in the kernel. Here a thread of
-// the process that swaps does, in the swaps' order, so SwapEnd returns at once as the
-// driver's does; the events are the GPU's (kernel/gpu.h), a port of theirs a kernel object.
+// the process that swaps does, in the swaps' order, so swaps with events return immediately.
+// The events are the GPU's (kernel/gpu.h), a port of theirs a kernel object.
 struct SwapEvent {
   uint64_t name;  // the event's port's
   uint64_t value;
@@ -3387,6 +3387,7 @@ void* show_swaps(void*) {
       }
       swap = std::move(g_swaps.front());
       g_swaps.pop_front();
+      if (!g_swaps.empty() && identity::mac()) g_swaps_changed.notify_all();
       superseded_evented =
           !g_front_on_host.load() &&
           last_present_ms != 0 &&
@@ -3518,7 +3519,7 @@ void swaps_blank() {
       pushed = true;
     }
   }
-  if (pushed) g_swaps_changed.notify_one();
+  if (pushed || !dropped.empty()) g_swaps_changed.notify_all();
   release_swaps(dropped);
 }
 
@@ -3527,6 +3528,43 @@ uint64_t swap_event_name(uint32_t port) {
   uint64_t data = 0;
   if (!port || ipc::kobject_of(port, &data) != Kobj::kIoConnect || !(data & gpu::kEventPortTag)) return 0;
   return data & ~gpu::kEventPortTag;
+}
+
+// Under g_swaps_lock. The caller releases dropped references after unlocking.
+void enqueue_swap(Swap& swap, std::unique_lock<std::mutex>& hold, std::vector<Swap>& dropped) {
+  // Replacing a pending picture cannot cancel its GPU work. On macOS give the
+  // display worker at most one refresh to take it before accepting more work.
+  // Both frames must be eventless: presentable also covers evented layers.
+  static uint64_t generation = 0;
+  const uint64_t pair = ++generation;
+  if (swap.presentable && is_eventless_swap(swap) && g_swaps.size() == 1 &&
+      is_eventless_swap(g_swaps.front()) && identity::mac()) {
+    g_swaps.push_back(std::move(swap));
+    g_swaps_changed.notify_all();
+    const int hz = std::max(60, hostlink::g_refresh_hz);
+    // A take or blank changes the length. Another enqueue can restore it,
+    // even with the same two IOSurface IDs, so check the generation too.
+    if (!g_swaps_changed.wait_for(hold, std::chrono::nanoseconds(1000000000 / hz), [pair] {
+          return g_swaps.size() != 2 || generation != pair;
+        })) {
+      dropped.push_back(std::move(g_swaps.front()));
+      g_swaps.pop_front();
+    }
+    return;
+  }
+
+  // Only coalesce when the incoming swap is also eventless so an evented swap's
+  // waits cannot overtake an earlier swap that was about to release previous signals,
+  // and only displace a queued frame with a valid presentable replacement.
+  if (is_eventless_swap(swap)) {
+    const bool replaces_frame = swap_replaces_frame(swap);
+    while (!g_swaps.empty() && is_eventless_swap(g_swaps.back()) &&
+           (replaces_frame || (!g_swaps.back().surface && !Composer::composes(g_swaps.back())))) {
+      dropped.push_back(std::move(g_swaps.back()));
+      g_swaps.pop_back();
+    }
+  }
+  g_swaps.push_back(std::move(swap));
 }
 
 void swap_end(Swap swap) {
@@ -3578,21 +3616,8 @@ void swap_end(Swap swap) {
   }
   swap.presentable = presentable_surface;
   swap.queued_ns = frames_now_ns();
-  // Eventless swaps return immediately from SwapEnd; drop superseded older ones
-  // so hidden-display pacing cannot build a backlog or replay stale frames on resume.
-  // Only coalesce when the incoming swap is also eventless so an evented swap's
-  // waits cannot overtake an earlier swap that was about to release previous signals,
-  // and only displace a queued frame with a valid presentable replacement.
   std::vector<Swap> dropped;
-  if (is_eventless_swap(swap)) {
-    const bool replaces_frame = swap_replaces_frame(swap);
-    while (!g_swaps.empty() && is_eventless_swap(g_swaps.back()) &&
-           (replaces_frame || (!g_swaps.back().surface && !Composer::composes(g_swaps.back())))) {
-      dropped.push_back(std::move(g_swaps.back()));
-      g_swaps.pop_back();
-    }
-  }
-  g_swaps.push_back(std::move(swap));
+  enqueue_swap(swap, hold, dropped);
   hold.unlock();
   g_swaps_changed.notify_all();
   release_swaps(dropped);
