@@ -321,6 +321,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private volatile boolean naturalScroll;
     private final TrackpadScroll trackpadScroll = new TrackpadScroll();
     private Integer swallowedTrackpadSecondary;
+    private final TrackpadSecondary trackpadSecondary = new TrackpadSecondary();
+    private final Runnable commitTrackpadSecondary = () -> trackpadSecondary.commit(this::sendTrackpadSecondary);
+
+    private void sendTrackpadSecondary(int device, boolean down) {
+        sendMouseButtons(SystemClock.uptimeMillis() * 1_000_000L,
+                macMouseButtons.setButton(device, MotionEvent.BUTTON_SECONDARY, down));
+    }
+
+    private void cancelTrackpadSecondary() {
+        removeCallbacks(commitTrackpadSecondary);
+        trackpadSecondary.cancel(this::sendTrackpadSecondary);
+    }
     private final Runnable coastTrackpad = this::coastTrackpad;
 
     private void coastTrackpad() {
@@ -1108,6 +1120,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (mac) {
             releaseTrackpad(now, true);
             swallowedTrackpadSecondary = null;
+            cancelTrackpadSecondary();
         }
         endFling();
         if (menuBar != null) menuBar.cancel();
@@ -1150,6 +1163,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     void macMouseDeviceRemoved(int deviceId) {
+        if (trackpadSecondary.owns(deviceId)) cancelTrackpadSecondary();
+        if (swallowedTrackpadSecondary != null && swallowedTrackpadSecondary == deviceId)
+            swallowedTrackpadSecondary = null;
         mouseHasLast = false;
         if (mouseSplashPress && mouseSplashDevice == deviceId) mouseSplashPress = false;
         sendMouseButtons(SystemClock.uptimeMillis() * 1000000L, macMouseButtons.remove(deviceId));
@@ -2589,6 +2605,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         boolean twoFingerSwipe = Build.VERSION.SDK_INT >= 29
                 && e.getClassification() == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE;
         if (twoFingerSwipe) {
+            if (trackpadSecondary.owns(deviceId)) cancelTrackpadSecondary();
             // Android supplies relative scroll distances, including the samples it batches.
             // The synthetic pointer in this gesture must not move the Mac cursor.
             if (action == MotionEvent.ACTION_MOVE) {
@@ -2610,10 +2627,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         int secondary = MotionEvent.BUTTON_SECONDARY;
         int reported = e.getButtonState(), changed = e.getActionButton();
-        if ((action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS)
-                && ((reported | changed) & secondary) != 0 && trackpadScroll.justScrolled(deviceId, timeOf(e))) {
-            // Android may send a secondary button outside the scroll classification
-            // just as the same physical pad lifts. Keep it out of the guest.
+        boolean secondaryPressed = (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS)
+                && ((reported | changed) & secondary) != 0;
+        if (secondaryPressed && trackpadScroll.justScrolled(deviceId, timeOf(e))) {
+            if (trackpadSecondary.owns(deviceId)) cancelTrackpadSecondary();
             swallowedTrackpadSecondary = deviceId;
         }
         boolean suppressSecondary = swallowedTrackpadSecondary != null && swallowedTrackpadSecondary == deviceId;
@@ -2625,6 +2642,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (((reported | changed) & ~secondary) == 0 && action != MotionEvent.ACTION_SCROLL) {
                 sendMouseButtons(timeOf(e), macMouseButtons.sample(deviceId, action, 0, 0, false));
                 return true;
+            }
+        }
+        InputDevice input = secondaryPressed && !suppressSecondary ? e.getDevice() : null;
+        if (input != null && input.supportsSource(InputDevice.SOURCE_TOUCHPAD)) {
+            if (trackpadSecondary.press(deviceId, this::sendTrackpadSecondary)) {
+                removeCallbacks(commitTrackpadSecondary);
+                postDelayed(commitTrackpadSecondary, TrackpadSecondary.DELAY_MS);
+            }
+            // Hold the button edge, but keep the pointer positioned at the tap.
+            suppressSecondary = true;
+        } else if (trackpadSecondary.owns(deviceId)) {
+            if (action == MotionEvent.ACTION_CANCEL) cancelTrackpadSecondary();
+            else if (action == MotionEvent.ACTION_UP
+                    || (action == MotionEvent.ACTION_BUTTON_RELEASE && (changed & secondary) != 0)) {
+                trackpadSecondary.release(this::sendTrackpadSecondary);
             }
         }
         if (trackpadScroll.owns(deviceId)) {
@@ -2668,7 +2700,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (penMouse(e)) penButtonClick(e, action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE);
         updateMousePointer(e, viewW, viewH, fromExternal, false,
-                penMouse(e) ? penButtons(e) : -1, suppressSecondary ? secondary : 0);
+                penMouse(e) ? penButtons(e) : -1,
+                suppressSecondary && !trackpadSecondary.held(deviceId) ? secondary : 0);
         return true;
     }
 
