@@ -91,7 +91,6 @@ struct KeyboardOutput {
 };
 KeyboardOutput g_keyboard_leds[kKeyboards];
 constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
-constexpr uint32_t kTrackpadScrollMagic = 0x43534449;  // 'IDSC'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kTimeSampleMagic = 0x53544449;  // 'IDTS'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
@@ -356,14 +355,10 @@ void* touch_main(void* arg) {
       in.altitude = pen_altitude;
       in.azimuth = pen_azimuth;
       in.time_ns = at;
-    } else if (magic == kWheelMagic || magic == kTrackpadScrollMagic) {
-      in.kind = magic == kWheelMagic ? Input::kWheel : Input::kTrackpadScroll;
+    } else if (magic == kWheelMagic) {
+      in.kind = Input::kWheel;
       memcpy(&in.y, &w[0], 4);
       memcpy(&in.x, &w[1], 4);
-      if (in.kind == Input::kTrackpadScroll) {
-        in.a = w[2];
-        in.time_ns = at;
-      }
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;

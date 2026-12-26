@@ -49,14 +49,6 @@ final class MouseState {
             return combined();
         }
 
-        int setButton(int device, int bit, boolean down) {
-            int mask = devices.getOrDefault(device, 0);
-            mask = down ? mask | bit : mask & ~bit;
-            if (mask == 0) devices.remove(device);
-            else devices.put(device, mask);
-            return combined();
-        }
-
         int remove(int device) {
             devices.remove(device);
             return combined();
