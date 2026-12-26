@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Sat, 26 Dec 2026 15:49:05 +0800
+Subject: [PATCH] Runtime: match heap image queries to color layout at creation
+
+On M367FC r56p0 the 256x256 RGBA8 test reports 268352 bytes in the heap query but 264256 on creation. Apply the same guarded compression controls and usage flags to both, leaving ordinary image layout exceptions outside heap paths.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 85 +++++++++++++---------
+ 1 file changed, 50 insertions(+), 35 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index a436e3398975fb3e24f82b31a6af8183e8e15ad9..a6952cd91ab3528de09fe5dbd70ce48ea1d6e468 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -7611,6 +7611,51 @@ fn heap_fit(
+     Ok(heap_size_and_align(core.granularity, core.atom, requirements))
+ }
+ 
++// The heap query and vkCreateImage must describe the same layout. On r56p0
++// a 256x256 RGBA8 render target needs an extra 4096 bytes with default compression.
++fn color_layout<'a>(
++    core: &Core,
++    plan: &Plan,
++    mut info: vk::ImageCreateInfo<'a>,
++    compression: &'a mut vk::ImageCompressionControlEXT<'_>,
++) -> vk::ImageCreateInfo<'a> {
++    if core.avoid_optimal_color_afbc
++        && info.tiling == vk::ImageTiling::OPTIMAL
++        && info.image_type == vk::ImageType::TYPE_2D
++        && info.samples == vk::SampleCountFlags::TYPE_1
++        && plan.aspects == vk::ImageAspectFlags::COLOR
++    {
++        if core.avoid_optimal_color_afbc_via_ext {
++            info = info.push_next(compression);
++        } else if core
++            .format_features(info.format)
++            .1
++            .contains(vk::FormatFeatureFlags2::STORAGE_IMAGE)
++        {
++            // Only add STORAGE when the image's own format supports STORAGE_IMAGE in optimal
++            // tiling; views of other formats already pass VkImageViewUsageCreateInfo from
++            // plan.usage (without this extra STORAGE bit), preserving VUID-VkImageViewCreateInfo-usage-02274.
++            let try_flags = info.flags
++                | vk::ImageCreateFlags::EXTENDED_USAGE
++                | vk::ImageCreateFlags::MUTABLE_FORMAT;
++            let try_usage = info.usage | vk::ImageUsageFlags::STORAGE;
++            let probe = crate::facts::ImageQuery {
++                format: info.format,
++                ty: info.image_type,
++                tiling: info.tiling,
++                usage: try_usage,
++                flags: try_flags,
++                view_formats: plan.view_formats.clone(),
++            };
++            if core.image_format_properties(&probe).is_some() {
++                info.flags = try_flags;
++                info.usage = try_usage;
++            }
++        }
++    }
++    info
++}
++
+ /// The memory requirements of the device's image of `d`, `shape` and `plan`, and whether the device
+ /// requires an allocation of its own for it.
+ fn image_requirements(
+@@ -7621,6 +7666,9 @@ fn image_requirements(
+ ) -> (vk::MemoryRequirements, bool) {
+     let mut list = plan.format_list();
+     let info = image_info(d, shape, plan, &mut list);
++    let mut compression =
++        vk::ImageCompressionControlEXT::default().flags(vk::ImageCompressionFlagsEXT::DISABLED);
++    let info = color_layout(core, plan, info, &mut compression);
+     let mut dedicated = vk::MemoryDedicatedRequirements::default();
+     let mut needs = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+     let query = vk::DeviceImageMemoryRequirements::default().create_info(&info);
+@@ -7698,41 +7746,8 @@ impl Made {
+         let mut compression =
+             vk::ImageCompressionControlEXT::default().flags(vk::ImageCompressionFlagsEXT::DISABLED);
+         let mut info = image_info(d, shape, plan, &mut list);
+-        if core.avoid_optimal_color_afbc
+-            && !self.default_compression
+-            && matches!(bind, Bind::Pooled | Bind::Heap { .. })
+-            && info.tiling == vk::ImageTiling::OPTIMAL
+-            && info.image_type == vk::ImageType::TYPE_2D
+-            && info.samples == vk::SampleCountFlags::TYPE_1
+-            && plan.aspects == vk::ImageAspectFlags::COLOR
+-        {
+-            if core.avoid_optimal_color_afbc_via_ext {
+-                info = info.push_next(&mut compression);
+-            } else if core
+-                .format_features(info.format)
+-                .1
+-                .contains(vk::FormatFeatureFlags2::STORAGE_IMAGE)
+-            {
+-                // Only add STORAGE when the image's own format supports STORAGE_IMAGE in optimal
+-                // tiling; views of other formats already pass VkImageViewUsageCreateInfo from
+-                // plan.usage (without this extra STORAGE bit), preserving VUID-VkImageViewCreateInfo-usage-02274.
+-                let try_flags = info.flags
+-                    | vk::ImageCreateFlags::EXTENDED_USAGE
+-                    | vk::ImageCreateFlags::MUTABLE_FORMAT;
+-                let try_usage = info.usage | vk::ImageUsageFlags::STORAGE;
+-                let probe = crate::facts::ImageQuery {
+-                    format: info.format,
+-                    ty: info.image_type,
+-                    tiling: info.tiling,
+-                    usage: try_usage,
+-                    flags: try_flags,
+-                    view_formats: plan.view_formats.clone(),
+-                };
+-                if core.image_format_properties(&probe).is_some() {
+-                    info.flags = try_flags;
+-                    info.usage = try_usage;
+-                }
+-            }
++        if !self.default_compression && matches!(bind, Bind::Pooled | Bind::Heap { .. }) {
++            info = color_layout(core, plan, info, &mut compression);
+         }
+         let mut external = vk::ExternalMemoryImageCreateInfo::default();
+         let planes = explicit_planes(bind);
