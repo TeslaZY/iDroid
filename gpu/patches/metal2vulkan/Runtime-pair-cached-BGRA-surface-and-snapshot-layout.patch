@@ -1,0 +1,351 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Sat, 26 Dec 2026 18:11:35 +0800
+Subject: [PATCH] Runtime: pair cached BGRA surface and snapshot layouts
+
+Repeated full-surface preloads dominate a native HiDPI drag. In an isolated Vulkan round trip, enabling just the snapshot was inconsistent. Request the default layout together within the measured pixel range, only with a renderable shadow and the exact cached parent access. Carry the successful parent decision into lazy allocation and retain the legacy UHD exception, retries and load protection.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 214 ++++++++++++++++++---
+ 1 file changed, 186 insertions(+), 28 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 47bf656280f54026d59ad5806c0cae9c6cb9e0bc..94981b1774b48f75e1b38de97c9d5c3bb3770906 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1265,10 +1265,125 @@ const SHADOW_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+     vk::ImageUsageFlags::SAMPLED.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
+ );
+ 
++// Treat the cached parent and its renderable shadow as a pair. Bound the
++// traffic estimate by the native and UHD measurements, independent of
++// orientation. Do not extrapolate to small tiles or oversized atlases.
++fn paired_surface(
++    reach: &Reach,
++    metal: TextureUsage,
++    usage: vk::ImageUsageFlags,
++    format: vk::Format,
++    [w, h, depth]: [u32; 3],
++    storage: StorageMode,
++) -> bool {
++    let pixels = u64::from(w) * u64::from(h);
++    matches!(reach, Reach::Views)
++        && depth == 1
++        && (3408 * 2272..=3840 * 2160).contains(&pixels)
++        && storage == StorageMode::Private
++        && format == vk::Format::B8G8R8A8_UNORM
++        && metal == (TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET)
++        && usage
++            == (SHADOW_USAGE
++                | vk::ImageUsageFlags::COLOR_ATTACHMENT
++                | vk::ImageUsageFlags::TRANSFER_SRC
++                | vk::ImageUsageFlags::INPUT_ATTACHMENT)
++}
++
++#[test]
++fn paired_surface_checks_footprint_role_and_access() {
++    let sampled = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
++    let color = vk::ImageUsageFlags::from_raw(151);
++    let format = vk::Format::B8G8R8A8_UNORM;
++    let private = StorageMode::Private;
++    let native = [3408, 2272, 1];
++    for size in [native, [2272, 3408, 1], [3200, 2500, 1], [2160, 3840, 1]] {
++        assert!(paired_surface(
++            &Reach::Views,
++            sampled,
++            color,
++            format,
++            size,
++            private
++        ));
++    }
++    for size in [
++        [1920, 1080, 1],
++        [3408, 2271, 1],
++        [3408, 2272, 2],
++        [4096, 2176, 1],
++        [u32::MAX, u32::MAX, 1],
++    ] {
++        assert!(!paired_surface(
++            &Reach::Views,
++            sampled,
++            color,
++            format,
++            size,
++            private
++        ));
++    }
++    assert!(!paired_surface(
++        &Reach::Index(Some(1)),
++        sampled,
++        color,
++        format,
++        native,
++        private
++    ));
++    assert!(!paired_surface(
++        &Reach::Views,
++        sampled | TextureUsage::SHADER_WRITE,
++        color,
++        format,
++        native,
++        private
++    ));
++    assert!(!paired_surface(
++        &Reach::Views,
++        sampled,
++        color | vk::ImageUsageFlags::STORAGE,
++        format,
++        native,
++        private
++    ));
++    assert!(!paired_surface(
++        &Reach::Views,
++        sampled,
++        color,
++        format,
++        native,
++        StorageMode::Shared
++    ));
++    assert!(!paired_surface(
++        &Reach::Views,
++        sampled,
++        color,
++        vk::Format::B8G8R8A8_SRGB,
++        native,
++        private
++    ));
++}
++
++fn renderable_shadow(core: &Core, shape: &Shape, snapshot: &Plan) -> bool {
++    let usage = SHADOW_USAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT;
++    let q = snapshot.query(
++        shape,
++        vk::ImageTiling::OPTIMAL,
++        usage,
++        snapshot.flags(shape),
++    );
++    core.image_format_properties(&q).is_some_and(|p| {
++        p.sample_counts.contains(snapshot.samples)
++            && size_within(shape.extent, shape.layers, &p).is_ok()
++    })
++}
++
+ // The cached surface's snapshot is never loaded as an attachment. Full draws
+ // replace it with DONT_CARE + STORE, and partial copies remain transfers.
+-// Decide the policy of the original surface independently below.
++// Keep the existing UHD exception. Other sizes must have a matching parent.
+ fn snapshot_compression(
++    paired: bool,
+     usage: vk::ImageUsageFlags,
+     format: vk::Format,
+     extent: [u32; 3],
+@@ -1276,7 +1391,7 @@ fn snapshot_compression(
+ ) -> bool {
+     usage == (SHADOW_USAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT)
+         && format == vk::Format::B8G8R8A8_UNORM
+-        && extent == [3840, 2160, 1]
++        && (paired || extent == [3840, 2160, 1])
+         && storage == StorageMode::Private
+ }
+ 
+@@ -1407,17 +1522,47 @@ fn only_the_tested_private_renderable_snapshot_can_use_default_compression() {
+     let format = vk::Format::B8G8R8A8_UNORM;
+     let size = [3840, 2160, 1];
+     let private = StorageMode::Private;
+-    assert!(snapshot_compression(usage, format, size, private));
+-    assert!(!snapshot_compression(SHADOW_USAGE, format, size, private));
+-    assert!(!snapshot_compression(usage, format, size, StorageMode::Shared));
+-    assert!(!snapshot_compression(usage, format, [1920, 1080, 1], private));
++    let native = [3408, 2272, 1];
++    assert!(snapshot_compression(true, usage, format, native, private));
++    assert!(!snapshot_compression(false, usage, format, native, private));
++    assert!(!snapshot_compression(
++        true,
++        SHADOW_USAGE,
++        format,
++        native,
++        private
++    ));
++    assert!(snapshot_compression(false, usage, format, size, private));
++    assert!(!snapshot_compression(
++        false,
++        SHADOW_USAGE,
++        format,
++        size,
++        private
++    ));
+     assert!(!snapshot_compression(
++        false,
++        usage,
++        format,
++        size,
++        StorageMode::Shared
++    ));
++    assert!(!snapshot_compression(
++        false,
++        usage,
++        format,
++        [1920, 1080, 1],
++        private
++    ));
++    assert!(!snapshot_compression(
++        false,
+         usage,
+         vk::Format::B8G8R8A8_SRGB,
+         size,
+         private
+     ));
+     assert!(!snapshot_compression(
++        false,
+         usage | vk::ImageUsageFlags::STORAGE,
+         format,
+         size,
+@@ -1427,6 +1572,8 @@ fn only_the_tested_private_renderable_snapshot_can_use_default_compression() {
+ 
+ /// What an image's shadow is made of, and the shadow once a draw made it (`crate::shadow`).
+ struct Shadowing {
++    /// The pooled parent took the paired policy without a layout retry.
++    paired: bool,
+     /// The texture's descriptor and shape, and its plan with the shadow's usage and no view.
+     made: (TextureDescriptor, Shape, Plan),
+     shadow: Mutex<Option<Arc<Image>>>,
+@@ -2121,6 +2268,7 @@ impl Image {
+         let default_compression = core.separate_bgra_load
+             && core.avoid_optimal_color_afbc_via_ext
+             && snapshot_compression(
++                shadowing.paired,
+                 plan.usage,
+                 plan.image_format(),
+                 shape.extent,
+@@ -2128,7 +2276,7 @@ impl Image {
+             );
+         // SAFETY: the device is live, and the texture's plan checked the shadow's usage against
+         // its image format query for the shape (`plan`).
+-        let (image, backing, bytes, usage, _, _) =
++        let ((image, backing, bytes, usage, _, _), _) =
+             unsafe { make_image(core, d, shape, plan, Bind::Pooled, default_compression) }
+                 .map_err(|unmade| unmade.error(d))?;
+         core.counters.rise(Gauge::Shadows);
+@@ -3491,6 +3639,7 @@ impl Device {
+             .flatten();
+         // Where the linear image with the feedback usage does not lie as the texture's bytes do,
+         // the one without it may: a draw then reads it through its shadow (`Plan::linear_loop`).
++        let mut paired = false;
+         let mut made = match tr {
+             Some(t) => match try_transient_then_ordinary(
+                 // SAFETY: the device is live, and `t` and `plan` were checked against their image
+@@ -3509,7 +3658,7 @@ impl Device {
+             None => fit_linear(&mut plan, bind, |plan, bind| {
+                 // Only ordinary pooled images with the BGRA load workaround.
+                 // Heap sizing and every external memory contract stay unchanged.
+-                let default_compression = core.separate_bgra_load
++                let guarded = core.separate_bgra_load
+                     && core.avoid_optimal_color_afbc_via_ext
+                     && placed
+                     && matches!(bind, Bind::Pooled)
+@@ -3518,18 +3667,35 @@ impl Device {
+                     && d.texture_type == TextureType::Type2D
+                     && d.mipmap_level_count == 1
+                     && d.array_length == 1
+-                    && plan.samples == vk::SampleCountFlags::TYPE_1
+-                    && guarded_color_compression(
++                    && plan.samples == vk::SampleCountFlags::TYPE_1;
++                let pair = guarded
++                    && paired_surface(
+                         &reach,
++                        usage_taken(&d),
+                         plan.usage,
+                         plan.image_format(),
+                         shape.extent,
+                         d.storage_mode,
+-                    );
++                    )
++                    && renderable_shadow(core, &shape, &plan.shadow());
++                let default_compression = pair
++                    || (guarded
++                        && guarded_color_compression(
++                            &reach,
++                            plan.usage,
++                            plan.image_format(),
++                            shape.extent,
++                            d.storage_mode,
++                        ));
+                 // SAFETY: the device is live, and `plan` was checked against its image format query
+                 // (a retry's without the usages its query was asked with first); a heap's or a
+                 // buffer's block is the device's, and the texture holds it.
+-                unsafe { make_image(core, &d, &shape, plan, bind, default_compression) }
++                unsafe { make_image(core, &d, &shape, plan, bind, default_compression) }.map(
++                    |(objects, used_default)| {
++                        paired = pair && used_default;
++                        objects
++                    },
++                )
+             }),
+         };
+         // Where the device's linear image does not take the texture's layout, an image of its own
+@@ -3617,21 +3783,12 @@ impl Device {
+                 && d.array_length == 1
+                 && d.storage_mode == StorageMode::Private
+             {
+-                let usage = SHADOW_USAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+-                let q = snapshot.query(
+-                    &shape,
+-                    vk::ImageTiling::OPTIMAL,
+-                    usage,
+-                    snapshot.flags(&shape),
+-                );
+-                if core.image_format_properties(&q).is_some_and(|p| {
+-                    p.sample_counts.contains(snapshot.samples)
+-                        && size_within(shape.extent, shape.layers, &p).is_ok()
+-                }) {
+-                    snapshot.usage = usage;
++                if paired || renderable_shadow(core, &shape, &snapshot) {
++                    snapshot.usage = SHADOW_USAGE | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+                 }
+             }
+             Box::new(Shadowing {
++                paired,
+                 made: (d, shape, snapshot),
+                 shadow: Mutex::new(None),
+             })
+@@ -6620,7 +6777,7 @@ unsafe fn make(
+     bind: Bind,
+ ) -> Result<Objects, Unmade> {
+     // SAFETY: the caller's contract.
+-    unsafe { make_image(core, d, shape, plan, bind, false) }
++    unsafe { make_image(core, d, shape, plan, bind, false) }.map(|(objects, _)| objects)
+ }
+ 
+ // # Safety
+@@ -6632,7 +6789,7 @@ unsafe fn make_image(
+     plan: &Plan,
+     bind: Bind,
+     default_compression: bool,
+-) -> Result<Objects, Unmade> {
++) -> Result<(Objects, bool), Unmade> {
+     let mut made = Made {
+         default_compression,
+         ..Made::default()
+@@ -6650,9 +6807,9 @@ unsafe fn make_image(
+         })) if default_compression => {
+             // SAFETY: the failed attempt released its objects above. A default layout
+             // may need extra metadata. Retry once with compression disabled.
+-            unsafe { make(core, d, shape, plan, bind) }
++            unsafe { make(core, d, shape, plan, bind) }.map(|objects| (objects, false))
+         }
+-        other => other,
++        other => other.map(|objects| (objects, default_compression)),
+     }
+ }
+ 
+@@ -13613,6 +13770,7 @@ impl Device {
+         let shadowing = (!looped && plan.reads_attachments() && plan.shadow_offered(core, &shape))
+             .then(|| {
+                 Box::new(Shadowing {
++                    paired: false,
+                     made: (d, shape, plan.shadow()),
+                     shadow: Mutex::new(None),
+                 })
