@@ -14,6 +14,7 @@ import java.util.Set;
 final class MacDesktop {
     static final int MIN_WIDTH = 640, MAX_WIDTH = 3840;
     static final int MIN_HEIGHT = 480, MAX_HEIGHT = 2560;
+    static final int LOCAL_NATIVE = -1;
     static final int DEFAULT_WIDTH = 1920, DEFAULT_HEIGHT = 1080, DEFAULT_DPI = 160;
     // MediaFormat.COLOR_RANGE_FULL (1), COLOR_STANDARD_BT709 (1), COLOR_TRANSFER_SDR_VIDEO (3).
     static final String FULL_RANGE_COLOR_OPTIONS = "color-range=1,color-standard=1,color-transfer=3";
@@ -21,6 +22,43 @@ final class MacDesktop {
     static final String SCRCPY_RELEASES_URL = "https://github.com/Genymobile/scrcpy/releases";
 
     private MacDesktop() { }
+
+    // A display can report dozens of mode/refresh changes during attachment. Request a
+    // task move once, then verify its actual destination before falling back to Presentation.
+    static final class ExternalRoute {
+        enum Action { LOCAL, MOVE, WAIT, PRESENT }
+        private int attempted = -1;
+        private boolean pending;
+
+        static boolean allowed(Config cfg, boolean enabled) {
+            return enabled && (!cfg.enabled || !cfg.mode.usesScrcpy());
+        }
+
+        Action decide(int current, int target, boolean independent, boolean resumed) {
+            if (current != 0 || target <= 0) {
+                reset();
+                return Action.LOCAL;
+            }
+            if (attempted != target) reset();
+            if (!independent) {
+                reset();
+                return Action.PRESENT;
+            }
+            if (pending) return Action.WAIT;
+            if (attempted == target) return Action.PRESENT;
+            if (!resumed) return Action.WAIT;
+            attempted = target;
+            pending = true;
+            return Action.MOVE;
+        }
+
+        void verified() { pending = false; }
+
+        void reset() {
+            attempted = -1;
+            pending = false;
+        }
+    }
 
     enum HostOs {
         MACOS("macOS", "scrcpy", "brew install scrcpy && brew install --cask android-platform-tools", "ralt"),
@@ -265,6 +303,10 @@ final class MacDesktop {
     static int[] resolveLocalGeometry(int maxWidthCap, int displayW, int displayH, int displayDpi, boolean portrait) {
         int w = Math.max(displayW, displayH);
         int h = Math.min(displayW, displayH);
+        if (maxWidthCap == LOCAL_NATIVE && supportsLocalNative(w, h)) {
+            int ppi = Math.max(recommendedDpi(w, h), clampDpi(displayDpi, w, h));
+            return portrait ? new int[] {h, w, ppi} : new int[] {w, h, ppi};
+        }
         if (w < 1280 || h < 720) {
             w = DEFAULT_WIDTH;
             h = DEFAULT_HEIGHT;
@@ -284,6 +326,12 @@ final class MacDesktop {
         return portrait ? new int[] {h, w, ppi} : new int[] {w, h, ppi};
     }
 
+    /** Offer an exact 2× raster where the built-in panel exceeds Auto and fits the render limits. */
+    private static boolean supportsLocalNative(int width, int height) {
+        return width > 2560 && width <= MAX_WIDTH && height >= 720 && height <= MAX_HEIGHT
+                && (width & 1) == 0 && (height & 1) == 0;
+    }
+
     /**
      * Resolves macOS panel geometry considering Desktop-on-a-computer precedence and whether an
      * external monitor is active (the local width cap only applies to the built-in display).
@@ -298,21 +346,40 @@ final class MacDesktop {
         if (cfg != null && cfg.enabled) {
             return resolveGeometry(cfg, displayW, displayH, displayDpi);
         }
+        if (externalDisplay) {
+            int[] uhd = resolveUhdExternalGeometry(displayW, displayH, displayDpi);
+            if (uhd != null) return uhd;
+        }
         return resolveLocalGeometry(externalDisplay ? 0 : localMaxWidthCap, displayW, displayH, displayDpi,
                 !externalDisplay && localPortrait);
     }
 
+    private static int[] resolveUhdExternalGeometry(int displayW, int displayH, int displayDpi) {
+        int w = Math.max(displayW, displayH);
+        int h = Math.min(displayW, displayH);
+        if (w < 3840 || h < 2160) return null;
+        float scale = Math.min((float) MAX_WIDTH / w, (float) MAX_HEIGHT / h);
+        w = Math.round(w * scale) & ~1;
+        h = Math.round(h * scale) & ~1;
+        // Use a 2.0x default on a UHD raster even when Android reports desktop-density dp.
+        int ppi = Math.max(clampDpi(displayDpi, w, h), recommendedDpi(w, h));
+        return new int[] {w, h, ppi};
+    }
+
     /**
-     * Filters local width caps to those that produce distinct, effective dimensions on this display
-     * (always keeping 0 = Auto first, and skipping caps wider than the display's Auto width).
+     * Keeps Auto, the optional native raster, and distinct width caps on this display.
      */
     static int[] localResolutionChoiceCaps(int[] allCaps, int displayW, int displayH, int displayDpi) {
         int[] auto = resolveLocalGeometry(0, displayW, displayH, displayDpi);
         List<Integer> kept = new ArrayList<>();
         int lastW = -1, lastH = -1;
         for (int cap : allCaps) {
+            if (cap == LOCAL_NATIVE) {
+                if (supportsLocalNative(Math.max(displayW, displayH), Math.min(displayW, displayH))) kept.add(cap);
+                continue;
+            }
             if (cap <= 0) {
-                kept.add(0);
+                if (cap == 0) kept.add(cap);
                 continue;
             }
             if (cap > auto[0]) continue;
@@ -348,6 +415,10 @@ final class MacDesktop {
     static int[] resolveGeometry(Config cfg, int displayW, int displayH, int displayDpi) {
         Preset p = cfg != null && cfg.preset != null ? cfg.preset : Preset.AUTO;
         if (p == Preset.AUTO) {
+            if (cfg != null && cfg.mode == Mode.EXTERNAL_DISPLAY) {
+                int[] uhd = resolveUhdExternalGeometry(displayW, displayH, displayDpi);
+                if (uhd != null) return uhd;
+            }
             int w = Math.max(displayW, displayH);
             int h = Math.min(displayW, displayH);
             if (w < 1280 || h < 720) {
