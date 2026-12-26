@@ -4315,7 +4315,10 @@ int g_physical_scroll_source = -1;  // g_hid_lock
 
 void physical_scroll(HidService& d, float x, float y, uint32_t phase, uint64_t when) {
   constexpr uint32_t kPixelUnits = 1 << 2, kNoAcceleration = 1 << 8;
-  scroll_event(d, x, y, mach_time_of(d.input_time, when), 0.f,
+  // On macOS 27.2 WebKit still expands a HID scroll unit to 40 points even with
+  // the pixel flag. Normalize once here, before emitting the phased HID event.
+  constexpr float kPointsPerUnit = 40.f;
+  scroll_event(d, x / kPointsPerUnit, y / kPointsPerUnit, mach_time_of(d.input_time, when), 0.f,
                kPixelUnits | kNoAcceleration, phase);
 }
 
