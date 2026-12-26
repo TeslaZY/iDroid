@@ -224,7 +224,9 @@ uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t ca
 namespace kevent {
 
 // Keep layout compact: the active-list fields fit into existing padding holes.
-static_assert(sizeof(Knote) == 200, "Knote must not grow");
+// The local vnode watcher adds its descriptor, metadata snapshot and pending flags.
+static_assert(sizeof(vnode::State) == 16, "vnode snapshot must not grow");
+static_assert(sizeof(Knote) == 200 + 4 + 16 + 4, "Knote must not grow");
 static_assert(sizeof(Kq) == 56, "Kq must not grow");
 
 namespace {
