@@ -74,6 +74,10 @@ func readMacIPv4(home string, ipv4Source func() net.IP) (*macIPv4, error) {
 		}
 		if gw := net.IP(append([]byte(nil), raw[8:12]...)); !gw.Equal(net.IPv4zero.To4()) {
 			cand.router = gw
+		} else if !cand.mask.Equal(net.IPv4bcast.To4()) {
+			// IPMonitor represents a direct default with the interface's own
+			// address as Router. The guest DNS bridge uses the same convention.
+			cand.router = cand.addr
 		}
 		candidates = append(candidates, cand)
 	}

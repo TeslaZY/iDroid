@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -2200,6 +2201,67 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 	}
 }
 
+func TestRefreshMacLaunchdRestoresSystemCloudKit(t *testing.T) {
+	const daemon = "/System/Library/LaunchDaemons/com.apple.cloudd.plist"
+	const agent = "/System/Library/LaunchAgents/com.apple.cloudd.plist"
+	const endpoint = "com.apple.cloudd.system"
+	for _, old := range []string{"mac-16", "mac-17"} {
+		t.Run(old, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "System/Library/xpc")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			system := map[string]any{
+				"Label":        "com.apple.cloudd",
+				"MachServices": map[string]any{endpoint: true},
+			}
+			original := maps.Clone(system)
+			original["RunAtLoad"] = true
+			original["KeepAlive"] = true
+			original["LaunchEvents"] = map[string]any{"com.apple.notifyd.matching": map[string]any{}}
+			user := map[string]any{
+				"Label":        "com.apple.cloudd",
+				"MachServices": map[string]any{"com.apple.cloudd": true},
+			}
+			cache := filepath.Join(dir, "launchd.plist")
+			for suffix, jobs := range map[string]map[string]any{
+				".orig": {daemon: original, agent: user},
+				"":      {},
+			} {
+				if err := writePlist(cache+suffix, map[string]any{"LaunchDaemons": jobs}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(dir, ".launchd.pruned"), []byte(old+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := refreshMacLaunchd(root); err != nil {
+				t.Fatal(err)
+			}
+			read := func(file string) map[string]any {
+				t.Helper()
+				b, err := os.ReadFile(file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var doc map[string]any
+				if _, err := plist.Unmarshal(b, &doc); err != nil {
+					t.Fatal(err)
+				}
+				return doc
+			}
+			got := read(cache)["LaunchDaemons"].(map[string]any)
+			if !reflect.DeepEqual(got[daemon], system) || got[agent] != nil {
+				t.Fatalf("expected only the on-demand system CloudKit job, got %v", got)
+			}
+			if !reflect.DeepEqual(read(filepath.Join(root, daemon)), system) {
+				t.Fatal("system CloudKit job on disk differs from launchd cache")
+			}
+		})
+	}
+}
+
 func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	root := t.TempDir()
 	for _, rel := range []string{
@@ -2572,6 +2634,56 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	}
 	if string(got) != string(sentinel) {
 		t.Errorf("second jobCmd rewrote launchd.plist despite current stamp")
+	}
+}
+
+func TestRefreshMacLaunchdRestoresMediaKeyTrigger(t *testing.T) {
+	root := t.TempDir()
+	for _, dir := range []string{"xpc", "LaunchAgents", "LaunchAgents.orig", "LaunchDaemons"} {
+		if err := os.MkdirAll(filepath.Join(root, "System/Library", dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const key = "/System/Library/LaunchAgents/com.apple.rcd.plist"
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	agent := filepath.Join(root, key)
+	pruned := map[string]any{"Label": "com.apple.rcd"}
+	original := map[string]any{
+		"Label":        "com.apple.rcd",
+		"LaunchEvents": map[string]any{"com.apple.rcdevent.matching": map[string]any{"test": true}},
+	}
+	for path, job := range map[string]any{
+		agent: pruned,
+		filepath.Join(root, "System/Library/LaunchAgents.orig/com.apple.rcd.plist"): original,
+		cache:           map[string]any{"LaunchDaemons": map[string]any{key: pruned}},
+		cache + ".orig": map[string]any{"LaunchDaemons": map[string]any{key: original}},
+	} {
+		if err := writePlist(path, job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(cache), ".launchd.pruned"), []byte("mac-15\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshMacLaunchd(root); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{cache, agent} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if path == cache {
+			jobs, _ := doc["LaunchDaemons"].(map[string]any)
+			doc, _ = jobs[key].(map[string]any)
+		}
+		if !reflect.DeepEqual(doc, original) {
+			t.Errorf("%s: expected the original event-driven media key job, got %v", path, doc)
+		}
 	}
 }
 
