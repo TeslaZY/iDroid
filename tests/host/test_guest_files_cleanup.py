@@ -106,6 +106,7 @@ PANEL_STUBS = {
     """,
     "FirmwareInstall": "public static boolean deleteTree(java.io.File f) { return true; }",
     "MicLink": """
+        public static boolean supported(Device device) { return device == Device.PHONE || device == Device.MAC; }
         public static void prepare(android.content.Context c, java.io.File home) {}
         public static boolean available(android.content.Context c) { return false; }
     """,

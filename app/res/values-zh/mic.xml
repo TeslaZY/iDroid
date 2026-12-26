@@ -2,4 +2,7 @@
 <resources>
     <string name="mic_input">麦克风</string>
     <string name="mic_denied">请在 Android 设置中允许 iDroid 使用麦克风，然后返回这里打开麦克风开关。</string>
+    <string name="mic_revoked">已开启，缺少录音权限。点按关闭。</string>
+    <string name="mic_mac_disabled">已关闭 · 下次启动 macOS 时隐藏麦克风。</string>
+    <string name="mic_mac_enabled">已开启 · 下次启动 macOS 后，iDroid 位于前台且获得焦点时可使用麦克风。</string>
 </resources>

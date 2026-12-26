@@ -24,6 +24,7 @@ internal class HardwarePage(a: SettingsActivity) : SettingsPage(a) {
     override fun sections(): List<Section> = buildList {
         val device = device
         if (device == Device.PHONE) phone()
+        if (device == Device.MAC) add(macMicrophone())
         if (device.ios()) {
             add(Section(
                 listOf(switch(
@@ -37,6 +38,22 @@ internal class HardwarePage(a: SettingsActivity) : SettingsPage(a) {
             ))
         }
         add(permissions(device))
+    }
+
+    private fun macMicrophone(): Section {
+        val optedIn = MicLink.optedIn(a)
+        val detail = when {
+            !optedIn -> R.string.mic_mac_disabled
+            MicLink.enabled(a) -> R.string.mic_mac_enabled
+            else -> R.string.mic_revoked
+        }
+        return Section(
+            listOf(SwitchItem(text(R.string.mic_input), optedIn, "audio 录音 錄音 语音 語音") {
+                MicLink.toggle(a, it)
+                a.changed()
+            }),
+            footer = text(detail),
+        )
     }
 
     private fun MutableList<Section>.phone() {

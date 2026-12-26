@@ -2,4 +2,7 @@
 <resources>
     <string name="mic_input">Microphone</string>
     <string name="mic_denied">Allow microphone access for iDroid in Android settings, then return here and turn on the microphone.</string>
+    <string name="mic_revoked">On, permission missing. Tap to turn off.</string>
+    <string name="mic_mac_disabled">Off · The microphone will be hidden the next time macOS starts.</string>
+    <string name="mic_mac_enabled">On · Available from the next macOS startup while iDroid has focus.</string>
 </resources>
