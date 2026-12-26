@@ -80,6 +80,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "reims_graphics_wire.h"
@@ -343,6 +344,8 @@ struct Queue {
   uint64_t posted_seen = 0;    // -v: the submission ring's producer at the last look (0: none yet)
 };
 
+struct Client;
+
 // A surface's block in place: the region block that names its pages, and who holds it.
 struct SurfaceBlock {
   uint32_t surface = 0;  // its IOSurfaceID
@@ -356,6 +359,7 @@ struct SurfaceBlock {
   bool releasing = false;               // its BLOCK_RELEASE is not answered yet
   uint64_t cpu_gen = 0;                 // advances on CPU write locks and publications
   bool syncing = false;                 // a CPU lock of it is making its pages current
+  Client* release_after_sync = nullptr; // pinned until the deferred release is answered
   bool written = false;                 // a command buffer wrote it since the pages were last made current
   SurfaceWrites::List writes;  // (queue, seqno) of the buffers that write it, not retired
 };
@@ -1732,6 +1736,12 @@ class Host {
     uint64_t seqno, offset, bytes;
   };
 
+  struct SurfaceReturn {
+    Client* owner;
+    uint32_t surface;
+    uint64_t offset;
+  };
+
   static constexpr uint64_t kDeferredBlock = 4 * 1024 * 1024;
   static constexpr size_t kReturnSlots = 8;
 
@@ -1809,16 +1819,26 @@ class Host {
     pthread_setname_np(pthread_self(), "gpu-blocks");
     std::unique_lock<std::mutex> hold(lock_);
     for (;;) {
-      returns_changed_.wait(hold, [&] { return returns_count_ != 0; });
+      returns_changed_.wait(hold, [&] { return returns_count_ || !surface_returns_.empty(); });
       size_t i;
+      auto surface = surface_returns_.end();
       if (!returns_changed_.wait_for(hold, std::chrono::milliseconds(200), [&] {
             i = ready_return();
-            return i < returns_count_;
+            surface = ready_surface_return();
+            return i < returns_count_ || surface != surface_returns_.end();
           })) {
-        const uint64_t offset = returns_[0].offset;
+        std::vector<uint64_t> offsets;
+        for (size_t n = 0; n < returns_count_; ++n) offsets.push_back(returns_[n].offset);
+        for (const auto& [seqno, pending] : surface_returns_) offsets.push_back(pending.offset);
         hold.unlock();
-        present_none("a block's release waits", offset);
+        for (uint64_t offset : offsets)
+          if (present_none("a block's release waits", offset)) break;
         hold.lock();
+        continue;
+      }
+      if (surface != surface_returns_.end() &&
+          (i == returns_count_ || surface->first < returns_[i].seqno)) {
+        retire_surface_return(surface, hold);
         continue;
       }
       const BlockReturn block = returns_[i];
@@ -1874,7 +1894,9 @@ class Host {
   bool wait_for_blocks(std::unique_lock<std::mutex>& blocks, BlockDeadline& deadline,
                        const Client* caller = nullptr, uint64_t bytes = 0, uint64_t align = 0) {
     constexpr auto interval = std::chrono::milliseconds(200);
-    if (!returns_count_ && !reclaiming_) return false;
+    // A writeback can free pages but may need the allocating thread to progress.
+    // Count it only for the bounded wait on unrelated work.
+    if (!returns_count_ && !reclaiming_ && !pending_surface_returns_) return false;
     const auto now = std::chrono::steady_clock::now();
     if (deadline.until == std::chrono::steady_clock::time_point{}) {
       deadline.until = now + interval;
@@ -3489,7 +3511,8 @@ class Host {
     return kIOReturnSuccess;
   }
 
-  // The kext's selector 8: the client lets go of one ask of the block at `offset`.
+  // The client lets go of one ask of the block at `offset`. Its completion
+  // thread can continue reading command-buffer replies while the device releases it.
   int32_t surface_let_go(Client& c, uint64_t offset) {
     std::unique_lock<std::mutex> hold(surface_lock_);
     auto it = surfaces_by_offset_.find(offset);
@@ -3497,13 +3520,14 @@ class Host {
     SurfaceBlock& b = *it->second;
     auto mine = b.holds.find(c.id);
     if (mine == b.holds.end()) return kIOReturnBadArgument;
-    if (--mine->second == 0) surface_drop(c, b, hold);
+    if (--mine->second == 0) surface_drop(c, b, hold, true);
     return kIOReturnSuccess;
   }
 
   // Drop all of this client's asks. Returns with the lock released. The last holder
   // releases the block, the device writing its cached pixels before it answers.
-  void surface_drop(Client& c, SurfaceBlock& b, std::unique_lock<std::mutex>& hold) {
+  void surface_drop(Client& c, SurfaceBlock& b, std::unique_lock<std::mutex>& hold,
+                    bool defer = false) {
     b.holds.erase(c.id);
     if (!b.holds.empty()) {
       RgfxBlockGrant unshare = {};
@@ -3519,23 +3543,77 @@ class Host {
     b.releasing = true;
     const uint32_t surface = b.surface;
     const uint64_t offset = b.offset;
+    if (defer) {
+      {
+        std::lock_guard<std::mutex> clients(lock_);
+        ++c.calls;  // Keep the context until writeback and reclamation finish.
+        ++pending_surface_returns_;
+      }
+      if (b.syncing) {
+        b.release_after_sync = &c;
+        hold.unlock();
+        return;
+      }
+      hold.unlock();
+      post_surface_release(c, surface, offset);
+      return;
+    }
     // Wait for any in-flight CPU lock sync before releasing and reclaiming the block.
     while (b.syncing) surface_changed_.wait(hold);
     hold.unlock();
     surface_release(c, surface, offset);
   }
 
-  // The release of surface `surface`'s block, which nobody holds and which is marked `releasing`.
-  // The device refuses it while an object of any context lies in the block. The block then stays
-  // the surface's, with the device's copy of the pixels: a lock still makes the pages current, a
-  // process may ask for the block again, and both release queries keep the pages from another surface,
-  // since the release asked again writes that copy to them.
-  bool surface_release(Client& c, uint32_t surface, uint64_t offset) {
+  static RgfxBlockRelease surface_release_request(const Client& c, uint64_t offset) {
     RgfxBlockRelease release = {};
     release.header.type = RGFX_CMD_BLOCK_RELEASE;
     release.context = c.context;
     release.offset = offset;
     release.size = kSurfaceTotal;
+    return release;
+  }
+
+  void post_surface_release(Client& c, uint32_t surface, uint64_t offset) {
+    const auto release = surface_release_request(c, offset);
+    uint64_t seqno;
+    {
+      std::lock_guard<std::mutex> posting(post_lock_);
+      seqno = submit_control(bytes_of(release), RGFX_EVT_COMPLETE);
+    }
+    std::lock_guard<std::mutex> hold(lock_);
+    surface_returns_.emplace(seqno, SurfaceReturn{&c, surface, offset});
+    returns_changed_.notify_one();
+  }
+
+  // The first answered release in control order, skipping pending writebacks.
+  std::map<uint64_t, SurfaceReturn>::iterator ready_surface_return() {
+    return std::find_if(surface_returns_.begin(), surface_returns_.end(),
+                        [&](const auto& r) { return waiters_.at(r.first).done; });
+  }
+
+  // Only the release worker consumes a ready control reply. Keep the client
+  // alive while dropping lock_ to clear the pages, including across detach.
+  void retire_surface_return(std::map<uint64_t, SurfaceReturn>::iterator it,
+                             std::unique_lock<std::mutex>& hold) {
+    const SurfaceReturn release = it->second;
+    auto waiter = waiters_.find(it->first);
+    const uint32_t status = status_of(waiter->second.reply);
+    waiters_.erase(waiter);
+    surface_returns_.erase(it);
+    hold.unlock();
+    finish_surface_release(release.surface, release.offset, status);
+    {
+      std::lock_guard<std::mutex> blocks(blocks_lock_);
+      --pending_surface_returns_;
+      blocks_changed_.notify_all();  // A refusal also ends an allocator's wait.
+    }
+    hold.lock();
+    Client& owner = *release.owner;
+    if (--owner.calls == 0 && owner.closed) owner.wakes_changed.notify_all();
+  }
+
+  bool surface_release(Client& c, uint32_t surface, uint64_t offset) {
+    const auto release = surface_release_request(c, offset);
     std::vector<uint8_t> reply;
     // As a block's free: the display lets go of the surface it shows where the release waits.
     bool asked = false;
@@ -3543,7 +3621,13 @@ class Host {
       if (!asked) asked = present_none("a surface block's release waits", release.offset);
       return false;
     });
-    const uint32_t status = status_of(reply);
+    return finish_surface_release(surface, offset, status_of(reply));
+  }
+
+  // Until the device answers, CPU locks and new block requests wait, and the
+  // surface page poll keeps the backing RAM alive. A refusal leaves the cached
+  // pixels and block under the same IOSurface for a later request or release.
+  bool finish_surface_release(uint32_t surface, uint64_t offset, uint32_t status) {
     if (status == RGFX_STATUS_OK) {
       {
         std::lock_guard<std::mutex> hold(surface_lock_);
@@ -3574,11 +3658,13 @@ class Host {
     for (auto it = surfaces_.begin(); it != surfaces_.end();) {
       SurfaceBlock& b = it->second;
       const uint32_t surface = it->first;
-      if (b.making || b.releasing || !b.holds.empty()) {
+      if (b.making || !b.holds.empty()) {
         ++it;
         continue;
       }
-      if (b.syncing) {  // (a CPU lock makes the pages current: after it)
+      if (b.syncing || b.releasing) {
+        // Another context's release may have been refused before this context
+        // closed. Wait for its result so we can retry after our close.
         ++surface_retire_waiters_;
         surface_changed_.wait(hold);
         --surface_retire_waiters_;
@@ -3689,9 +3775,11 @@ class Host {
     }
     hold.lock();
     auto it = surfaces_.find(surface);
+    Client* release = nullptr;
     if (it != surfaces_.end() && it->second.serial == serial) {  // (not another block of the surface's since)
       SurfaceBlock& now = it->second;
       now.syncing = false;
+      release = std::exchange(now.release_after_sync, nullptr);
       if (result == kIOReturnSuccess) {
         if (written) ++surface_downloads_;
         // The writes waited for are done with.
@@ -3701,7 +3789,9 @@ class Host {
         now.written = true;
       }
     }
+    hold.unlock();
     surface_changed_.notify_all();
+    if (release) post_surface_release(*release, surface, offset);
     return result;
   }
 
@@ -4175,6 +4265,8 @@ class Host {
   std::condition_variable deferred_changed_;
   std::map<uint64_t, Waiter> waiters_;
   std::thread block_worker_;
+  std::map<uint64_t, SurfaceReturn> surface_returns_;  // control seqno -> block, under lock_
+  std::atomic<size_t> pending_surface_returns_{0};  // includes releases waiting on a CPU sync
   std::condition_variable returns_changed_;
   // Changes take blocks_lock_ then lock_. Either lock suffices for reading.
   std::array<BlockReturn, kReturnSlots> returns_{};
