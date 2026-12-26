@@ -3,10 +3,13 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.app.ActivityOptions;
 import android.app.Presentation;
 import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
-import android.graphics.Rect;
 import android.graphics.drawable.ColorDrawable;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
@@ -27,12 +30,18 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 
 /**
- * Routes macOS or tvOS rendering to a connected presentation display (USB-C DP/HDMI,
- * wireless Miracast/Cast, or simulated secondary display) while turning the
- * phone screen into a dedicated trackpad or TV remote.
+ * Prefer a visible macOS task on the monitor, so Home and other apps on the built-in
+ * display do not stop its panel link. Presentation retains the local trackpad/TV remote.
  */
 final class ExternalDisplay implements DisplayManager.DisplayListener {
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 2000;
+    static final String INDEPENDENT = "mac_external_independent";
+    private static final long MOVE_TIMEOUT_MS = 1500;
+
+    static boolean supportsIndependent(Context context) {
+        return Build.VERSION.SDK_INT >= 29 && context.getPackageManager()
+                .hasSystemFeature(PackageManager.FEATURE_ACTIVITIES_ON_SECONDARY_DISPLAYS);
+    }
 
     /** What the activity does for the window on the external display. All on the main thread. */
     interface Host {
@@ -56,6 +65,10 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
     private final Host host;
     private final DisplayManager displayManager;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final boolean mac;
+    private final MacDesktop.ExternalRoute route = new MacDesktop.ExternalRoute();
+    private boolean resumed;
+    private final Runnable verifyMove = this::verifyDestination;
 
     private boolean started;
     private boolean enabled = true;
@@ -88,6 +101,7 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
         this.activity = activity;
         this.panel = panel;
         this.host = host;
+        this.mac = Device.current(activity) == Device.MAC;
         this.displayManager = activity.getSystemService(DisplayManager.class);
         this.lastActivityDisplayId = activityDisplayId(activity);
         this.enabled = this.lastActivityDisplayId == Display.DEFAULT_DISPLAY;
@@ -95,6 +109,12 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
 
     boolean hasWindowFocus() {
         return presentation != null && presentation.isShowing() && presentation.windowFocused;
+    }
+
+    boolean keepMacPresentation() {
+        return mac && activeDisplay() != null && MacDesktop.ExternalRoute.allowed(
+                MacDesktopPrefs.load(activity),
+                activity.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(INDEPENDENT, true));
     }
 
     /** The external display currently presenting the panel, or null when using the phone screen. */
@@ -130,6 +150,8 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
     void stop() {
         if (!started) return;
         started = false;
+        resumed = false;
+        resetMove();
         if (displayManager != null) displayManager.unregisterDisplayListener(this);
         dismissPresentation();
         notifyListener(false, false, "");
@@ -137,7 +159,26 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
 
     void toggle() {
         enabled = !enabled;
+        resetMove();
         sync();
+    }
+
+    void resumed(boolean value) {
+        resumed = value;
+        if (value) onActivityDisplayChanged();
+    }
+
+    private void resetMove() {
+        handler.removeCallbacks(verifyMove);
+        route.reset();
+    }
+
+    private void verifyDestination() {
+        if (!started || activity.isFinishing() || activity.isDestroyed()) return;
+        route.verified();
+        if (activityDisplayId(activity) == Display.DEFAULT_DISPLAY)
+            android.util.Log.w("iDroid", "Task stayed on the built-in display, using presentation");
+        onActivityDisplayChanged();
     }
 
     void onActivityDisplayChanged() {
@@ -145,6 +186,10 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
         if (id != lastActivityDisplayId) {
             lastActivityDisplayId = id;
             enabled = (id == Display.DEFAULT_DISPLAY);
+            if (mac) {
+                setLaunchDisplayId(id);
+                android.util.Log.i("iDroid", "macOS task now on display " + id);
+            }
         }
         if (started) sync();
     }
@@ -160,7 +205,7 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
 
     @Override
     public void onDisplayRemoved(int displayId) {
-        sync();
+        onActivityDisplayChanged();
     }
 
     @Override
@@ -176,8 +221,12 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
 
     private void sync() {
         if (!started || activity.isFinishing() || activity.isDestroyed()) return;
-        Display picked = pickDisplay(activity, activityDisplayId(activity));
+        int current = activityDisplayId(activity);
+        // The main SurfaceView already owns the external display. Do not open another
+        // window, including when Android moves the task back after a disconnect.
+        Display picked = mac && current != Display.DEFAULT_DISPLAY ? null : pickDisplay(activity, current);
         if (picked == null) {
+            resetMove();
             dismissPresentation();
             notifyListener(false, false, "");
             return;
@@ -193,15 +242,59 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
             return;
         }
         dismissPresentation();
+        if (mac && supportsIndependent(activity)) {
+            MacDesktop.Config cfg = MacDesktopPrefs.load(activity);
+            boolean independent = MacDesktop.ExternalRoute.allowed(cfg,
+                    activity.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(INDEPENDENT, true));
+            switch (route.decide(current, picked.getDisplayId(), independent, resumed)) {
+                case LOCAL:
+                case WAIT:
+                    return;
+                case MOVE:
+                    handler.removeCallbacks(verifyMove);
+                    if (moveTask(picked.getDisplayId())) {
+                        handler.postDelayed(verifyMove, MOVE_TIMEOUT_MS);
+                        return;
+                    }
+                    route.verified();
+                    break;
+                case PRESENT:
+                    break;
+            }
+        }
         ExternalPresentation next = new ExternalPresentation(activity, picked);
         try {
             next.show();
             presentation = next;
             activeDisplayId = picked.getDisplayId();
             notifyListener(true, true, label);
-        } catch (WindowManager.InvalidDisplayException e) {
+        } catch (WindowManager.InvalidDisplayException | WindowManager.BadTokenException | SecurityException e) {
             dismissPresentation();
             notifyListener(false, false, "");
+        }
+    }
+
+    @android.annotation.TargetApi(29)
+    private boolean moveTask(int displayId) {
+        // Reuse the launcher task and its panel, kernel and input session. Android can
+        // ignore the requested display even when the launch itself succeeds.
+        Intent intent = Intent.makeMainActivity(activity.getComponentName())
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        ActivityManager manager = activity.getSystemService(ActivityManager.class);
+        try {
+            if (manager == null || manager.getLockTaskModeState() != ActivityManager.LOCK_TASK_MODE_NONE
+                    || !manager.isActivityStartAllowedOnDisplay(activity, displayId, intent)) {
+                android.util.Log.i("iDroid", "Cannot move macOS task to display " + displayId);
+                return false;
+            }
+            ActivityOptions options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId);
+            activity.startActivity(intent, options.toBundle());
+            android.util.Log.i("iDroid", "Requested macOS task on display " + displayId);
+            return true;
+        } catch (SecurityException | IllegalArgumentException | IllegalStateException
+                | android.content.ActivityNotFoundException | WindowManager.InvalidDisplayException e) {
+            android.util.Log.w("iDroid", "External task unavailable, using presentation", e);
+            return false;
         }
     }
 
@@ -367,23 +460,11 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
         }
 
         @Override
-        public void surfaceCreated(SurfaceHolder holder) {
-            if (presentation != this) return;
-            Rect f = holder.getSurfaceFrame();
-            int w = f != null ? f.width() : 0;
-            int h = f != null ? f.height() : 0;
-            if (w <= 0 || h <= 0) {
-                DisplayMetrics dm = new DisplayMetrics();
-                getDisplay().getRealMetrics(dm);
-                w = dm.widthPixels;
-                h = dm.heightPixels;
-            }
-            panel.setExternalSurface(surfaceView, w, h);
-        }
+        public void surfaceCreated(SurfaceHolder holder) {}  // surfaceChanged supplies the actual size.
 
         @Override
         public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-            if (presentation != this) return;
+            if (presentation != this || width <= 0 || height <= 0) return;
             panel.setExternalSurface(surfaceView, width, height);
         }
 
