@@ -19,6 +19,7 @@ public final class MacDesktopTest {
 
     public static void main(String[] args) {
         testExternalRoute();
+        testRefreshDemand();
         // Default mode per Android API level
         check(MacDesktop.Mode.defaultModeForApi(26) == MacDesktop.Mode.MIRROR_SDK, "API 26");
         check(MacDesktop.Mode.defaultModeForApi(28) == MacDesktop.Mode.MIRROR_SDK, "API 28");
@@ -372,5 +373,28 @@ public final class MacDesktopTest {
         checkEq(route.decide(0, 8, true, true), MacDesktop.ExternalRoute.Action.MOVE, "reused display ID");
         route.reset();
         checkEq(route.decide(0, 8, true, true), MacDesktop.ExternalRoute.Action.MOVE, "fresh start");
+    }
+
+    private static void testRefreshDemand() {
+        MacDesktop.RefreshDemand d = new MacDesktop.RefreshDemand();
+        d.sample(0, 1);
+        d.sample(1749, 5);
+        check(d.vote(120, false) == 120, "short pause keeps high rate");
+        d.sample(1750, 5);
+        check(d.vote(120, false) == 60, "idle local panel");
+        check(d.vote(120, true) == 120, "external panel owns its rate");
+        check(d.vote(30, false) == 30, "never raise a user cap");
+        d.input(1800);
+        check(d.vote(120, false) == 120, "immediate input wake");
+        d.sample(3550, 5);
+        check(d.idle(), "idle after input");
+        d.sample(3900, 19);
+        check(!d.idle(), "animation wakes panel without input");
+        d.sample(5650, 19);
+        d.sample(6000, 0);
+        check(!d.idle(), "restarted frame counter");
+        d.sample(7750, 0);
+        d.reset();
+        check(!d.idle(), "detach clears idle");
     }
 }
