@@ -253,6 +253,7 @@ bool adopt(const char* from, const std::vector<uint8_t>& bytes) {
 std::string g_host;
 // All clients write to the same log, including those started after the host died.
 std::atomic<uint32_t>* g_refusals = nullptr;
+const gpulink::Activity* g_activity = nullptr;
 // The handshake peer is shared by this boot's clients, including forked children.
 int g_host_pidfd = -1;
 pid_t g_host_pid = -1;
@@ -784,9 +785,20 @@ bool use_host(const char* socket_path) {
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
   rq.op = gpulink::kHello;
+  rq.scalars_in = 1;
+  rq.in[0] = gpulink::Activity::kVersion;
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
-  const bool ok = exchange(fd, rq, nullptr, rp, bytes) && rp.result == 0 && adopt(socket_path, bytes);
+  int stats = -1;
+  const bool ok = exchange(fd, rq, nullptr, rp, bytes, &stats) && rp.result == 0 && adopt(socket_path, bytes);
+  if (stats >= 0) {
+    struct stat st{};
+    if (ok && fstat(stats, &st) == 0 && st.st_size == static_cast<off_t>(sizeof(gpulink::Activity))) {
+      void* at = mmap(nullptr, sizeof(gpulink::Activity), PROT_READ, MAP_SHARED, stats, 0);
+      if (at != MAP_FAILED) g_activity = static_cast<const gpulink::Activity*>(at);
+    }
+    ::close(stats);
+  }
   ucred peer{};
   socklen_t len = sizeof peer;
   if (ok && getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 && peer.pid > 0) {
@@ -811,6 +823,10 @@ bool use_host(const char* socket_path) {
   }
   return ok;
 }
+
+uint64_t utilization(uint64_t now_ns) { return g_activity ? g_activity->percent(now_ns) : 0; }
+uint64_t task_gpu_ns(int host_pid) { return g_activity ? g_activity->task_ns(host_pid) : 0; }
+const gpulink::Activity* activity() { return g_activity; }
 
 bool present() { return g_present; }
 bool pci_ids(uint32_t* vendor_id, uint32_t* device_id) {

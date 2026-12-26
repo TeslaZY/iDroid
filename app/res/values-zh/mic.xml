@@ -1,8 +1,14 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="mic_input">麦克风</string>
+    <string name="mic_source">麦克风来源</string>
+    <string name="mic_system">Android 默认输入</string>
+    <string name="mic_auto">自动切换 · 优先蓝牙耳机，不可用时使用内置麦克风</string>
+    <string name="mic_headset">仅蓝牙耳机 · 不可用时静音</string>
     <string name="mic_disabled">已关闭 · 下次启动 iOS 时不会显示麦克风。</string>
     <string name="mic_enabled">已开启 · 下次启动 iOS 后，仅在 iDroid 窗口获得焦点时可用。</string>
+    <string name="mic_mac_disabled">已关闭 · 下次启动 macOS 时不会显示麦克风。</string>
+    <string name="mic_mac_enabled">已开启 · 下次启动 macOS 后可在前台开始录音。弹窗出现时，窗口仍可见则已有录音最多继续 12 秒。锁屏或切到后台会停录。</string>
     <string name="mic_denied">请在 Android 设置中允许 iDroid 使用麦克风，然后返回这里打开麦克风开关。</string>
     <string name="mic_revoked">已开启，缺少录音权限。点按关闭。</string>
 </resources>

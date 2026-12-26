@@ -71,6 +71,7 @@ struct Api {
   int (*CVPixelBufferUnlockBaseAddress)(Ref, Size);
   Ref (*CVPixelBufferGetIOSurface)(Ref);
   unsigned (*IOSurfaceGetID)(Ref);
+  ColorAttachments color;
   // Darwin arm64 passes the variadic ioctl argument on the stack. Place
   // it there as well as in x2 for the non-variadic syscall entry point.
   int (*ioctl)(int, Size, Ref, Ref, Ref, Ref, Ref, Ref, Ref);
@@ -123,6 +124,7 @@ struct Api {
       CVPixelBufferGetIOSurface = symbol<decltype(CVPixelBufferGetIOSurface)>("CVPixelBufferGetIOSurface");
       IOSurfaceGetID = symbol<decltype(IOSurfaceGetID)>("IOSurfaceGetID");
       ioctl = symbol<decltype(ioctl)>("ioctl");
+      color.load([](const char* name) { return symbol<void*>(name); });
     }
 #undef RESOLVE
     return true;
@@ -401,6 +403,7 @@ struct Video {
       else
         rc = readImage(buffer);
     }
+    if (active.mac && buffer && !rc) api.color.copy(format, buffer);
     int sent = api.VTDecoderSessionEmitDecodedFrame(session, p.frame, rc, buffer && !rc ? 0u : kDropped,
                                                     rc ? nullptr : buffer);
     if (buffer) api.CFRelease(buffer);

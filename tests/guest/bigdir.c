@@ -52,10 +52,30 @@ static int volume_root(void) {
   return ok;
 }
 
+static int renamed_path(const char* parent) {
+  char old[1024], current[1024], resolved[1024], expected[1024];
+  snprintf(old, sizeof old, "%s/before", parent);
+  snprintf(current, sizeof current, "%s/after", parent);
+  int fd = open(old, O_CREAT | O_EXCL | O_WRONLY, 0600);
+  if (fd < 0) return 0;
+  close(fd);
+
+  struct attrlist al = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_FSID | ATTR_CMN_FILEID};
+  struct __attribute__((packed)) { uint32_t len; fsid_t fsid; uint64_t ino; } r;
+  if (getattrlist(old, &al, &r, sizeof r, 0) || rename(old, current)) return 0;
+  fd = open(old, O_CREAT | O_EXCL | O_WRONLY, 0600);
+  if (fd < 0) return 0;
+  close(fd);
+
+  fsid_t fs = r.fsid;
+  return fsgetpath(resolved, sizeof resolved, &fs, r.ino) > 0 &&
+         realpath(current, expected) && !strcmp(resolved, expected);
+}
+
 // Resolving one missing bookmark component must not forget the others.
 // Put the target beyond the fallback walk's depth, so only the path learned
 // from getattrlist can answer. The wide directory exercises cache pressure.
-static int bookmark(const char* dir) {
+static int bookmark(const char* dir, int* renamed) {
   char path[256], out[1024];
   snprintf(path, sizeof path, "%s/deep", dir);
   for (int i = 0; i < 10; ++i) {
@@ -81,6 +101,9 @@ static int bookmark(const char* dir) {
     struct stat st;
     if (fsgetpath(out, sizeof out, &fs, r.ino) < 0 || stat(out, &st) || st.st_ino != r.ino) return 0;
   }
+  // The leaf is beyond the ordinary fallback walk. The old name has
+  // been reused, so the cached parent is needed to find the original inode.
+  *renamed = renamed_path(path);
   return 1;
 }
 
@@ -189,13 +212,16 @@ int main(void) {
     if (e->fts_info == FTS_F || e->fts_info == FTS_D) ++walked;
   fts_close(f);
   printf("fts: %d of %d\n", walked, kFiles + 1);
-  int kept = bookmark(dir);
+  int recovered_path = 0;
+  int kept = bookmark(dir, &recovered_path);
   printf("bookmark after miss: %s\n", kept ? "found" : "lost");
+  printf("path by id after rename: %s\n", recovered_path ? "found" : "lost");
   int renamed = renamed_hint(dir);
   printf("open by id after rename: %s\n", renamed ? "found" : "lost");
   int rr = removefile(dir, NULL, REMOVEFILE_RECURSIVE);
   printf("removefile: %d, directory %s\n", rr, access(dir, F_OK) == 0 ? "still there" : "gone");
-  printf(root && total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept && renamed && rr == 0
+  printf(root && total == kFiles && once == kFiles && !bad && walked == kFiles + 1 && kept &&
+             recovered_path && renamed && rr == 0
              ? "done\n" : "FAILED\n");
   return 0;
 }
