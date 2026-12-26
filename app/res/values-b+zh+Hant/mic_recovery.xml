@@ -1,0 +1,8 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="mic_recovery_title">需要麥克風權限</string>
+    <string name="mic_recovery_body">iDroid 的麥克風已開啟，但 Android 錄音權限已失效。若要在這次啟動時使用麥克風，請前往系統設定，在「權限」中允許使用麥克風。</string>
+    <string name="mic_recovery_settings">開啟設定</string>
+    <string name="mic_recovery_disable">關閉麥克風</string>
+    <string name="mic_recovery_skip">這次略過</string>
+</resources>

@@ -115,6 +115,12 @@ final class Kernel {
         return true;
     }
 
+    // Called on the boot thread after needsSetup, under the same lock as boot().
+    static synchronized boolean coldStart(Context c) {
+        return !shuttingDown && hasFirmware(c) && (process == null || !process.isAlive())
+                && !runsWithoutHandle(c);
+    }
+
     static synchronized State safeBoot(Context c) throws IOException {
         if (shuttingDown) return State.FAILED;
         if (Device.current(c) != Device.PHONE || !hasFirmware(c) || Setup.needed(c))
