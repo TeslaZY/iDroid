@@ -93,3 +93,7 @@ Runtime-support-disjoint-image-and-buffer-memory-typ.patch
 Runtime-retire-surplus-image-blocks-after-racing-pla.patch
 Runtime-bind-the-zero-source-to-a-compatible-host-vi.patch
 Runtime-tests-identify-reused-image-only-placements-.patch
+Runtime-preserve-loaded-BGRA-tiles-on-the-verified-M.patch
+Runtime-preserve-BGRA-tiles-in-cached-surface-views.patch
+Runtime-draw-full-BGRA-surface-snapshots-on-Mali-r56.patch
+Runtime-preserve-clipped-BGRA-loads-inside-private-t.patch
