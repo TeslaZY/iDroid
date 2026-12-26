@@ -102,6 +102,9 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 				return err
 			}
 		}
+		if err := disableTVEnhanceDialogue(root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot disable TV EnhanceDialogue DSP: %v\n", err)
+		}
 	} else if !isWatch(root) {
 		seedScreenRecording(root)
 	}
@@ -114,15 +117,16 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 	if err := os.MkdirAll(managed, 0o755); err != nil {
 		return err
 	}
+	disableHomeDoublePress := !isWatch(root) && !isTV(root)
 	if islandFill == "keep" {
 		if _, err := os.Lstat(filepath.Join(root, springBoardManagedRelPath)); !os.IsNotExist(err) {
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "fwprep: cannot stat SpringBoard managed preferences: %v\n", err)
 			}
-		} else if err := syncSpringBoardManagedPrefs(root, true, lockscreen, boolPtr(false)); err != nil {
+		} else if err := syncSpringBoardManagedPrefs(root, true, lockscreen, boolPtr(false), disableHomeDoublePress); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot update SpringBoard managed preferences: %v\n", err)
 		}
-	} else if err := syncSpringBoardManagedPrefs(root, true, lockscreen, boolPtr(islandFill == "yes" && !isWatch(root))); err != nil {
+	} else if err := syncSpringBoardManagedPrefs(root, true, lockscreen, boolPtr(islandFill == "yes" && !isWatch(root)), disableHomeDoublePress); err != nil {
 		fmt.Fprintf(os.Stderr, "fwprep: cannot update SpringBoard managed preferences: %v\n", err)
 	}
 	if err := seedManagedGlobalPrefs(root, isWatch(root)); err != nil {
@@ -719,6 +723,7 @@ func clearSetAside(root string) {
 const (
 	springBoardManagedRelPath = "private/var/Managed Preferences/mobile/com.apple.springboard.plist"
 	islandFillKey             = "SBAlwaysRenderSystemApertureFillOnGPU"
+	disableHomeDoublePressKey = "SBDisableHomeButtonDoublePress"
 )
 
 var guestMetaXattrs = [...]string{"user.idroid.mode", "user.idroid.owner"}
@@ -741,7 +746,7 @@ func readGuestMetaXattrs(fd int) map[string][]byte {
 
 // syncSpringBoardIslandFill updates SBAlwaysRenderSystemApertureFillOnGPU for `fwprep job`.
 func syncSpringBoardIslandFill(root string, fill bool) error {
-	return syncSpringBoardManagedPrefs(root, false, false, &fill)
+	return syncSpringBoardManagedPrefs(root, false, false, &fill, false)
 }
 
 func boolPtr(b bool) *bool { return &b }
@@ -752,10 +757,13 @@ func boolPtr(b bool) *bool { return &b }
 // SBDontLockEver tracks !lockscreen and we retire the legacy plain clock override.
 // Island-only jobs recover SBDontLockEver for missing, empty or fill-only files left
 // by an earlier build so existing app roots do not stay on the Lock Screen.
+// When disableHomeDoublePress is true, SBDisableHomeButtonDoublePress is enabled so
+// SpringBoard triggers single Home presses immediately instead of waiting 300 ms for a
+// second press.
 // Corrupt, symlinked, or non-dictionary files are left untouched and reported.
 // A nil fill leaves the Dynamic Island key as it is, so changing only the
 // lock-screen preference does not clear it.
-func syncSpringBoardManagedPrefs(root string, setLockscreen, lockscreen bool, fill *bool) error {
+func syncSpringBoardManagedPrefs(root string, setLockscreen, lockscreen bool, fill *bool, disableHomeDoublePress bool) error {
 	path := filepath.Join(root, springBoardManagedRelPath)
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -763,11 +771,18 @@ func syncSpringBoardManagedPrefs(root string, setLockscreen, lockscreen bool, fi
 			return err
 		}
 		doc := map[string]any{}
-		if !setLockscreen || !lockscreen {
+		if setLockscreen {
+			if !lockscreen {
+				doc["SBDontLockEver"] = true
+			}
+		} else if fill != nil {
 			doc["SBDontLockEver"] = true
 		}
 		if fill != nil && *fill {
 			doc[islandFillKey] = true
+		}
+		if disableHomeDoublePress {
+			doc[disableHomeDoublePressKey] = true
 		}
 		if len(doc) == 0 {
 			return nil
@@ -830,7 +845,7 @@ func syncSpringBoardManagedPrefs(root string, setLockscreen, lockscreen bool, fi
 			doc["SBDontLockEver"] = true
 			changed = true
 		}
-	} else if len(doc) == 0 || (len(doc) == 1 && hasFill) {
+	} else if fill != nil && (len(doc) == 0 || (len(doc) == 1 && hasFill)) {
 		// Earlier builds overwrote this plist with only SBAlwaysRenderSystemApertureFillOnGPU.
 		doc["SBDontLockEver"] = true
 		changed = true
@@ -843,6 +858,12 @@ func syncSpringBoardManagedPrefs(root string, setLockscreen, lockscreen bool, fi
 	} else if fill != nil && hasFill {
 		delete(doc, islandFillKey)
 		changed = true
+	}
+	if disableHomeDoublePress {
+		if v, ok := doc[disableHomeDoublePressKey].(bool); !ok || !v {
+			doc[disableHomeDoublePressKey] = true
+			changed = true
+		}
 	}
 	if !changed {
 		return nil
@@ -1012,4 +1033,64 @@ func seedWatchRestore(root string) error {
 		return err
 	}
 	return writeFileAtomic(path, b)
+}
+
+const tvAudioTuningsDir = "Library/Audio/Tunings"
+
+// disableTVEnhanceDialogue removes board EnhanceDialogue DSP graphs on tvOS.
+// On AppleTV14,1 (J255), VirtualAudio loads J255/EnhanceDialogue/enhance_dialogue.dspg
+// (SoundIsolation -> vi-nnet-high-quality-voice.mil via BNNS) onto the real-time HDMI
+// IO thread at playback start even when Enhance Dialogue is off. Without Apple's AMX
+// coprocessor, BNNS CPU fallback takes ~18-27 ms per 21.3 ms IO cycle, causing ~20
+// consecutive CoreAudio IO overloads and audible popping for the first ~2.3 s until
+// AudioDSP auto-bypasses the graph. Without the graph directory, VirtualAudio skips
+// the EnhanceDialogue chain cleanly.
+func disableTVEnhanceDialogue(root string) error {
+	if !isTV(root) {
+		return nil
+	}
+	guest, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer guest.Close()
+	info, err := guest.Lstat(tvAudioTuningsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	dir, err := guest.Open(tvAudioTuningsDir)
+	if err != nil {
+		return err
+	}
+	entries, err := dir.ReadDir(-1)
+	dir.Close()
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		target := filepath.Join(tvAudioTuningsDir, entry.Name(), "EnhanceDialogue")
+		ti, err := guest.Lstat(target)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if ti.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("unexpected symlink at %s", target)
+		}
+		if err := guest.RemoveAll(target); err != nil {
+			return err
+		}
+	}
+	return nil
 }

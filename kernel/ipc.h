@@ -80,6 +80,14 @@ int exception_ports_swap(ExcTarget target, uint64_t target_id, int32_t expected_
                          uint32_t new_port_name, int32_t behavior, int32_t flavor,
                          ExceptionPorts* out);
 
+// Per-thread adopted Mach voucher (bsdthread_ctl SET_SELF, workqueue return,
+// thread_{get,set}_mach_voucher, and persona GET/INFO).
+int thread_set_voucher_by_key(uint64_t thread_key, uint32_t voucher_name);
+bool thread_voucher_persona_by_key(uint64_t thread_key, uint32_t* out_persona);
+int thread_get_voucher(uint32_t thread_name, uint32_t* out_voucher_name);
+int thread_set_voucher(uint64_t thread_key, uint32_t voucher_name, uint32_t disposition,
+                       bool allow_target);
+
 uint32_t semaphore_create(int32_t value);
 uint64_t semaphore_destroy(uint32_t name);
 uint64_t semaphore_signal(uint32_t name, bool all);

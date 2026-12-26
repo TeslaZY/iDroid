@@ -1425,6 +1425,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     if (!slide) { close(fd); return 12; }
     dyld_tramp = slide + aligned_total;
   }
+  uint64_t prefetched_ro = 0;
+  constexpr uint64_t kMaxPrefetchRo = 16ull << 20;
   for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
     uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
     if (!size) { close(fd); return 8; }
@@ -1461,6 +1463,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
                          MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(base + fileoff));
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
+          const bool seq_scan = (initprot & 4) && filetype == 2 && mapped >= 64 * 1024;
+          if (seq_scan) (void)madvise(r, mapped, MADV_SEQUENTIAL);
           if (initprot & 4) {
             auto* w = reinterpret_cast<uint32_t*>(vmaddr);
             const std::vector<uint32_t>* candidates = nullptr;
@@ -1508,6 +1512,17 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
             }
           }
           mprotect(r, mapped, prot);
+          if (seq_scan) (void)madvise(r, mapped, MADV_NORMAL);
+          if (filetype == 2 && !(initprot & 4) && !(initprot & 2) && (initprot & 1) &&
+              prefetched_ro < kMaxPrefetchRo) {
+            const uint64_t take = std::min(mapped, kMaxPrefetchRo - prefetched_ro);
+            constexpr uint64_t kWillneedChunk = 1ull << 20;
+            for (uint64_t off_p = 0; off_p < take; off_p += kWillneedChunk) {
+              const uint64_t chunk = std::min(kWillneedChunk, take - off_p);
+              (void)madvise(reinterpret_cast<uint8_t*>(r) + off_p, chunk, MADV_WILLNEED);
+            }
+            prefetched_ro += take;
+          }
           if (fileoff == 0) mh = vmaddr;
         }
         if (vmsize > mapped) {

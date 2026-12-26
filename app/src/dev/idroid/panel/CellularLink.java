@@ -41,7 +41,6 @@ final class CellularLink {
     private static final String KEY = "cellular-status";  // the "panel" preferences' key
     private static final int SIMS = 2;
     private static final long SETTLE_MS = 200;
-    private static final int STATUS_NONE = 0, STATUS_NO_SERVICE = 2, STATUS_CONNECTED = 5;
 
     private static CellularLink running;
 
@@ -119,10 +118,9 @@ final class CellularLink {
         }
 
         int status() {
-            // The service state is about calls: a SIM card for data only has none, but a network.
-            if (service.getState() == ServiceState.STATE_IN_SERVICE || type != 0) return STATUS_CONNECTED;
-            // Airplane mode, or this SIM card's radio is off.
-            return service.getState() == ServiceState.STATE_POWER_OFF ? STATUS_NONE : STATUS_NO_SERVICE;
+            int state = service.getState();
+            return CellularMapping.status(state == ServiceState.STATE_POWER_OFF,
+                    state == ServiceState.STATE_IN_SERVICE, type);
         }
     }
 
@@ -276,7 +274,7 @@ final class CellularLink {
         for (Sim sim : sims) {
             if (sim.service == null) return;  // not all known yet
             int status = sim.status();
-            if (status == STATUS_NONE) continue;
+            if (status == CellularMapping.STATUS_NONE) continue;
             b.put((byte) status).put((byte) sim.bars).put((byte) (sim.id == data ? sim.type : 0));
             b.put(CellularMapping.carrier(sim.carrier));
         }
