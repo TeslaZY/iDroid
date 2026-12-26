@@ -798,6 +798,14 @@ int copy_file_link(const char* src, const char* dst, bool allow_symlink, bool si
   return 0;
 }
 
+bool same_cache_blob_alias(const char* name, const char* body, const char* backing) {
+  const size_t prefix = static_cast<size_t>(backing - body);
+  if (strncmp(body, name, prefix) != 0) return false;
+  const char* tail = name + prefix;
+  if (strncmp(tail, "/Blobs/", 7) == 0) return strchr(tail + 7, '/') == nullptr;
+  return strncmp(tail, "/Records/", 9) == 0 && std::string_view(tail).ends_with("-blob");
+}
+
 }  // namespace
 
 int link_fallback(const char* src, const char* dst, int error) {
@@ -847,7 +855,7 @@ bool blob_alias(const char* name, char* body) {
   if (len < 0 || static_cast<size_t>(len) >= kMax) return false;
   // The body is in the same cache's Blobs/.idroid, named by its inode, and counts its links.
   const char* backing = strstr(body, "/Blobs/.idroid/");
-  if (!backing || strncmp(body, name, backing - body)) return false;
+  if (!backing || !same_cache_blob_alias(name, body, backing)) return false;
   const char* inode = backing + strlen("/Blobs/.idroid/");
   if (!*inode || strspn(inode, "0123456789") != strlen(inode)) return false;
   struct stat st;
@@ -864,7 +872,7 @@ int unlink_file(const char* name) {
   char body[kMax];
   if (resolve(name + g_root_len, true, body) || !strcmp(body, name)) return unlink(name);
   const char* backing = strstr(body, "/Blobs/.idroid/");
-  if (!backing || strncmp(body, name, backing - body)) return unlink(name);
+  if (!backing || !same_cache_blob_alias(name, body, backing)) return unlink(name);
   int fd = open(body, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0) return errno == ENOENT ? unlink(name) : -1;
   uint32_t links;

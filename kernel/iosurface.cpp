@@ -1674,6 +1674,17 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       memcpy(&id, struct_in.data() + 0x98, 4);
       return change_bulk_attachments(id, reinterpret_cast<const uint8_t*>(struct_in.data()), have, changed);
     }
+    // IOSurfaceClientQueryTransactionList on iOS 24B156.
+    // The five scalars name a surface, a record buffer, its capacity and two
+    // query parameters. No producer queues IOSurface transactions here. Like
+    // XNU for an idle surface, leave the buffer untouched and return three zeros.
+    case 58: {
+      if (in.size() != 5 || out.size() != 3 || !struct_in.empty()) return kIOReturnBadArgument;
+      Local l;
+      if (!local(static_cast<uint32_t>(in[0]), &l)) return kIOReturnBadArgument;
+      std::fill(out.begin(), out.end(), 0);
+      return 0;
+    }
     // Properties and bookkeeping the kernel only stores: purgeable state, ownership,
     // timestamps, accelerator binding, notifications.
     case 5: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:

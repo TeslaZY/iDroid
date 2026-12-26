@@ -40,6 +40,7 @@
 #include "bluetooth_audio.h"
 #include "commpage.h"
 #include "darwin.h"
+#include "fsevents.h"
 #include "gen/trap_names.inc"
 #include "identity.h"
 #include "kevent.h"
@@ -2156,6 +2157,7 @@ int control_to_host(int sock, uint64_t addr, uint32_t len, std::vector<uint8_t>&
         memcpy(&fd, cdata + 4 * i, 4);
         if (is_open_receiver(fd)) return d::EBADF_;
         if (torch::is_writable_fd(fd)) return d::EPERM_;
+        kevent::prepare_poll_fd(fd);
         fds.push_back(fd);
       }
     } else if (local_dgram(sock)) {
@@ -2297,6 +2299,7 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
         set_inert_ctl(fds[i], false);
         set_local_dgram(fds[i], local_dgram_probe(fds[i]));
         meta_install_fresh(fds[i], false);
+        fsevents::fd_received(fds[i]);
         if (received_fds) received_fds->push_back(fds[i]);
       }
       at = std::min(room, darwin_cmsg_align(clen) + at);

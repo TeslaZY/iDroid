@@ -142,7 +142,7 @@ uint64_t absolute_time() {
 }  // namespace commpage
 
 static constexpr uint32_t kSwapSurfBase = 100;
-static constexpr size_t kSwapSurfCount = 32;
+static constexpr size_t kSwapSurfCount = 128;
 static constexpr uint32_t kInvalidLayoutSurf = kSwapSurfBase + kSwapSurfCount - 1;
 static std::atomic<int> g_swap_surf_holds[kSwapSurfCount];
 static std::mutex g_swap_test_lock;
@@ -154,6 +154,8 @@ static std::vector<std::pair<uint64_t, uint64_t>> g_swap_signaled;
 static uint32_t g_swap_block_on_surface = 0;
 static bool g_swap_blocked = false;
 static bool g_swap_release = false;
+static bool (*g_swap_wait_hook)(uint64_t name, uint64_t value, uint32_t timeout_ms) = nullptr;
+static bool (*g_present_surface_hook)(uint32_t surface, bool* copied) = nullptr;
 
 namespace gpu {
 bool available = false, excluded = false, hosted = false;
@@ -197,7 +199,10 @@ int32_t event_method(uint64_t name, uint32_t, std::span<const uint64_t> in, std:
   out[1] = in[2];
   return 0;
 }
-bool event_wait(uint64_t, uint64_t, uint32_t) { return true; }
+bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms) {
+  if (g_swap_wait_hook) return g_swap_wait_hook(name, value, timeout_ms);
+  return true;
+}
 void event_signal(uint64_t name, uint64_t value) {
   if (!g_swap_track_presents) return;
   {
@@ -210,7 +215,10 @@ gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_
                                  uint32_t, uint64_t) {
   return gpulink::SwapResult::Separate;
 }
-bool present_surface(uint32_t, bool*, uint64_t, uint64_t, uint32_t, uint64_t) { return false; }
+bool present_surface(uint32_t surface, bool* copied, uint64_t, uint64_t, uint32_t, uint64_t) {
+  if (g_present_surface_hook) return g_present_surface_hook(surface, copied);
+  return false;
+}
 // The swaps shown, then a host with no display: the thread that carries them ends.
 int shown(int*, Shown* out, int max, uint32_t, unsigned) {
   if (shown_swaps.empty()) return -2;
@@ -266,7 +274,12 @@ bool sensor_interval_of(Sensor s, uint32_t* out_us) {
   if (out_us) *out_us = g_sensor_rates[idx];
   return true;
 }
-void set_scanout(bool (*)(Picture*), void (*)()) {}
+static bool (*g_front_lock)(Picture*) = nullptr;
+static void (*g_front_unlock)() = nullptr;
+void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
+  g_front_lock = lock;
+  g_front_unlock = unlock;
+}
 static void (*g_changed_hook)() = nullptr;
 void changed(bool) {
   ++g_changed_calls;
@@ -3573,12 +3586,17 @@ int main() {
           g_swap_test_cv.wait(lock, [] { return g_swap_release; });
         }
       };
-      auto sendFrame = [&](uint32_t swap_id, uint32_t surf_id, uint32_t signal_port = 0, uint64_t signal_val = 1) {
+      auto sendFrame = [&](uint32_t swap_id, uint32_t surf_id, uint32_t signal_port = 0, uint64_t signal_val = 1,
+                           uint32_t wait_port = 0, uint64_t wait_val = 0) {
         std::string inband(0x2d0, '\0');
         const uint32_t ids[5] = {swap_id, surf_id, 0, 0, 0};
         const uint32_t mask = 1;
         memcpy(&inband[0x98], ids, sizeof ids);
         memcpy(&inband[0x14c], &mask, sizeof mask);
+        if (wait_port) {
+          memcpy(&inband[0x2a8], &wait_port, sizeof wait_port);
+          memcpy(&inband[0x50], &wait_val, sizeof wait_val);
+        }
         if (signal_port) {
           memcpy(&inband[0x2bc], &signal_port, sizeof signal_port);
           memcpy(&inband[0x78], &signal_val, sizeof signal_val);
@@ -3731,6 +3749,281 @@ int main() {
       {
         std::lock_guard<std::mutex> lock(g_swap_test_lock);
         check_child("presented exact non-superseded sequence", g_swap_presented == want);
+      }
+
+      // G: Burst of evented swaps queued behind a blocked swap fast-retires superseded
+      // frames: releases their signals immediately without presenting them, then presents
+      // only the latest evented frame.
+      {
+        arm_block(128);
+        check_child("enqueue blocker swap 128", sendFrame(128, 128) == 0);
+        check_child("show_swaps blocked on surface 128", wait_blocked());
+        size_t presented_before = 0;
+        {
+          std::lock_guard<std::mutex> lock(g_swap_test_lock);
+          presented_before = g_swap_presented.size();
+        }
+        for (uint32_t i = 0; i < 5; ++i) {
+          check_child("enqueue evented burst swap",
+                      sendFrame(129 + i, 129 + i, 0x3003, 101 + i) == 0);
+        }
+        unblock();
+        check_child("latest evented swap 133 presented after burst", wait_front(133));
+        {
+          std::unique_lock<std::mutex> lock(g_swap_test_lock);
+          const bool got_all_superseded = g_swap_test_cv.wait_for(
+              lock, std::chrono::seconds(2), [] {
+                for (uint64_t v = 101; v <= 104; ++v) {
+                  bool found = false;
+                  for (const auto& s : g_swap_signaled)
+                    if (s.first == 3 && s.second == v) { found = true; break; }
+                  if (!found) return false;
+                }
+                return true;
+              });
+          check_child("superseded evented swaps 129..132 released signals immediately",
+                      got_all_superseded);
+          const std::vector<uint32_t> after(g_swap_presented.begin() + presented_before,
+                                            g_swap_presented.end());
+          const std::vector<uint32_t> want_after = {133};
+          check_child("superseded evented swaps 129..132 skipped present()",
+                      after == want_after);
+        }
+        bool holds_ok = holds_of(133) == 1;
+        for (uint32_t s = 129; s <= 132; ++s)
+          if (holds_of(s) != 0) holds_ok = false;
+        check_child("superseded evented swaps hold 0 and latest swap 133 holds 1", holds_ok);
+      }
+
+      // I: Circular release dependency — when uncopied frame A still holds signal (5, 200)
+      // in `shown`, superseded evented frame B MUST release A's signal BEFORE waiting on
+      // B's producer wait event (6, 201), avoiding a 1-second deadlock.
+      {
+        static std::atomic<bool> g_case_i_front_retired{false};
+        static std::atomic<bool> g_case_i_hook_saw_release{false};
+        g_case_i_front_retired.store(false);
+        g_case_i_hook_saw_release.store(false);
+        g_swap_wait_hook = [](uint64_t name, uint64_t value, uint32_t timeout_ms) -> bool {
+          if (name == 6 && value == 201) {
+            std::unique_lock<std::mutex> lock(g_swap_test_lock);
+            const bool released = g_swap_test_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [] {
+              for (const auto& s : g_swap_signaled)
+                if (s.first == 5 && s.second == 200) return true;
+              return false;
+            });
+            g_case_i_hook_saw_release.store(released);
+            lock.unlock();
+            if (released && hostlink::g_front_lock) {
+              hostlink::Picture pic{};
+              const bool acquired = hostlink::g_front_lock(&pic);
+              if (acquired && hostlink::g_front_unlock) hostlink::g_front_unlock();
+              g_case_i_front_retired.store(!acquired);
+            }
+            return released;
+          }
+          return true;
+        };
+        static std::atomic<int> g_case_i_changed_before_c{0};
+        static std::atomic<int> g_case_i_changed_at_c{0};
+        static std::atomic<bool> g_case_i_c_readable{false};
+        g_case_i_changed_at_c.store(0);
+        g_case_i_c_readable.store(false);
+        g_present_surface_hook = [](uint32_t surface, bool*) -> bool {
+          if (surface == 136) {
+            g_case_i_changed_at_c.store(g_changed_calls);
+            if (hostlink::g_front_lock) {
+              hostlink::Picture pic{};
+              const bool ok = hostlink::g_front_lock(&pic);
+              if (ok && hostlink::g_front_unlock) hostlink::g_front_unlock();
+              g_case_i_c_readable.store(ok);
+            }
+          }
+          return false;
+        };
+        // Present A (134) so its signal (5, 200) sits in `shown` (present returns copied=false).
+        arm_block(134);
+        check_child("enqueue evented frame A (134)", sendFrame(134, 134, 0x3005, 200) == 0);
+        check_child("show_swaps blocked on frame A (134)", wait_blocked());
+        // Enqueue B (135, waits on (6, 201) which depends on A's release (5, 200)) and C (136).
+        check_child("enqueue dependent evented swap B (135)",
+                    sendFrame(135, 135, 0x3005, 201, 0x3006, 201) == 0);
+        check_child("enqueue valid successor evented swap C (136)",
+                    sendFrame(136, 136, 0x3005, 202) == 0);
+        g_case_i_changed_before_c.store(g_changed_calls);
+        const auto t0 = std::chrono::steady_clock::now();
+        unblock();
+        check_child("successor swap C (136) presented after releasing A", wait_front(136));
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0).count();
+        check_child("circular release broke promptly (< 500 ms)", elapsed_ms < 500);
+        check_child("case I hook observed A release before B wait returned",
+                    g_case_i_hook_saw_release.load());
+        check_child("panel reader cannot acquire released front A while B waits",
+                    g_case_i_front_retired.load());
+        check_child("missed scan re-notified panel link before C's hidden present wait",
+                    g_case_i_changed_at_c.load() > g_case_i_changed_before_c.load());
+        check_child("replacement front C is readable when missed-scan notification fires",
+                    g_case_i_c_readable.load());
+        g_swap_wait_hook = nullptr;
+        g_present_surface_hook = nullptr;
+      }
+
+      // J1: Missing-surface evented successor directly after a valid evented frame
+      // must NOT displace it.
+      {
+        arm_block(137);
+        check_child("enqueue blocker swap 137", sendFrame(137, 137) == 0);
+        check_child("show_swaps blocked on surface 137", wait_blocked());
+        size_t presented_before = 0;
+        {
+          std::lock_guard<std::mutex> lock(g_swap_test_lock);
+          presented_before = g_swap_presented.size();
+        }
+        check_child("enqueue valid evented swap V1 (138)", sendFrame(138, 138, 0x3007, 300) == 0);
+        check_child("enqueue missing-surface evented swap (139)", sendFrame(139, 999, 0x3007, 301) == 0);
+        unblock();
+        std::unique_lock<std::mutex> lock(g_swap_test_lock);
+        const bool v_presented = g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+          for (size_t i = presented_before; i < g_swap_presented.size(); ++i)
+            if (g_swap_presented[i] == 138) return true;
+          return false;
+        });
+        check_child("valid evented swap V1 (138) was NOT displaced by missing successor", v_presented);
+        const bool v_signaled = g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [] {
+          for (const auto& s : g_swap_signaled)
+            if (s.first == 7 && s.second == 300) return true;
+          return false;
+        });
+        check_child("valid evented swap V1 (138) signal released", v_signaled);
+      }
+
+      // J2: Invalid-layout evented successor directly after a valid evented frame
+      // must NOT displace it.
+      {
+        arm_block(140);
+        check_child("enqueue blocker swap 140", sendFrame(140, 140) == 0);
+        check_child("show_swaps blocked on surface 140", wait_blocked());
+        size_t presented_before = 0;
+        {
+          std::lock_guard<std::mutex> lock(g_swap_test_lock);
+          presented_before = g_swap_presented.size();
+        }
+        check_child("enqueue valid evented swap V2 (141)", sendFrame(141, 141, 0x3007, 310) == 0);
+        check_child("enqueue invalid-layout evented swap (142)",
+                    sendFrame(142, kInvalidLayoutSurf, 0x3007, 311) == 0);
+        unblock();
+        std::unique_lock<std::mutex> lock(g_swap_test_lock);
+        const bool v_presented = g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+          for (size_t i = presented_before; i < g_swap_presented.size(); ++i)
+            if (g_swap_presented[i] == 141) return true;
+          return false;
+        });
+        check_child("valid evented swap V2 (141) was NOT displaced by invalid-layout successor",
+                    v_presented);
+        const bool v_signaled = g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [] {
+          for (const auto& s : g_swap_signaled)
+            if (s.first == 7 && s.second == 310) return true;
+          return false;
+        });
+        check_child("valid evented swap V2 (141) signal released", v_signaled);
+      }
+
+      // K1: Sustained hidden burst throughput — within kHiddenRetryIntervalMs (100 ms),
+      // ALL superseded evented swaps drain without calling present() (not capped at 4 skips /
+      // 50 FPS), keeping queue depth bounded at 60/120+ FPS.
+      {
+        arm_block(143);
+        check_child("enqueue blocker swap 143", sendFrame(143, 143) == 0);
+        check_child("show_swaps blocked on surface 143", wait_blocked());
+        size_t presented_before = 0;
+        {
+          std::lock_guard<std::mutex> lock(g_swap_test_lock);
+          presented_before = g_swap_presented.size();
+        }
+        for (uint32_t i = 0; i < 20; ++i) {
+          check_child("enqueue hidden burst swap",
+                      sendFrame(144 + i, 144 + i, 0x3008, 400 + i) == 0);
+        }
+        unblock();
+        check_child("latest hidden burst swap 163 presented", wait_front(163));
+        {
+          std::unique_lock<std::mutex> lock(g_swap_test_lock);
+          const bool got_all = g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [] {
+            for (uint64_t v = 400; v <= 418; ++v) {
+              bool found = false;
+              for (const auto& s : g_swap_signaled)
+                if (s.first == 8 && s.second == v) { found = true; break; }
+              if (!found) return false;
+            }
+            return true;
+          });
+          check_child("all 19 superseded hidden burst swaps released signals", got_all);
+          const std::vector<uint32_t> after(g_swap_presented.begin() + presented_before,
+                                            g_swap_presented.end());
+          const std::vector<uint32_t> want_after = {163};
+          check_child("hidden burst skipped all 19 superseded swaps in one pass",
+                      after == want_after);
+        }
+        bool holds_ok = holds_of(163) == 1;
+        for (uint32_t s = 144; s <= 162; ++s)
+          if (holds_of(s) != 0) holds_ok = false;
+        check_child("hidden burst released holds for 144..162 and kept 163", holds_ok);
+      }
+
+      // K2: Time-based host retry — under continuous slow evented traffic where producer
+      // waits keep the queue non-empty past kHiddenRetryIntervalMs (100 ms), show_swaps
+      // MUST call present() again before the queue drains and stay on the host once resumed.
+      {
+        static std::vector<uint32_t> g_case_k_host_presents;
+        g_case_k_host_presents.clear();
+        arm_block(164);
+        check_child("enqueue blocker swap 164", sendFrame(164, 164) == 0);
+        check_child("show_swaps blocked on surface 164", wait_blocked());
+        g_swap_wait_hook = [](uint64_t name, uint64_t, uint32_t) -> bool {
+          if (name == 9) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+          }
+          return true;
+        };
+        g_present_surface_hook = [](uint32_t surface, bool* copied) -> bool {
+          if (surface == 0) return false;
+          {
+            std::lock_guard<std::mutex> lock(g_swap_test_lock);
+            g_case_k_host_presents.push_back(surface);
+          }
+          if (copied) *copied = true;
+          g_swap_test_cv.notify_all();
+          return true;
+        };
+        // Each swap waits 30 ms on port 9; after >= 100 ms elapsed, the next swap forces
+        // present() while successors remain queued, flips g_front_on_host=true, and the
+        // remaining swaps stay on the host.
+        for (uint32_t i = 0; i < 8; ++i) {
+          check_child("enqueue slow continuous evented swap",
+                      sendFrame(165 + i, 165 + i, 0x3008, 500 + i, 0x3009, 1 + i) == 0);
+        }
+        unblock();
+        {
+          std::unique_lock<std::mutex> lock(g_swap_test_lock);
+          const bool got_172 = g_swap_test_cv.wait_for(lock, std::chrono::seconds(4), [] {
+            for (uint32_t s : g_case_k_host_presents)
+              if (s == 172) return true;
+            return false;
+          });
+          check_child("slow continuous traffic resumed host presentation through swap 172", got_172);
+          bool consecutive_to_172 = g_case_k_host_presents.size() >= 2 &&
+                                    g_case_k_host_presents.front() >= 165 &&
+                                    g_case_k_host_presents.front() < 172 &&
+                                    g_case_k_host_presents.back() == 172;
+          for (size_t i = 1; consecutive_to_172 && i < g_case_k_host_presents.size(); ++i) {
+            if (g_case_k_host_presents[i] != g_case_k_host_presents[i - 1] + 1)
+              consecutive_to_172 = false;
+          }
+          check_child("host resumed before queue drained and presented every subsequent swap consecutively",
+                      consecutive_to_172);
+        }
+        g_swap_wait_hook = nullptr;
+        g_present_surface_hook = nullptr;
       }
       sendPower(1);  // restore shared g_panel_on state
       _exit(child_fail ? 1 : 0);

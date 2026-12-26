@@ -69,7 +69,7 @@ name (`airplayd`) and `access("/dev/idroid-carplay-encoder", R_OK | W_OK)`.
 The kernel exposes and opens `/dev/idroid-carplay-encoder` only on an
 iPhone guest and only to `/usr/libexec/airplayd`, also with
 `--no-carplay`: screen mirroring needs `ftvc` too. Opening an encoder session
-selects mode 8 on the same-UID `camera.sock` before returning the stream. All
+selects mode 11 on the same-UID `camera.sock` before returning the stream. All
 camera capture devices remain exclusive to `cameracaptured`.
 
 The wire format follows [camera mode 8](../camera/README.md#hardware-avc-recording).
@@ -83,7 +83,7 @@ The encoder converts full-range `420f` to video levels and retains
 video-range `420v`. The source PTS and duration, including unknown
 duration, remain intact. For supported progressive AVC configurations
 with VUI but no clock, the SPS gets a nominal variable-rate clock.
-An existing clock wins. The Android mode 8 encoder runs at a nominal
+An existing clock wins. The Android mode 11 encoder runs at a nominal
 30 fps. Display hints such as an expected rate of 60 fps do not
 reconfigure the codec. The plugin also honors per-frame sync requests.
 
