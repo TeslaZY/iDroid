@@ -35,6 +35,9 @@ public class MainActivity extends Activity {
     private final Gamepad gamepad = new Gamepad(volumeHandler);
     private PanelLink link;
     private MicLink mic;
+    private boolean micChoiceMade;
+    private Dialogs.Modal micDialog;
+    private Runnable afterMicSettings;
     private final BluetoothPower bluetooth = new BluetoothPower(this);
     private MotionLink motionLink;
     private AudioLink sound;
@@ -417,6 +420,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        micChoiceMade = savedInstanceState != null && savedInstanceState.getBoolean("mic_choice_made");
         pinAttemptedThisVisit = savedInstanceState != null && savedInstanceState.getBoolean("pin_attempted");
         if (WatchActivity.companion && (!WatchActivity.available(this) || Setup.needed(this))) {
             finish();
@@ -1486,6 +1490,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onSaveInstanceState(android.os.Bundle out) {
         super.onSaveInstanceState(out);
+        out.putBoolean("mic_choice_made", micChoiceMade);
         out.putBoolean("pin_attempted", pinAttemptedThisVisit);
         out.putBoolean("pending_quick_actions", pendingQuickActions || recreatePendingQuickActions);
     }
@@ -1592,7 +1597,6 @@ public class MainActivity extends Activity {
         lastDisplayRotationState = displayRotationState(startDisplay);
         if (panel != null && !mac && !watch) panel.syncRotation();
         syncDisplayRefreshRate(startDisplay);
-        final android.content.Context app = getApplicationContext();
         final PanelLink startLink = link;
         final int generation = startGeneration;
         // Seed the phone's ringer position before starting the boot thread so
@@ -1607,6 +1611,31 @@ public class MainActivity extends Activity {
             getSystemService(android.hardware.input.InputManager.class).registerInputDeviceListener(inputDevices, volumeHandler);
             inputDevicesChanged();
         }
+        startPanel(startLink, startSound, generation, !micChoiceMade);
+        if (!isInPictureInPictureMode()) openCameraLink();
+        haptics = HapticLink.open(this, startSound::outputLatencyMs);
+        volume = new VolumeLink(new java.io.File(Kernel.home(this), "volume.sock").getPath(),
+                this::onGuestVolume, mac ? this::syncMacVolume : this::decideReturn);
+        linkDecided = false;  // the answer comes with this connection, before one of its records
+        volume.start();
+        // Android remembers each output's volume. On iOS, let volumePoll report
+        // the new level instead of copying the speaker level to a headset.
+        audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
+        volumeHandler.postDelayed(volumePoll, 1000);
+        android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(ringerMode, ringer);
+        if (external != null) external.start();
+        if (Device.current(this) == Device.PHONE) motionLink = MotionLink.start(this);
+        Device cur = Device.current(this);
+        if (cur.ios() || cur == Device.MAC) LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
+        CellularLink.start(this);  // the same for the phone's SIM cards, where the user turned that on
+        // What iOS puts in On My iPhone > Send to Android, in Download/iOS.
+        if (Device.current(this).ios()) SendToAndroid.start(this);
+    }
+
+    private void startPanel(PanelLink startLink, AudioLink startSound, int generation, boolean checkMic) {
+        android.content.Context app = getApplicationContext();
         new Thread(() -> {  // (it looks for a running system at its panel socket first)
             if (Kernel.ended()) Kernel.awaitPhantomKill(Kernel.generation(), 1500);
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
@@ -1617,6 +1646,12 @@ public class MainActivity extends Activity {
                 if (bootAbandoned()) return;
                 if (Kernel.needsSetup(app)) {
                     runOnUiThread(() -> openSetup(startLink, generation));
+                    return;
+                }
+                // A running guest already chose its devices. Never wait for a user
+                // decision with Kernel.class held, or prompt on a reconnect.
+                if (checkMic && MicRecovery.missing(app) && Kernel.coldStart(app)) {
+                    runOnUiThread(() -> recoverMic(startLink, startSound, generation));
                     return;
                 }
                 Kernel.State state = Kernel.boot(app);
@@ -1665,26 +1700,23 @@ public class MainActivity extends Activity {
                 }
             }
         }, "boot").start();
-        if (!isInPictureInPictureMode()) openCameraLink();
-        haptics = HapticLink.open(this, startSound::outputLatencyMs);
-        volume = new VolumeLink(new java.io.File(Kernel.home(this), "volume.sock").getPath(),
-                this::onGuestVolume, mac ? this::syncMacVolume : this::decideReturn);
-        linkDecided = false;  // the answer comes with this connection, before one of its records
-        volume.start();
-        // Android remembers each output's volume. On iOS, let volumePoll report
-        // the new level instead of copying the speaker level to a headset.
-        audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
-        volumeHandler.postDelayed(volumePoll, 1000);
-        android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
-        else registerReceiver(ringerMode, ringer);
-        if (external != null) external.start();
-        if (Device.current(this) == Device.PHONE) motionLink = MotionLink.start(this);
-        Device cur = Device.current(this);
-        if (cur.ios() || cur == Device.MAC) LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
-        CellularLink.start(this);  // the same for the phone's SIM cards, where the user turned that on
-        // What iOS puts in On My iPhone > Send to Android, in Download/iOS.
-        if (Device.current(this).ios()) SendToAndroid.start(this);
+    }
+
+    private void recoverMic(PanelLink startLink, AudioLink startSound, int generation) {
+        if (!bootCallbackCurrent(startLink, generation)) return;
+        Runnable proceed = () -> {
+            if (!bootCallbackCurrent(startLink, generation)) return;
+            micChoiceMade = true;
+            startPanel(startLink, startSound, generation, false);
+        };
+        if (isInPictureInPictureMode() || !MicRecovery.missing(this)) {
+            proceed.run();
+            return;
+        }
+        micDialog = MicRecovery.show(this, () -> {
+            micChoiceMade = true;
+            afterMicSettings = proceed;
+        }, proceed);
     }
 
     /**
@@ -1880,7 +1912,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, android.content.Intent data) {
         super.onActivityResult(request, result, data);
-        if (request == BluetoothPower.ENABLE) bluetooth.enableResult(result == RESULT_OK);
+        if (request == MicRecovery.SETTINGS && afterMicSettings != null) {
+            // In split screen the panel may never have stopped. Otherwise onStart
+            // owns a new link and onStop has already dropped this callback.
+            Runnable resumeBoot = afterMicSettings;
+            afterMicSettings = null;
+            resumeBoot.run();
+        } else if (request == BluetoothPower.ENABLE) bluetooth.enableResult(result == RESULT_OK);
         else if (request == BluetoothPairing.DISCOVERABLE) bluetooth.pairing.result(result);
     }
 
@@ -2017,6 +2055,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        afterMicSettings = null;
+        if (micDialog != null) { micDialog.dismiss(); micDialog = null; }
         if (timerWake != null) { timerWake.stop(); timerWake = null; }
         started = false;
         // Some physical displays allow Presentation windows but cannot host tasks.

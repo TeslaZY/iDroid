@@ -1,0 +1,8 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="mic_recovery_title">Microphone permission needed</string>
+    <string name="mic_recovery_body">The microphone is on in iDroid, but Android no longer allows recording. To use it at startup, open Permissions in Android settings and allow microphone access.</string>
+    <string name="mic_recovery_settings">Open settings</string>
+    <string name="mic_recovery_disable">Turn off microphone</string>
+    <string name="mic_recovery_skip">Skip this time</string>
+</resources>
