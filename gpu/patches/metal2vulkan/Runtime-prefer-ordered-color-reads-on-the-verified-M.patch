@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Sat, 26 Dec 2026 12:43:00 +0800
+Subject: [PATCH] Runtime: prefer ordered color reads on the verified Mali
+ r56p0 build
+
+Keep the independent r49p1 rule and use the guarded raster-order path for the verified tile-only r56p0 DDK. The password field on cold login has pink and yellow regions with tile reads on M367FC.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/driver_bugs.rs |  8 ++++++++
+ crates/metal2vulkan-runtime/src/floor.rs       |  5 ++++-
+ .../src/tests/driver_bugs.rs                   | 16 ++++++++++++++--
+ .../src/tests/feature_enables.rs               |  9 +++++++++
+ docs/MALI-R56P0-TILE-COLOR.md                  | 18 ++++++++++++++++++
+ 5 files changed, 53 insertions(+), 3 deletions(-)
+ create mode 100644 docs/MALI-R56P0-TILE-COLOR.md
+
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index b9ade605f456a7fec2f4c8975b1ea99ab4202230..d890d39194edcd427e0725da1d164f4fdf52dfa0 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -342,6 +342,14 @@ const ROWS: &[Row] = rows! {
+         repro: "docs/MALI-R56P0-LOAD.md",
+         dies: "mali_r56p0_compression_matches_the_tested_build",
+     },
++    DriverBug {
++        bug: DriverBug::TileColorReadWithoutFeedback,
++        driver: vk::DriverId::ARM_PROPRIETARY,
++        versions: 0x0e00_0000..0x0e00_0001,
++        driver_info_exact: "v1.r56p0-15bet0.62068c9e2b6dab93feff4ddf773d9a12",
++        repro: "docs/MALI-R56P0-TILE-COLOR.md",
++        dies: "mali_r56p0_compression_matches_the_tested_build",
++    },
+     // ARM Mali proprietary driver (reproduced on Xiaomi Pad 7S Pro / XRing O1 / Immortalis-G925,
+     // driverVersion 0x0c401000, Android 17): skipping cache maintenance on runtime-allocated Shared
+     // MTLHeaps declared via use_heap produces flashing black tiles during rapid System Settings
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index c894d6e0388a7fdee1c384f687c4f9dc5ceb9f20..ae41ede9b74b163faa3de4c5a075d19c3dbc4441 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1477,6 +1477,8 @@ pub enum DriverBug {
+     /// The driver aborts compiling a per-sample colour tile read. Keep single-sample
+     /// tile reads and use the attachment feedback path on multisampled passes.
+     MultisampleTileRead,
++    /// Prefer ordered attachment inputs for tile-only devices with incorrect colour reads.
++    TileColorReadWithoutFeedback,
+     /// A secondary command buffer that inherits a dynamic rendering leaves the driver's state
+     /// broken. Such passes record inline on the primary, with their ordinary stores.
+     SecondaryInDynamicRendering,
+@@ -2258,7 +2260,8 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+             .tile_image
+             .shader_tile_image_coherent_read_accelerated
+             == vk::TRUE
+-        && !device.driver_bugs.contains(&DriverBug::TileImageColorRead);
++        && !device.driver_bugs.contains(&DriverBug::TileImageColorRead)
++        && (feedback_loop || !device.driver_bugs.contains(&DriverBug::TileColorReadWithoutFeedback));
+     if tile_image_color_read {
+         for feature in TILE_IMAGE {
+             *(feature.field)(&mut features) = vk::TRUE;
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index f932e42d10b6caf98fe9540d52f2faa10ccc3fa7..a6561e0f5e6467dd4e5fbe8e4e4f391cd2765c55 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -260,6 +260,7 @@ fn mali_r56p0_compression_matches_the_tested_build() {
+         let bugs = applying_to(driver, version, info);
+         let afbc = bugs.contains(&DriverBug::OptimalColorAfbc);
+         assert_eq!(bugs.contains(&DriverBug::SeparateBgraLoad), afbc);
++        assert_eq!(bugs.contains(&DriverBug::TileColorReadWithoutFeedback), afbc);
+         afbc
+     };
+     assert!(afbc(driver, version, MALI_R56P0_XRING_O3));
+@@ -418,7 +419,14 @@ fn applying_reads_vulkan12_driver_info_exact() {
+     build[len + 1] = 0;
+     assert!(r56(build).is_empty());
+     build[len] = 0;
+-    assert_eq!(r56(build), [DriverBug::OptimalColorAfbc, DriverBug::SeparateBgraLoad]);
++    assert_eq!(
++        r56(build),
++        [
++            DriverBug::OptimalColorAfbc,
++            DriverBug::SeparateBgraLoad,
++            DriverBug::TileColorReadWithoutFeedback
++        ]
++    );
+     build[len - 1] = b'3';
+     assert!(r56(build).is_empty());
+ 
+@@ -475,7 +483,11 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+             && version == 0x0e00_0000
+             && info == MALI_R56P0_XRING_O3;
+         let want: &[DriverBug] = if mali_r56p0 {
+-            &[DriverBug::OptimalColorAfbc, DriverBug::SeparateBgraLoad]
++            &[
++                DriverBug::OptimalColorAfbc,
++                DriverBug::SeparateBgraLoad,
++                DriverBug::TileColorReadWithoutFeedback,
++            ]
+         } else if mali_r49p1_verified {
+             &[DriverBug::TileImageColorRead]
+         } else if mali_r49p1 {
+diff --git a/crates/metal2vulkan-runtime/src/tests/feature_enables.rs b/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
+index b7b9f96c14faed317c92fbaa76606c19a83b363d..f22e51ae1d4fca18141be243f0bedd81c04351a0 100644
+--- a/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
++++ b/crates/metal2vulkan-runtime/src/tests/feature_enables.rs
+@@ -220,6 +220,15 @@ fn the_enable_set_is_the_union_of_creation_with_and_without_the_feedback_loop()
+     assert!(tile_only.tile_image_color_read);
+     assert!(!tile_only.raster_order);
+ 
++    device
++        .driver_bugs
++        .push(crate::floor::DriverBug::TileColorReadWithoutFeedback);
++    let fallback = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert!(!fallback.tile_image_color_read);
++    assert!(fallback.raster_order);
++    assert!(fallback.render_pass_inputs());
++    device.driver_bugs.clear();
++
+     device
+         .tile_image
+         .shader_tile_image_coherent_read_accelerated = vk::FALSE;
+diff --git a/docs/MALI-R56P0-TILE-COLOR.md b/docs/MALI-R56P0-TILE-COLOR.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..d92f377623bee44330c4aa691bb752129ed10e7b
+--- /dev/null
++++ b/docs/MALI-R56P0-TILE-COLOR.md
+@@ -0,0 +1,18 @@
++<!-- SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later -->
++# Cold-login colour on Mali r56p0
++
++The system Vulkan driver on the Xiaomi Pad 9 Pro Max (M367FC, driver version
++`0x0e000000`, `v1.r56p0-15bet0.62068c9e2b6dab93feff4ddf773d9a12`) reports
++colour tile reads and accelerated coherent reads, with no attachment feedback
++loop. The iDroid 231 cold macOS login at 3840 by 2160 showed pink and orange
++inside the password field. An earlier capture of the same display and guest
++had a grey field. The 231 lock screen after login also had a grey field.
++
++To reproduce, cold-boot macOS on that driver with the 4K display connected and
++inspect the password field before login. With the same guest data and display
++settings, the iDroid 232 build using ordered subpass inputs showed a grey field
++and proceeded to the desktop. In the saved screenshots, 99.16% of the sampled
++interior pixels in 231 had a channel spread greater than 50, compared with 0%
++in 232 and in the earlier grey capture. No individual shader was isolated by
++this test. Devices with a feedback loop, and other driver builds, retain the
++ordinary feature selection.
