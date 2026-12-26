@@ -101,3 +101,4 @@ Runtime-allow-default-compression-for-4K-BGRA-snapsh.patch
 Runtime-allow-default-layout-for-guarded-4K-BGRA-cac.patch
 Runtime-reduce-wide-stride-reads-from-private-BGRA-s.patch
 Runtime-allow-default-layout-for-indexed-4096x2176-B.patch
+Runtime-match-heap-image-queries-to-color-layout-at-.patch
