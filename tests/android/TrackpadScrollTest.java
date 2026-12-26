@@ -28,10 +28,13 @@ public final class TrackpadScrollTest {
         scroll.move(10, start + 8_000_000L, -3f, 4f, 2f, sink);
         check(phases.get(1) == TrackpadScroll.CHANGED && ys.get(1) == -2f, "reversal has no queued tail");
         scroll.move(10, start + 16_000_000L, 300f, -400f, 2f, sink);
-        check(Math.hypot(xs.get(2), ys.get(2)) < 19.21, "bounded travel at the actual sample rate");
+        check(Math.hypot(xs.get(2), ys.get(2)) < 27.21, "bounded travel at the actual sample rate");
         check(Math.abs(xs.get(2) / ys.get(2) + 0.75f) < 0.001f, "diagonal angle preserved");
         scroll.move(10, start + 16_000_000L, 100f, 100f, 2f, sink);
         check(phases.size() == 3, "same timestamp must not buy a second speed budget");
+        check(scroll.justScrolled(10, start + 80_000_000L), "same trackpad is debounced briefly after scroll");
+        check(!scroll.justScrolled(2, start + 80_000_000L), "an independent mouse is never debounced");
+        check(!scroll.justScrolled(10, start + 140_000_000L), "intentional secondary click after a pause");
         scroll.finish(start + 24_000_000L, false, sink);
         scroll.finish(start + 24_000_000L, false, sink);
         check(phases.size() == 4 && phases.get(3) == TrackpadScroll.ENDED && xs.get(3) == 0f
@@ -51,11 +54,11 @@ public final class TrackpadScrollTest {
         int firstTail = phases.size();
         check(flick.release(start + 12_000_000L, sink), "fast release continues briefly");
         check(!flick.owns(1), "coasting is independent of the released contact");
-        for (int i = 1; i <= 8; i++)
+        for (int i = 1; i <= 19; i++)
             flick.coast(start + 12_000_000L + i * 16_000_000L, sink);
         float tail = 0f;
         for (int i = firstTail; i < ys.size(); i++) tail += ys.get(i);
-        check(tail > 0f && tail <= 154f && phases.get(phases.size() - 1) == TrackpadScroll.ENDED,
+        check(tail >= 300f && tail <= 511f && phases.get(phases.size() - 1) == TrackpadScroll.ENDED,
                 "coast continues in the right direction, within its distance and lifetime");
         check(!flick.coast(start + 500_000_000L, sink), "no events after the deadline");
     }

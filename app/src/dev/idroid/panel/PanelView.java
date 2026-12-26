@@ -320,6 +320,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private int mouseSplashDevice;
     private volatile boolean naturalScroll;
     private final TrackpadScroll trackpadScroll = new TrackpadScroll();
+    private Integer swallowedTrackpadSecondary;
     private final Runnable coastTrackpad = this::coastTrackpad;
 
     private void coastTrackpad() {
@@ -1104,7 +1105,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private void cancelContacts(long now, boolean flushEndingBack) {
-        if (mac) releaseTrackpad(now, true);
+        if (mac) {
+            releaseTrackpad(now, true);
+            swallowedTrackpadSecondary = null;
+        }
         endFling();
         if (menuBar != null) menuBar.cancel();
         if (touchMouse != null) touchMouse.cancel(now);
@@ -2604,6 +2608,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             return true;
         }
+        int secondary = MotionEvent.BUTTON_SECONDARY;
+        int reported = e.getButtonState(), changed = e.getActionButton();
+        if ((action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_BUTTON_PRESS)
+                && ((reported | changed) & secondary) != 0 && trackpadScroll.justScrolled(deviceId, timeOf(e))) {
+            // Android may send a secondary button outside the scroll classification
+            // just as the same physical pad lifts. Keep it out of the guest.
+            swallowedTrackpadSecondary = deviceId;
+        }
+        boolean suppressSecondary = swallowedTrackpadSecondary != null && swallowedTrackpadSecondary == deviceId;
+        if (suppressSecondary) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
+                    || (action == MotionEvent.ACTION_BUTTON_RELEASE && (changed & secondary) != 0)) {
+                swallowedTrackpadSecondary = null;
+            }
+            if (((reported | changed) & ~secondary) == 0 && action != MotionEvent.ACTION_SCROLL) {
+                sendMouseButtons(timeOf(e), macMouseButtons.sample(deviceId, action, 0, 0, false));
+                return true;
+            }
+        }
         if (trackpadScroll.owns(deviceId)) {
             // Some devices clear the classification on the synthetic release.
             releaseTrackpad(timeOf(e), action != MotionEvent.ACTION_UP);
@@ -2624,7 +2647,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     // A relative device or a different panel can move the
                     // guest cursor without changing our last mouse position.
                     mouseHasLast = false;
-                    updateMousePointer(e, viewW, viewH, fromExternal, true, -1);
+                    updateMousePointer(e, viewW, viewH, fromExternal, true, -1, 0);
                 }
                 // Android reports positive up/right. The Mac wheel packet uses
                 // positive values to move the viewport up/left.
@@ -2644,7 +2667,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             return true;
         }
         if (penMouse(e)) penButtonClick(e, action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE);
-        updateMousePointer(e, viewW, viewH, fromExternal, false, penMouse(e) ? penButtons(e) : -1);
+        updateMousePointer(e, viewW, viewH, fromExternal, false,
+                penMouse(e) ? penButtons(e) : -1, suppressSecondary ? secondary : 0);
         return true;
     }
 
@@ -2702,7 +2726,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         link.pointer(timeOf(e), buttons, PanelLink.POINTER_ABSOLUTE, x, y);
     }
 
-    private void updateMousePointer(MotionEvent e, int viewW, int viewH, boolean fromExternal, boolean wheel, int penMask) {
+    private void updateMousePointer(MotionEvent e, int viewW, int viewH, boolean fromExternal,
+                                    boolean wheel, int penMask, int suppressedButtons) {
         float x = e.getX(), y = e.getY();
         boolean positionValid;
         float nx, ny;
@@ -2717,7 +2742,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int buttons = wheel ? mouseButtons
                 : penMask >= 0 ? macMouseButtons.pen(e.getDeviceId(), positionValid ? penMask : 0)
                 : macMouseButtons.sample(e.getDeviceId(), e.getActionMasked(),
-                e.getButtonState(), e.getActionButton(), positionValid);
+                e.getButtonState() & ~suppressedButtons, e.getActionButton() & ~suppressedButtons, positionValid);
         if (!positionValid) {
             sendMouseButtons(timeOf(e), buttons);
             return;
@@ -2819,8 +2844,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 break;
             case RIGHT_CLICK:
                 if (mac) {
-                    updateMousePointer(e, getWidth(), getHeight(), false, false, PenState.RIGHT);
-                    updateMousePointer(e, getWidth(), getHeight(), false, false, 0);
+                    updateMousePointer(e, getWidth(), getHeight(), false, false, PenState.RIGHT, 0);
+                    updateMousePointer(e, getWidth(), getHeight(), false, false, 0, 0);
                 } else {
                     penPointer(e, 0, PenState.RIGHT);
                     penPointer(e, 0, 0);
