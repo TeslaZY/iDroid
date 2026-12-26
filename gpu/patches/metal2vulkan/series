@@ -96,3 +96,7 @@ Runtime-export-Android-Shared-pool-blocks-as-mappabl.patch
 Runtime-persist-render-records-for-draw-bound-and-in.patch
 Runtime-persist-and-pre-warm-observed-line-and-point.patch
 Runtime-skip-m2v-form-helper-thread-when-pipeline-cr.patch
+Runtime-support-disjoint-image-and-buffer-memory-typ.patch
+Runtime-retire-surplus-image-blocks-after-racing-pla.patch
+Runtime-bind-the-zero-source-to-a-compatible-host-vi.patch
+Runtime-tests-identify-reused-image-only-placements-.patch
