@@ -1,0 +1,398 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 05:31:37 +0800
+Subject: [PATCH] Gate local render hints on verified vertex bounds in S12
+
+Refine only eligible full bounds. Keep every later scissor in the union, reject mutable inputs and leave the original fallback and preload intact. Keep the trial off by default.
+
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../src/core/platform/resource.rs             |   4 +
+ .../src/rt_platform/buffer.rs                 |  17 ++
+ .../src/rt_platform/copied.rs                 |  16 ++
+ .../src/rt_platform/render_pipeline.rs        |   8 +
+ crates/reims-vgpu-vulkan/src/s12.rs           |  13 +
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 244 +++++++++++++++++-
+ 6 files changed, 300 insertions(+), 2 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index cc82d0f95e2df7e9c1efc38a749956786a5ed10b..b439ae3594611ef1e95ee615df8b5fe93a0187eb 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -41,6 +41,8 @@ pub trait GpuResource<P: Platform>: Handle {
+ 
+ /// `MTLBuffer` (with `MTLBufferSPI`).
+ pub trait Buffer<P: Platform>: GpuResource<P> {
++    /// Internal immutable upload, never a general GPU mapping.
++    fn upload_word(&self, _at: u64) -> Option<u32> { None }
+     /// sel: contents
+     /// The buffer's CPU address; core reads and writes through it (never NULL-checked).
+     fn contents(&self) -> HostPtr;
+@@ -737,6 +739,8 @@ pub trait RenderPipeline: Handle {
+     fn texture_slot_writes(&self, _function: RenderFunction, _index: u64) -> Option<bool> {
+         None
+     }
++    /// Conservative clip-space analysis of the active configuration. Unsupported by default.
++    fn position_bounds(&self, _viewport: [i32;4], _read: &mut dyn FnMut(u32,u32)->Option<u32>) -> Option<[u32;4]> {None}
+     /// No Metal counterpart: whether draws with this pipeline statically read a colour attachment
+     /// in place (framebuffer fetch / own-pixel colour input).
+     fn uses_own_inputs(&self) -> bool {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 57622d3cda6799be9449322af17cfdba35a119ef..60b436a5a72f45f6cc78c70f98fab51d7e6c51cf 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -3575,6 +3575,23 @@ impl GpuResource<RtPlatform> for RtObj<RtBuffer> {
+ }
+ 
+ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
++    fn upload_word(&self, at: u64) -> Option<u32> {
++        // A setVertexBytes: slice belongs to the command's internal arena.
++        // Ordinary Shared, Managed, GPU-produced or heap-backed inputs do not qualify.
++        if !matches!(self.origin, 1 | 2) || self.in_heap || self.gpu_copy_apart() {
++            return None;
++        }
++        let b = self.rt.get()?;
++        if at.checked_add(4)? > b.length() {
++            return None;
++        }
++        let c = self.copied()?;
++        if c.block()?.id != b.block() {
++            return None;
++        }
++        c.upload_word(b.offset().checked_add(at)?)
++    }
++
+     /// rt's: NULL for a Private buffer, as Metal's. A buffer in a dma-buf's block, which rt maps
+     /// no bytes of, answers the host's mapping of its pages (`KnownBlocks::contents_of`, interim
+     /// until rt takes that mapping), and one in a copy's block the pages it copies.
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index ed6265f08c0fda584a5b78d4928757abfa7a247c..67e6c4ef9433295b77e4073ea8ae4205641b9f0f 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -2093,6 +2093,22 @@ impl Copied {
+         0
+     }
+ 
++    /// Four bytes of a live encoder upload. Only called for internal upload-arena
++    /// ranges, retained until completion. Read the published CPU side, never the
++    /// Vulkan copy whose synchronization happens later in the submit path.
++    pub(super) fn upload_word(&self, byte: u64) -> Option<u32> {
++        let at = usize::try_from(byte).ok()?;
++        let aligned = at & !7;
++        if at % 4 != 0 || aligned.checked_add(8)? > self.len || self.home.as_ptr().align_offset(8) != 0
++        {
++            return None;
++        }
++        // SAFETY: the holding RtBuffer keeps the mapping alive, and the full,
++        // aligned 8-byte word lies inside it. Use the normal atomic reader.
++        let raw = unsafe { read_word(self.home.as_ptr().add(aligned)) };
++        Some((raw >> ((at - aligned) * 8)) as u32)
++    }
++
+     /// The block of rt's that holds the copy; `None` in the tests, whose memory is their own.
+     pub(super) fn block(&self) -> Option<&rt::Block> {
+         self.block.as_ref()
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index caab381f7f80fd11476d9771b85cb6b9a99ed71c..050bc0702f27ad34b5530f4a95108ab633773907 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -860,6 +860,14 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
+         Some(writes(written, index))
+     }
+ 
++    fn position_bounds(
++        &self,
++        viewport: [i32; 4],
++        read: &mut dyn FnMut(u32, u32) -> Option<u32>,
++    ) -> Option<[u32; 4]> {
++        self.rt.position_bounds(viewport, read)
++    }
++
+     fn uses_own_inputs(&self) -> bool {
+         self.rt.uses_own_inputs()
+     }
+diff --git a/crates/reims-vgpu-vulkan/src/s12.rs b/crates/reims-vgpu-vulkan/src/s12.rs
+index 7a8a2a151655e6fbabf1e7f30af403fa6f615dd8..0d15d2f2ebfc2e1fb901534f8d404dbb3e4b9e40 100644
+--- a/crates/reims-vgpu-vulkan/src/s12.rs
++++ b/crates/reims-vgpu-vulkan/src/s12.rs
+@@ -206,3 +206,16 @@ pub fn take_coverage(id: u64) -> Option<(u32, [u32; 4])> {
+     let (tag, mode, roi) = COVERAGE.with(|c| c.take())?;
+     (id == tag).then_some((mode, roi))
+ }
++
++/// Isolated S12 trial. 0 keeps the old path, 1 measures, 2 also applies.
++pub fn geometry_mode() -> u64 {
++    let base = page();
++    if base == 0 {
++        return 0;
++    }
++    // SAFETY: reserved word in the mapped control page, separate from sample tickets.
++    match unsafe { (*(base as *const AtomicU64).add(125)).load(Ordering::Acquire) } {
++        mode @ (1 | 2) => mode,
++        _ => 0,
++    }
++}
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 2ec6e29b8c3fc1a3440a60b1f9f0eeba90efe13a..a8178224d96a6d699e212852e6a6e5f9493bcb9f 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -4888,6 +4888,220 @@ impl<P: Platform> GraphicsDecoder<P> {
+         Some((draw, len + draw_len))
+     }
+ 
++    // Refine only an existing whole-target hint. The old scanner still owns
++    // default/indirect/unknown state and the pipeline's own-inputs preference.
++    fn geometry_hint(
++        &self,
++        body: &[u8],
++        mut ops: &[u8],
++        old: [u32; 4],
++        ticket: u64,
++    ) -> Option<[u32; 4]> {
++        use reims_vgpu_graphics::ops::render::*;
++        use reims_vgpu_vulkan::core::platform::resource::{
++            Buffer as _, RenderPipeline as _, Texture as _,
++        };
++        use reims_vgpu_vulkan::s12::{add, event};
++        let (pass, _) = RgfxRenderPassDesc::read_from_prefix(body).ok()?;
++        if pass.color_count != 1
++            || pass.depth.texture_obj_id != 0
++            || pass.stencil.texture_obj_id != 0
++            || pass.flags & !(RGFX_PASS_FLAG_RT_SIZE | RGFX_PASS_FLAG_RT_ARRAY_LENGTH) != 0
++            || pass.render_target_array_length > 1
++        {
++            return None;
++        }
++        let (color, _) = RgfxRenderPassColorAttachment::read_from_prefix(
++            body.get(RGFX_RENDER_PASS_COLOR_OFFSET as usize..)?,
++        )
++        .ok()?;
++        if color.load_action != 1
++            || color.store_action != 1
++            || color.resolve_texture_obj_id != 0
++            || color.level != 0
++            || color.slice != 0
++            || color.depth_plane != 0
++            || color.store_action_options != 0
++        {
++            return None;
++        }
++        let texture = self.get_texture(color.texture_obj_id).ok()??;
++        let w = u32::try_from(texture.width()).ok()?;
++        let h = u32::try_from(texture.height()).ok()?;
++        if texture.sample_count() != 1
++            || texture.texture_type() != 2
++            || old != [0, 0, w, h]
++            || (pass.flags & RGFX_PASS_FLAG_RT_SIZE != 0
++                && [pass.render_target_width, pass.render_target_height] != [w, h])
++            || w == 0
++            || h == 0
++            || w > 32768
++            || h > 32768
++        {
++            return None;
++        }
++        add(100, 1);
++        let mut bindings = [None; 31];
++        let mut viewport = [0, 0, w as i32, h as i32];
++        let (mut state, mut scissors) = (None, None);
++        let mut out = [w, h, 0, 0];
++        let mut refined = false;
++        let mut ndraw = 0u32;
++        loop {
++            let (tag, data, n) = next_op(ops)?;
++            ops = &ops[n..];
++            match tag {
++                RGFX_OP_ENCODER_END => break,
++                RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE => {
++                    state = Some(read::<RgfxOpSetRenderPipelineState>(data)?.pipeline_obj_id);
++                }
++                RGFX_OP_RENDER_SET_SCISSOR_RECT => {
++                    let r = read::<RgfxOpSetScissorRect>(data)?;
++                    scissors = Some([
++                        u32::try_from(r.x).ok()?,
++                        u32::try_from(r.y).ok()?,
++                        u32::try_from(r.width).ok()?,
++                        u32::try_from(r.height).ok()?,
++                    ]);
++                }
++                RGFX_OP_RENDER_SET_VIEWPORT => {
++                    let v = render::viewport(&read::<RgfxOpSetViewport>(data)?);
++                    for (a, k) in viewport
++                        .iter_mut()
++                        .zip([v.origin_x, v.origin_y, v.width, v.height])
++                    {
++                        if !k.is_finite() || k.fract() != 0. || !(0.0..=32768.).contains(&k) {
++                            return None;
++                        }
++                        *a = k as i32;
++                    }
++                    if !v.znear.is_finite() || !v.zfar.is_finite() || v.znear != 0. || v.zfar != 1. {
++                        return None;
++                    }
++                }
++                RGFX_OP_RENDER_SET_VERTEX_BUFFER => {
++                    let b = read::<RgfxOpSetVertexBuffer>(data)?;
++                    *bindings.get_mut(usize::try_from(b.index).ok()?)? =
++                        Some((b.buffer_obj_id, b.offset));
++                }
++                RGFX_OP_RENDER_SET_VERTEX_BUFFER_OFFSET => {
++                    let b = read::<RgfxOpSetVertexBufferOffset>(data)?;
++                    bindings
++                        .get_mut(usize::try_from(b.index).ok()?)?
++                        .as_mut()?
++                        .1 = b.offset;
++                }
++                RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES | RGFX_OP_RENDER_DRAW_PRIMITIVES => {
++                    ndraw = ndraw.checked_add(1)?;
++                    let r = scissors?;
++                    let mut a = r[0];
++                    let mut b = r[1];
++                    let mut c = a.checked_add(r[2])?;
++                    let mut d = b.checked_add(r[3])?;
++                    if c > w || d > h || a == c || b == d {
++                        return None;
++                    }
++                    if r == old {
++                        if tag != RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES {
++                            return None;
++                        }
++                        let draw = read::<RgfxOpDrawIndexedPrimitives>(data)?;
++                        if draw.primitive_type != 3
++                            || draw.index_count == 0
++                            || draw.index_count % 3 != 0
++                            || draw.index_type > 1
++                        {
++                            return None;
++                        }
++                        let bytes = 2u64 << draw.index_type;
++                        let ib = self.get_buffer(draw.index_buffer_obj_id).ok()??;
++                        if draw.index_buffer_offset % bytes != 0
++                            || draw
++                                .index_buffer_offset
++                                .checked_add(draw.index_count.checked_mul(bytes)?)?
++                                > ib.length()
++                        {
++                            return None;
++                        }
++                        let pipeline = self.get_render_pipeline(state?).ok()??;
++                        let mut failed = 0;
++                        let mut slot_mask = 0u64;
++                        let proof = pipeline.position_bounds(viewport, &mut |slot, at| {
++                            failed = 1;
++                            let (id, base) = (*bindings.get(slot as usize)?)?;
++                            slot_mask |= 1 << slot;
++                            let buf = self.get_buffer(id).ok()??;
++                            let v = buf.upload_word(base.checked_add(u64::from(at))?)?;
++                            failed = 0;
++                            Some(v)
++                        });
++                        if ticket != 0 {
++                            event(
++                                62,
++                                [
++                                    ticket,
++                                    u64::from(ndraw),
++                                    slot_mask,
++                                    u64::from(proof.is_some()),
++                                    failed,
++                                    draw.index_count,
++                                ],
++                            );
++                        }
++                        let Some([x, y, width, height]) = proof else {
++                            add(if failed != 0 { 102 } else { 101 }, 1);
++                            return None;
++                        };
++                        a = a.max(x);
++                        b = b.max(y);
++                        c = c.min(x.checked_add(width)?);
++                        d = d.min(y.checked_add(height)?);
++                        if c <= a || d <= b {
++                            return None;
++                        }
++                        refined = true;
++                    }
++                    out = [out[0].min(a), out[1].min(b), out[2].max(c), out[3].max(d)];
++                }
++                RGFX_OP_RENDER_SET_FRAGMENT_BUFFER
++                | RGFX_OP_RENDER_SET_FRAGMENT_BUFFER_OFFSET
++                | RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE
++                | RGFX_OP_RENDER_SET_FRAGMENT_TEXTURES
++                | RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES
++                | RGFX_OP_RENDER_SET_FRAGMENT_BUFFERS
++                | RGFX_OP_RENDER_SET_CULL_MODE
++                | RGFX_OP_RENDER_SET_FRONT_FACING_WINDING
++                | RGFX_OP_RENDER_SET_BLEND_COLOR_RED
++                | RGFX_OP_RENDER_SET_DEPTH_STENCIL_STATE
++                | RGFX_OP_RENDER_USE_RESOURCES
++                | RGFX_OP_RENDER_USE_RESOURCES_STAGES
++                | RGFX_OP_RENDER_WAIT_FOR_FENCE
++                | RGFX_OP_RENDER_UPDATE_FENCE
++                | RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE
++                | RGFX_OP_SURFACE_USE
++                | RGFX_OP_SUBMITTED
++                | RGFX_OP_SURFACE_ORDER
++                | RGFX_OP_COMMIT_ORDER
++                | RGFX_OP_GUEST_TIMES
++                | RGFX_OP_UPLOADS_WRITTEN => {}
++                _ => {
++                    if ticket != 0 {
++                        event(63, [ticket, u64::from(tag), u64::from(ndraw)]);
++                    }
++                    add(103, 1);
++                    return None;
++                }
++            }
++        }
++        let r = [
++            out[0],
++            out[1],
++            out[2].checked_sub(out[0])?,
++            out[3].checked_sub(out[1])?,
++        ];
++        (refined && r != old && r[2] != 0 && r[3] != 0).then_some(r)
++    }
++
+     /// A framing op, `tag` with `body` and the stream's `rest` after it: open the encoder its
+     /// `ENCODER_BEGIN_*` names, end the open one, or signal or wait for an event between
+     /// encoders. An already-open encoder at a begin or at an event op, or no open encoder at an
+@@ -4924,10 +5138,36 @@ impl<P: Platform> GraphicsDecoder<P> {
+                         .is_some_and(|p| p.uses_own_inputs())
+                 });
+                 let (id, chunk, ordinal) = reims_vgpu_vulkan::s12::render_scope();
++                let mut area = hints.render_area;
++                let mode = reims_vgpu_vulkan::s12::geometry_mode();
++                if matches!(mode, 1 | 2) {
++                    if let Some([0, 0, w, h]) = area {
++                        if let Some(local) = self.geometry_hint(body, rest, [0, 0, w, h], id) {
++                            reims_vgpu_vulkan::s12::add(104, 1);
++                            if id != 0 {
++                                reims_vgpu_vulkan::s12::event(
++                                    64,
++                                    [
++                                        id,
++                                        mode,
++                                        u64::from(local[0]),
++                                        u64::from(local[1]),
++                                        u64::from(local[2]),
++                                        u64::from(local[3]),
++                                    ],
++                                );
++                            }
++                            if mode == 2 {
++                                area = Some(local);
++                                reims_vgpu_vulkan::s12::add(105, 1);
++                            }
++                        }
++                    }
++                }
+                 if id != 0 {
+-                    trace_scissors(id, chunk, ordinal, body, rest, hints.render_area);
++                    trace_scissors(id, chunk, ordinal, body, rest, area);
+                 }
+-                if let Some(hint) = hints.render_area {
++                if let Some(hint) = area {
+                     pass.set_render_area_hint(hint);
+                 }
+                 if hints.prefer_own_inputs {

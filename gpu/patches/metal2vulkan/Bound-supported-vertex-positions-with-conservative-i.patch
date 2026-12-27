@@ -1,0 +1,770 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 05:31:37 +0800
+Subject: [PATCH] Bound supported vertex positions with conservative intervals
+
+Build a limited position plan from translated entry points. Account for all index-selected alternatives and reject unsupported control flow, perspective and unknown uniform inputs.
+
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/geometry.rs   | 650 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/lib.rs        |   1 +
+ crates/metal2vulkan-runtime/src/render.rs     |  48 ++
+ .../src/tests/indirect.rs                     |   1 +
+ 4 files changed, 700 insertions(+)
+ create mode 100644 crates/metal2vulkan-runtime/src/geometry.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/geometry.rs b/crates/metal2vulkan-runtime/src/geometry.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..342988ab6ee8c8ba2169643514a29393c5fc73dc
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/geometry.rs
+@@ -0,0 +1,650 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Conservative rectangle from a pure vertex entry. No access to GPU addresses.
++//! Walk the position dataflow, never a function name or a pipeline hash.
++//! Unknown predicates include both values. A dynamic vector index includes every lane.
++//! Missing inputs, vertex fetches, loops, perspective and unsupported operations bail out.
++
++#[derive(Clone, Copy, Debug)]
++enum Op {
++    K(f32),
++    Param(u32, u32),
++    Either(usize, usize),
++    Add(usize, usize),
++    Mul(usize, usize),
++    Div(usize, usize),
++    Neg(usize),
++}
++
++#[derive(Clone, Copy, Debug, Default)]
++struct Range(f64, f64);
++impl Range {
++    fn checked(self) -> Option<Self> {
++        (self.0.is_finite()
++            && self.1.is_finite()
++            && self.0 <= self.1
++            && self.0.abs().max(self.1.abs()) < 1e12)
++            .then_some(self)
++    }
++    // Fused and unfused arithmetic, cancellation and rounding of f32 intermediates.
++    // Keep the error based on the operands, not just on the result.
++    fn widen(self, scale: f64) -> Option<Self> {
++        let d = scale.max(self.0.abs()).max(self.1.abs()) * 2e-6 + 1e-32;
++        Range(self.0 - d, self.1 + d).checked()
++    }
++    fn mul(self, r: Self) -> Option<Self> {
++        let a = [self.0 * r.0, self.0 * r.1, self.1 * r.0, self.1 * r.1];
++        Range(
++            a.iter().copied().fold(f64::INFINITY, f64::min),
++            a.iter().copied().fold(f64::NEG_INFINITY, f64::max),
++        )
++        .widen(0.)
++    }
++}
++
++#[derive(Debug)]
++pub(crate) struct Plan {
++    nodes: Vec<Op>,
++    xy: [usize; 2],
++    needed: u128,
++}
++
++impl Plan {
++    pub(crate) fn rect(
++        &self,
++        view: [i32; 4],
++        read: &mut dyn FnMut(u32, u32) -> Option<u32>,
++    ) -> Option<[u32; 4]> {
++        let [x, y, w, h] = view;
++        if x < 0
++            || y < 0
++            || w <= 0
++            || h <= 0
++            || x.checked_add(w)? > 65536
++            || y.checked_add(h)? > 65536
++        {
++            return None;
++        }
++        let mut v = [Range::default(); 128];
++        for (i, op) in self.nodes.iter().enumerate() {
++            if self.needed & (1u128 << i) == 0 {
++                continue;
++            }
++            v[i] = match *op {
++                Op::K(f) => Range(f as f64, f as f64).checked()?,
++                Op::Param(slot, at) => {
++                    let f = f32::from_bits(read(slot, at)?);
++                    if !f.is_finite() || f.is_subnormal() {
++                        return None;
++                    }
++                    Range(f as f64, f as f64).checked()?
++                }
++                Op::Either(a, b) => Range(v[a].0.min(v[b].0), v[a].1.max(v[b].1)),
++                Op::Add(a, b) => Range(v[a].0 + v[b].0, v[a].1 + v[b].1)
++                    .widen(v[a].0.abs().max(v[a].1.abs()) + v[b].0.abs().max(v[b].1.abs()))?,
++                Op::Mul(a, b) => v[a].mul(v[b])?,
++                Op::Div(a, b) => {
++                    let d = v[b];
++                    if d.0 <= 1e-6 && d.1 >= -1e-6 {
++                        return None;
++                    }
++                    v[a].mul(Range(1. / d.1, 1. / d.0).widen(0.)?)?
++                }
++                Op::Neg(a) => Range(-v[a].1, -v[a].0),
++            };
++        }
++        let [a, b] = self.xy.map(|i| v[i]);
++        let side = |start: i32, extent: i32, t: f64| {
++            f64::from(start) + 0.5 * f64::from(extent) * (1. + t.clamp(-1., 1.))
++        };
++        // Match the negative-height Vulkan viewport. Allow a pixel at both edges for
++        // clipping, subpixel snapping and viewport rounding. No point or line expansion.
++        let low = |z: f64| (z.floor() as u32).saturating_sub(1);
++        let high = |z: f64| z.ceil() as u32 + 1;
++        let l = low(side(x, w, a.0));
++        let t = low(side(y, h, -b.1));
++        Some([l, t, high(side(x, w, a.1)) - l, high(side(y, h, -b.0)) - t])
++    }
++}
++
++#[derive(Clone, Debug)]
++enum V {
++    Unknown,
++    UInt(u32),
++    F(usize),
++    List(Vec<V>),
++    Base(u32),
++    Lo(u32, u32),
++    Hi(u32),
++    Carry(u32, u32),
++    Upper(u32, u32),
++    Address(u32, u32),
++    Pointer(u32, u32, u32),
++    Word(u32, u32),
++    Push(u32),
++}
++impl V {
++    fn get(&self, i: u32) -> Option<Self> {
++        match self {
++            V::List(v) => v.get(i as usize).cloned(),
++            _ => None,
++        }
++    }
++    fn int(&self) -> Option<u32> {
++        if let V::UInt(i) = self {
++            Some(*i)
++        } else {
++            None
++        }
++    }
++    fn scalar(&self) -> Option<usize> {
++        if let V::F(i) = self {
++            Some(*i)
++        } else {
++            None
++        }
++    }
++}
++
++#[derive(Default)]
++struct Graph(Vec<Op>);
++impl Graph {
++    fn add(&mut self, op: Op) -> Option<V> {
++        if self.0.len() >= 128 {
++            return None;
++        }
++        self.0.push(op);
++        Some(V::F(self.0.len() - 1))
++    }
++    fn bin(&mut self, a: &V, b: &V, op: fn(usize, usize) -> Op) -> Option<V> {
++        if let (V::List(x), V::List(y)) = (a, b) {
++            if x.len() != y.len() {
++                return None;
++            }
++            return Some(V::List(
++                x.iter()
++                    .zip(y)
++                    .map(|(a, b)| self.bin(a, b, op))
++                    .collect::<Option<_>>()?,
++            ));
++        }
++        self.add(op(a.scalar()?, b.scalar()?))
++    }
++    fn neg(&mut self, a: &V) -> Option<V> {
++        if let V::List(v) = a {
++            return Some(V::List(
++                v.iter().map(|a| self.neg(a)).collect::<Option<_>>()?,
++            ));
++        }
++        self.add(Op::Neg(a.scalar()?))
++    }
++}
++
++#[derive(Clone, Default)]
++enum Ty {
++    #[default]
++    Other,
++    U32,
++    U64,
++    F32,
++    Vec(u32, u32),
++    Struct(Vec<u32>),
++    Ptr(u32, u32),
++}
++
++fn lanes(t: &Ty) -> Option<usize> {
++    match t {
++        Ty::Vec(_, n) => Some(*n as usize),
++        Ty::Struct(v) => Some(v.len()),
++        _ => None,
++    }
++}
++
++/// Consume the translator's validated module. Each address must resolve to a
++/// declared push slot plus a constant non-negative byte offset. No host pointer
++/// is constructed from a shader value.
++pub(crate) fn analyze(code: &[u32], slot: impl Fn(u32) -> Option<u32>) -> Option<Plan> {
++    use V::*;
++    if code.len() > 4096 || code.first() != Some(&0x07230203) {
++        return None;
++    }
++    let n = *code.get(3)? as usize;
++    if n == 0 || n > 1024 {
++        return None;
++    }
++    let mut vals = vec![Unknown; n];
++    let mut types = vec![Ty::Other; n];
++    let mut offsets = std::collections::HashMap::new();
++    let mut g = Graph::default();
++    let mut output = None;
++    let mut pos = None;
++    let mut builtins = Vec::new();
++    let mut pointers = vec![None; n];
++    let mut locals = vec![None; n];
++    let (mut fun, mut entry, mut glsl, mut returned) = (false, None, None, false);
++    let mut conditional: Option<(u32, u32, u32)> = None;
++    let mut labels = 0;
++    let mut ended = false;
++    let mut code = code.get(5..)?;
++    while !code.is_empty() {
++        let (op, len) = (code[0] & 65535, (code[0] >> 16) as usize);
++        let w = code.get(1..len)?;
++        code = code.get(len..)?;
++        let at = |i: usize| w.get(i).map(|&x| x as usize);
++        let val = |i: usize| vals.get(at(i)?);
++        let ty = |i: usize| types.get(at(i)?);
++        let get = |i: usize| w.get(i).copied();
++        let v = match op {
++            17 | 14 | 3 | 5 | 6 | 19 | 20 | 33 | 71 | 72 | 11 | 15 if !fun => {
++                match op {
++                    11 if w.get(1..) == Some(&[0x4c534c47, 0x6474732e, 0x3035342e, 0]) => {
++                        glsl = get(0)
++                    }
++                    15 => {
++                        if entry.is_some() || get(0)? != 0 {
++                            return None;
++                        }
++                        entry = get(1);
++                    }
++                    71 if get(1)? == 11 => {
++                        builtins.push((get(0)?, get(2)?));
++                        if get(2)? == 0 && pos.replace(get(0)?).is_some() {
++                            return None;
++                        }
++                    }
++                    71 if matches!(get(1)?, 5300 | 0 | 11 | 40) => return None,
++                    72 if get(2)? == 35 => {
++                        offsets.insert((get(0)?, get(1)?), get(3)?);
++                    }
++                    72 if get(2)? == 11 => return None,
++                    _ => {}
++                }
++                continue;
++            }
++            21 | 22 | 23 | 30 | 32 if !fun => {
++                let t = match op {
++                    21 if get(1)? == 32 => Ty::U32,
++                    21 if get(1)? == 64 => Ty::U64,
++                    22 if get(1)? == 32 => Ty::F32,
++                    23 if (2..=4).contains(&get(2)?) => Ty::Vec(get(1)?, get(2)?),
++                    30 if w.len() <= 17 => Ty::Struct(w[1..].to_vec()),
++                    32 => Ty::Ptr(get(1)?, get(2)?),
++                    _ => return None,
++                };
++                *types.get_mut(at(0)?)? = t;
++                continue;
++            }
++            54 if !fun && entry == get(1) => {
++                fun = true;
++                continue;
++            }
++            248 if fun => {
++                labels += 1;
++                if labels > 1 {
++                    let (yes, end, ref mut phase) = conditional.as_mut()?;
++                    if (*phase == 0 && get(0)? == *yes) || (*phase == 2 && get(0)? == *end) {
++                        *phase += 1;
++                    } else {
++                        return None;
++                    }
++                }
++                continue;
++            }
++            247 if fun && conditional.is_none() => {
++                conditional = Some((0, get(0)?, 0u32));
++                continue;
++            }
++            250 if fun => {
++                let (yes, end, phase) = conditional.as_mut()?;
++                if *phase != 0 || *yes != 0 || *end != get(2)? || get(1)? == 0 {
++                    return None;
++                }
++                *yes = get(1)?;
++                continue;
++            }
++            249 if fun => {
++                let (_, end, phase) = conditional.as_mut()?;
++                if *phase != 1 || *end != get(0)? {
++                    return None;
++                }
++                *phase = 2;
++                continue;
++            }
++            253 if fun && conditional.is_none_or(|(_, _, p)| p == 3) => {
++                returned = true;
++                continue;
++            }
++            56 if returned && code.is_empty() => {
++                ended = true;
++                break;
++            }
++            59 => {
++                let id = at(1)?;
++                let Ty::Ptr(storage, t) = *ty(0)? else {
++                    return None;
++                };
++                *pointers.get_mut(id)? = Some(storage);
++                match storage {
++                    9 => Push(t),
++                    7 if w.len() == 3 => Unknown,
++                    1 | 3 => Unknown,
++                    _ => return None,
++                }
++            }
++            1 => match lanes(ty(0)?) {
++                Some(n) => List(vec![Unknown; n]),
++                None => Unknown,
++            },
++            43 => match ty(0)? {
++                Ty::U32 => UInt(get(2)?),
++                Ty::F32 => g.add(Op::K(f32::from_bits(get(2)?)))?,
++                _ => return None,
++            },
++            44 | 80 => {
++                if w.len() > 18 {
++                    return None;
++                }
++                let parts = w
++                    .get(2..)?
++                    .iter()
++                    .map(|i| vals.get(*i as usize).cloned())
++                    .collect::<Option<Vec<_>>>()?;
++                match parts.as_slice() {
++                    [Lo(s, o), Upper(t, p)] if s == t && o == p => Address(*s, *o),
++                    _ if parts.len() == lanes(ty(0)?)? && parts.len() <= 16 => List(parts),
++                    _ => return None,
++                }
++            }
++            65 => {
++                if w.len() != 4 {
++                    return None;
++                }
++                let idx = val(3)?.int()?;
++                let (s, o, t) = match val(2)? {
++                    Push(t) => (None, 0, *t),
++                    Pointer(s, o, t) => (Some(*s), *o, *t),
++                    _ => return None,
++                };
++                let Ty::Struct(fields) = types.get(t as usize)? else {
++                    return None;
++                };
++                let at = o.checked_add(*offsets.get(&(t, idx))?)?;
++                let field = *fields.get(idx as usize)?;
++                if let Some(s) = s {
++                    Pointer(s, at, field)
++                } else {
++                    if !matches!(types.get(field as usize)?,Ty::Vec(j,2) if matches!(types.get(*j as usize)?,Ty::U32))
++                    {
++                        return None;
++                    }
++                    Base(slot(at)?)
++                }
++            }
++            61 => {
++                let id = at(2)?;
++                match val(2)? {
++                    Base(s) => List(vec![Lo(*s, 0), Hi(*s)]),
++                    Pointer(s, o, t) if *t == get(0)? => match ty(0)? {
++                        Ty::U32 => Word(*s, *o),
++                        Ty::Vec(t, n) if matches!(types.get(*t as usize)?, Ty::U32) => List(
++                            (0..*n)
++                                .map(|i| o.checked_add(i * 4).map(|b| Word(*s, b)))
++                                .collect::<Option<_>>()?,
++                        ),
++                        _ => return None,
++                    },
++                    _ if *pointers.get(id)? == Some(7) => locals.get(id)?.clone()?,
++                    _ if *pointers.get(id)? == Some(1) => Unknown,
++                    _ => return None,
++                }
++            }
++            62 if fun => {
++                let (id, value) = (at(0)?, val(1)?.clone());
++                match *pointers.get(id)? {
++                    Some(7) => {
++                        let out = locals.get_mut(id)?;
++                        *out = Some(if conditional.is_some_and(|(_, _, p)| p == 1) {
++                            g.bin(out.as_ref()?, &value, Op::Either)?
++                        } else {
++                            value
++                        });
++                    }
++                    Some(3) if Some(id as u32) == pos => {
++                        if output.is_some() || conditional.is_some_and(|(_, _, p)| p != 3) {
++                            return None;
++                        }
++                        output = Some(value);
++                    }
++                    Some(3) => {}
++                    _ => return None,
++                }
++                continue;
++            }
++            81 => {
++                if w.len() != 4 {
++                    return None;
++                }
++                val(2)?.get(get(3)?)?
++            }
++            82 => {
++                if w.len() != 5 {
++                    return None;
++                }
++                let List(mut a) = val(3)?.clone() else {
++                    return None;
++                };
++                *a.get_mut(at(4)?)? = val(2)?.clone();
++                List(a)
++            }
++            79 => {
++                let (List(a), List(b)) = (val(2)?, val(3)?) else {
++                    return None;
++                };
++                let z = a.iter().chain(b).collect::<Vec<_>>();
++                List(
++                    w.get(4..)?
++                        .iter()
++                        .map(|i| z.get(*i as usize).map(|v| (*v).clone()))
++                        .collect::<Option<_>>()?,
++                )
++            }
++            77 => {
++                let List(a) = val(2)? else { return None };
++                let mut value = a.first()?.clone();
++                for alt in a.iter().skip(1) {
++                    value = g.bin(&value, alt, Op::Either)?;
++                }
++                value
++            }
++            124 => match (ty(0)?, val(2)?) {
++                (Ty::F32, Word(s, o)) => g.add(Op::Param(*s, *o))?,
++                (Ty::U64, Address(s, o)) => Address(*s, *o),
++                _ => return None,
++            },
++            149 => match (val(2)?, val(3)?) {
++                (Lo(s, 0), UInt(k)) if *k >= 0x80000000 => List(vec![Lo(*s, *k), Carry(*s, *k)]),
++                _ => return None,
++            },
++            128 => match (val(2)?, val(3)?) {
++                (Hi(s), Carry(t, k)) if s == t => Upper(*s, *k),
++                _ => return None,
++            },
++            120 => match (ty(0)?, val(2)?) {
++                (Ty::Ptr(5349, t), Address(s, k)) => Pointer(*s, k.checked_sub(1 << 31)?, *t),
++                _ => return None,
++            },
++            127 => g.neg(val(2)?)?,
++            129 => g.bin(val(2)?, val(3)?, Op::Add)?,
++            133 => g.bin(val(2)?, val(3)?, Op::Mul)?,
++            136 => g.bin(val(2)?, val(3)?, Op::Div)?,
++            12 if get(2) == glsl && get(3)? == 50 => {
++                let a = g.bin(val(4)?, val(5)?, Op::Mul)?;
++                g.bin(&a, val(6)?, Op::Add)?
++            }
++            169 => g.bin(val(3)?, val(4)?, Op::Either)?,
++            166 | 170 | 172 | 186 | 199 => Unknown,
++            _ => return None,
++        };
++        // Bound the depth and size of composite intermediates before cloning them.
++        if let List(items) = &v {
++            if items.len() > 16
++                || items.iter().any(
++                    |v| matches!(v,List(a) if a.len()>4 || a.iter().any(|v|matches!(v,List(_)))),
++                )
++            {
++                return None;
++            }
++        }
++        *vals.get_mut(at(1)?)? = v;
++    }
++    if !ended
++        || !returned
++        || pos.is_none()
++        || builtins.iter().any(|(_, k)| matches!(k, 9 | 10 | 4432))
++    {
++        return None;
++    }
++    let List(v) = output? else { return None };
++    if v.len() != 4 || !matches!(g.0.get(v[3].scalar()?)?,Op::K(f) if *f==1.) {
++        return None;
++    }
++    let xy = [v[0].scalar()?, v[1].scalar()?];
++    let mut needed = (1u128 << xy[0]) | (1u128 << xy[1]);
++    for (i, op) in g.0.iter().enumerate().rev() {
++        if needed & (1u128 << i) == 0 {
++            continue;
++        }
++        match *op {
++            Op::Either(a, b) | Op::Mul(a, b) | Op::Add(a, b) | Op::Div(a, b) => {
++                needed |= (1u128 << a) | (1u128 << b)
++            }
++            Op::Neg(a) => needed |= 1u128 << a,
++            _ => {}
++        }
++    }
++    Some(Plan {
++        nodes: g.0,
++        xy,
++        needed,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // Build the intervals of both sides of a quad from a scale, shear and translation,
++    // independent of index order or inclusion of the optional expansion.
++    fn transform() -> Plan {
++        use Op::*;
++        let nodes = vec![
++            K(0.),
++            K(1.),
++            Either(0, 1),
++            Param(0, 0),
++            Param(0, 4),
++            Param(0, 8),
++            Param(0, 12),
++            Param(0, 16),
++            Param(0, 20),
++            Mul(2, 3),
++            Mul(2, 5),
++            Add(9, 10),
++            Add(11, 7),
++            Mul(2, 4),
++            Mul(2, 6),
++            Add(13, 14),
++            Add(15, 8),
++        ];
++        Plan {
++            nodes,
++            xy: [12, 16],
++            needed: (1 << 17) - 1,
++        }
++    }
++
++    #[test]
++    fn moving_rotated_and_reflected_corners_are_inside() {
++        let p = transform();
++        for k in 0..128 {
++            let angle = (k as f32) * 0.13;
++            let (s, c) = angle.sin_cos();
++            let matrix = [0.15 * c, 0.15 * s, 0.22 * s, -0.22 * c, 0.62 * s, 0.51 * c];
++            let [x, y, w, h] = p
++                .rect([14, 17, 3408, 2272], &mut |_, o| {
++                    Some(matrix[(o / 4) as usize].to_bits())
++                })
++                .unwrap();
++            for (u, v) in [(1., 0.), (0., 0.), (1., 1.), (0., 1.), (0.25, 0.62)] {
++                let x0 = matrix[0].mul_add(u, matrix[2].mul_add(v, matrix[4]));
++                let y0 = matrix[1].mul_add(u, matrix[3].mul_add(v, matrix[5]));
++                let sx = 14. + 1704. * (1. + x0);
++                let sy = 17. + 1136. * (1. - y0);
++                assert!((x as f32) <= sx && sx <= (x + w) as f32);
++                assert!((y as f32) <= sy && sy <= (y + h) as f32);
++            }
++        }
++    }
++
++    #[test]
++    fn missing_unstable_nonfinite_or_singular_inputs_bail_out() {
++        let p = transform();
++        let v = [0, 0, 3408, 2272];
++        assert!(p.rect(v, &mut |_, _| None).is_none());
++        for bad in [f32::NAN, f32::INFINITY, 1e30, f32::from_bits(1)] {
++            assert!(p.rect(v, &mut |_, _| Some(bad.to_bits())).is_none());
++        }
++        let p = Plan {
++            nodes: vec![Op::K(1.), Op::K(0.), Op::Div(0, 1)],
++            xy: [2, 1],
++            needed: 7,
++        };
++        assert!(p.rect(v, &mut |_, _| None).is_none());
++        assert!(p.rect([0, 0, 0, 2272], &mut |_, _| None).is_none());
++    }
++
++    #[test]
++    fn pure_position_path_only() {
++        // The input is a synthetic single-entry vertex module with a literal Position.
++        let mut words = vec![0x07230203, 0x10000, 0, 16, 0];
++        for (code, args) in [
++            (17, vec![1]),
++            (14, vec![0, 1]),
++            (15, vec![0, 9, 0x6e69616d, 0, 5]),
++            (71, vec![5, 11, 0]),
++            (19, vec![1]),
++            (22, vec![2, 32]),
++            (23, vec![3, 2, 4]),
++            (32, vec![4, 3, 3]),
++            (59, vec![4, 5, 3]),
++            (43, vec![2, 6, 0]),
++            (43, vec![2, 7, 1f32.to_bits()]),
++            (44, vec![3, 8, 6, 6, 6, 7]),
++            (33, vec![11, 1]),
++            (54, vec![1, 9, 0, 11]),
++            (248, vec![10]),
++            (62, vec![5, 8]),
++            (253, vec![]),
++            (56, vec![]),
++        ] {
++            words.push((((args.len() + 1) as u32) << 16) | code);
++            words.extend(args);
++        }
++        let p = analyze(&words, |_| None).unwrap();
++        assert_eq!(
++            p.rect([0, 0, 3408, 2272], &mut |_, _| None),
++            Some([1703, 1135, 2, 2])
++        );
++        for i in 0..words.len() {
++            assert!(analyze(&words[..i], |_| None).is_none());
++        }
++        let mut different_w = words.clone();
++        let i = different_w
++            .iter()
++            .position(|&a| a == 1f32.to_bits())
++            .unwrap();
++        different_w[i] = 2f32.to_bits();
++        assert!(analyze(&different_w, |_| None).is_none());
++        words.insert(words.len() - 2, (1 << 16) | 246);
++        assert!(analyze(&words, |_| None).is_none());
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index fbc55ca643d5b8100334ea10bf0e550584953442..933e60148e5c0ab058a57b02211f5f793589abfe 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -60,6 +60,7 @@ mod over;
+ mod own;
+ mod pass;
+ mod coverage_probe;
++mod geometry;
+ mod pass_trace;
+ mod pipeline;
+ mod pixel_format_info;
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 22a10890da37d3ad486eab984e3c58b1ef607e0f..27112112d13d49839c2dd677ca933d257dc70b63 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -521,6 +521,7 @@ impl Addresses {
+ 
+ /// What a draw of a content supplies, from the translator.
+ pub(crate) struct Draws {
++    pub(crate) geometry: Option<Box<crate::geometry::Plan>>,
+     /// Each buffer slot a function uses: its function's table ([`VERTEX`], [`FRAGMENT`],
+     /// [`OBJECT`] or [`MESH`]), its index and its access.
+     pub(crate) buffers: Vec<(usize, u32, Access)>,
+@@ -2429,7 +2430,39 @@ fn draws(
+     let vertex_writes = translated.writes_unbound_resources
+         || (buffers.iter().chain(&textures))
+             .any(|&(table, _, access)| table != FRAGMENT && access.writes());
++    // Only the ordinary vertex ABI is eligible. Read constant offsets exclusively
++    // from the fields which this very compilation pushes, never a guessed slot.
++    let geometry = if !mesh
++        && pushed
++        && !vertex_writes
++        && !translated.writes_memory
++        && pipeline.graphics.tessellation.is_none()
++        && bindings.is_empty()
++    {
++        pipeline
++            .stages
++            .iter()
++            .find(|s| s.stage == metal2vulkan::vk::ShaderStage::VERTEX)
++            .and_then(|s| {
++                crate::geometry::analyze(&s.spirv, |at| {
++                    fields
++                        .iter()
++                        .find_map(|&(place, table, value)| match (place, table, value) {
++                            (
++                                DrawPlace::Push(offset),
++                                VERTEX,
++                                FieldValue::BufferAddress { slot, .. },
++                            ) if offset == at => Some(slot),
++                            _ => None,
++                        })
++                })
++            })
++            .map(Box::new)
++    } else {
++        None
++    };
+     let draws = Draws {
++        geometry,
+         buffers,
+         textures,
+         queried,
+@@ -5070,6 +5103,21 @@ impl RenderPipelineState {
+         (masks[VERTEX], masks[FRAGMENT])
+     }
+ 
++    /// Pre-encode conservative upper bound. The caller must supply only words
++    /// that are immutable for the entire draw. Never reads a GPU buffer here.
++    #[doc(hidden)]
++    pub fn position_bounds(
++        &self,
++        viewport: [i32; 4],
++        words: &mut dyn FnMut(u32, u32) -> Option<u32>,
++    ) -> Option<[u32; 4]> {
++        let compiled = &self.inner.compiled;
++        if compiled.draws.selects_viewport || compiled.discards() {
++            return None;
++        }
++        compiled.draws.geometry.as_ref()?.rect(viewport, words)
++    }
++
+     /// No Metal counterpart: whether draws with this pipeline statically read a colour attachment
+     /// in place (framebuffer fetch or own-pixel colour input), independent of dynamically bound
+     /// fragment textures.
+diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+index 0b7f22f35d0d306f646509b846a0b11039e0d845..70bd62387684e0fb4f4296e85b66ff00e21b2ab7 100644
+--- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
++++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+@@ -114,6 +114,7 @@ use metal2vulkan::pipeline::IndirectDrawLayout;
+ /// A content of `fields`, reading nothing else.
+ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+     Draws {
++        geometry: None,
+         buffers: Vec::new(),
+         textures: Vec::new(),
+         queried: Vec::new(),

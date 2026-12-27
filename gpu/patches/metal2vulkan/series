@@ -113,3 +113,4 @@ Runtime-prefer-ordered-color-reads-on-the-verified-M.patch
 Runtime-pair-cached-BGRA-surface-and-snapshot-layout.patch
 Trace-effective-render-areas-and-completed-GPU-inter.patch
 Measure-the-first-indexed-draw-with-retired-occlusio.patch
+Bound-supported-vertex-positions-with-conservative-i.patch
