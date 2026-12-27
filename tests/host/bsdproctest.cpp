@@ -97,7 +97,7 @@ namespace path {
 const char* root() { return g_root; }
 size_t root_len() { return strlen(g_root); }
 const char* process_cwd() { return g_cwd; }
-int resolve(const char* p, bool, char* out, char*, const char*, bool) {
+int resolve(const char* p, bool, char* out, char*, const char*, bool, bool) {
   if (!p) return -1;
   snprintf(out, path::kMax, "%s%s", g_root, p);
   return 0;
