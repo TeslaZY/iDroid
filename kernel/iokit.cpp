@@ -6348,6 +6348,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       Value m;
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
       std::vector<uint64_t> found = match_all(m);
+      if (strstr(g_exe_path, "Settings.app/") || strstr(g_exe_path, "TrackpadExtension") ||
+          strstr(g_exe_path, "MouseExtension") || strstr(g_exe_path, "SettingsAgent") ||
+          strstr(describe(m).c_str(), "ApplePreferenceIdentifier")) {
+        const char* base = strrchr(g_exe_path, '/');
+        logf("tp-settings: %s %u matched=%zu %.350s", base ? base+1 : g_exe_path,
+             rq.id, found.size(), describe(m).c_str());
+      }
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
       if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(found.empty() ? 0 : ipc::io_object_port(found[0]));
       else out.ports.push_back(ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(found))));

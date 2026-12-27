@@ -1406,6 +1406,11 @@ static void clear_assumed_identity();
   g_frame_thread_sent = false;
   exec_affinity(resolved);
   snprintf(g_exe_path, 1024, "%s", resolved);
+  if (strstr(resolved, "/System/Library/ExtensionKit/Extensions/") ||
+      strstr(resolved, "System Settings.app/Contents/MacOS/")) {
+    const char* component = strrchr(resolved, '/');
+    logf("tp-settings: launched %s", component ? component + 1 : resolved);
+  }
   // Opt-in rootless ElleKit / TweakInject injection into SpringBoard, UIKit apps and the
   // daemons tweaks name (load_tweak_daemons). Disabled by default. Both --sileo and --tweaks must be enabled; a guest process
   // setting DYLD_INSERT_LIBRARIES itself does not activate managed injection.
