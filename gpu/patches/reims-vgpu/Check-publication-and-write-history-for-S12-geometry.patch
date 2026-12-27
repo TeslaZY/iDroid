@@ -1,0 +1,510 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 07:28:40 +0800
+Subject: [PATCH] Check publication and write history for S12 geometry inputs
+
+Distinguish ordinary Shared inputs from internal uploads. Take only aligned data from a held merging copy whose CPU side is still authoritative. Decline unsettled, aliased and previously writable inputs and report refusal reasons by pass and draw. Retain the default-off S12 gate.
+
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../src/core/platform/resource.rs             |  63 ++++++-
+ .../src/rt_platform/buffer.rs                 | 174 ++++++++++++++++--
+ .../src/rt_platform/copied.rs                 |  87 +++++++++
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  |  71 +++++--
+ 4 files changed, 368 insertions(+), 27 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index fa35efed8449b5116d7d19be69b63d9c9e81cf41..2993c325382adb80608e71a6f9efb3cafacf4021 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -39,10 +39,69 @@ pub trait GpuResource<P: Platform>: Handle {
+     fn storage_mode(&self) -> u64;
+ }
+ 
++/// One observation in the S12 pre-encode proof. The word stays in the evaluator.
++/// Only the source flags, block-relative range and decision are traceable.
++#[doc(hidden)]
++#[derive(Default, Clone, Copy)]
++pub struct GeometryRead {
++    /// One proven input, never recorded.
++    pub value: Option<u32>,
++    /// Reasons for the former refusal as a bit mask.
++    pub legacy: u32,
++    /// Current refusal code, or zero on success.
++    pub reason: u32,
++    /// Lifetime id of the host copy, when known.
++    pub backing: u64,
++    /// First byte of the buffer inside the block.
++    pub offset: u64,
++    /// Logical length of the buffer in bytes.
++    pub length: u64,
++    /// Origin, heap flag, storage mode and copy kind.
++    pub source: u64,
++}
++
++impl GeometryRead {
++    /// Record the first lookup of each input and later failures. Never log index
++    /// or vertex values. Role 0 means an index, role n+1 a shader binding.
++    pub fn note(self, ticket: u64, draw: u64, role: u64, object: u64, byte: u64, width: u64) {
++        if ticket != 0 {
++            crate::s12::event(
++                65,
++                [
++                    ticket,
++                    draw,
++                    role,
++                    object,
++                    byte,
++                    width,
++                    u64::from(self.legacy),
++                    u64::from(self.reason),
++                    self.source,
++                    self.backing,
++                    self.offset,
++                    self.length,
++                ],
++            );
++        }
++    }
++}
++
+ /// `MTLBuffer` (with `MTLBufferSPI`).
+ pub trait Buffer<P: Platform>: GpuResource<P> {
+-    /// Internal immutable upload, never a general GPU mapping.
+-    fn upload_word(&self, _at: u64) -> Option<u32> { None }
++    /// A checked, command-scoped input. The default backend cannot prove it.
++    fn geometry_read(
++        &self,
++        _command: &P::CommandBuffer,
++        _color: &P::Texture,
++        _order: u32,
++        _at: u64,
++        _width: u64,
++    ) -> GeometryRead {
++        GeometryRead {
++            reason: 15,
++            ..GeometryRead::default()
++        }
++    }
+     /// sel: contents
+     /// The buffer's CPU address; core reads and writes through it (never NULL-checked).
+     fn contents(&self) -> HostPtr;
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 60b436a5a72f45f6cc78c70f98fab51d7e6c51cf..59dbeb63e7717f816f6829892de10cc90e9a9ab1 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -3575,21 +3575,91 @@ impl GpuResource<RtPlatform> for RtObj<RtBuffer> {
+ }
+ 
+ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
+-    fn upload_word(&self, at: u64) -> Option<u32> {
+-        // A setVertexBytes: slice belongs to the command's internal arena.
+-        // Ordinary Shared, Managed, GPU-produced or heap-backed inputs do not qualify.
+-        if !matches!(self.origin, 1 | 2) || self.in_heap || self.gpu_copy_apart() {
+-            return None;
+-        }
+-        let b = self.rt.get()?;
+-        if at.checked_add(4)? > b.length() {
+-            return None;
+-        }
+-        let c = self.copied()?;
+-        if c.block()?.id != b.block() {
+-            return None;
++    fn geometry_read(
++        &self,
++        command: &<RtPlatform as crate::core::platform::Platform>::CommandBuffer,
++        color: &<RtPlatform as crate::core::platform::Platform>::Texture,
++        order: u32,
++        at: u64,
++        width: u64,
++    ) -> crate::core::platform::resource::GeometryRead {
++        use crate::core::platform::resource::GeometryRead;
++        let made = self.rt.get();
++        let copied = self.copied();
++        let heap = self.in_heap;
++        let apart = self.gpu_copy_apart();
++        let storage = (self.options >> 4) & 15;
++        let kind = copied.map_or(0, |c| c.geometry_kind());
++        let mut out = GeometryRead {
++            source: u64::from(self.origin) | (u64::from(heap) << 4) | (storage << 8) | (kind << 16),
++            length: self.byte_length(),
++            ..GeometryRead::default()
++        };
++        // Report the old checks independently. Several can be true at once.
++        let tagged = matches!(self.origin, 1 | 2);
++        out.legacy = u32::from(!tagged)
++            | (u32::from(heap) << 1)
++            | (u32::from(apart) << 2)
++            | (u32::from(made.is_none()) << 3)
++            | (u32::from(copied.is_none()) << 5);
++        let mut read = || -> Result<u32, u32> {
++            let b = made.ok_or(1u32)?;
++            out.offset = b.offset();
++            if (at & !3).checked_add(4).is_none_or(|end| end > b.length()) {
++                out.legacy |= 16;
++            }
++            if !matches!(width, 2 | 4)
++                || at % width != 0
++                || at.checked_add(width).is_none_or(|end| end > b.length())
++            {
++                return Err(2);
++            }
++            let c = copied.ok_or(3u32)?;
++            out.backing = c.geometry_id();
++            if c.block().is_none_or(|block| block.id != b.block()) {
++                out.legacy |= 64;
++                return Err(4);
++            }
++            let byte = b.offset().checked_add(at).ok_or(5u32)?;
++            if byte % width != 0 {
++                return Err(5);
++            }
++            if apart || storage != 0 {
++                return Err(6);
++            }
++            if tagged && !heap && out.legacy == 0 {
++                return c
++                    .upload_word(byte & !3)
++                    .map(|v| {
++                        if width == 2 {
++                            (v >> ((byte & 2) * 8)) & 0xffff
++                        } else {
++                            v
++                        }
++                    })
++                    .ok_or(5);
++            }
++            if self.escaped_import.is_some() || self.exported.get().is_some() {
++                return Err(7);
++            }
++            if color.copied().is_some_and(|other| Arc::ptr_eq(c, other)) {
++                return Err(8);
++            }
++            if order != 0 {
++                return Err(order);
++            }
++            // This sees every earlier encoder in this recording, including heap
++            // and buffer aliases. Never wait for GPU work to make a hint.
++            if command.rt().wrote_block(b.block()) {
++                return Err(9);
++            }
++            c.geometry_word(byte, width)
++        };
++        match read() {
++            Ok(v) => out.value = Some(v),
++            Err(r) => out.reason = r,
+         }
+-        c.upload_word(b.offset().checked_add(at)?)
++        out
+     }
+ 
+     /// rt's: NULL for a Private buffer, as Metal's. A buffer in a dma-buf's block, which rt maps
+@@ -7361,6 +7431,82 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn geometry_inputs_from_a_published_shared_copy_on_vulkan() {
++        let platform = RtPlatform::new();
++        let device = platform.system_default_device().expect("rt device");
++        let queue = device.new_command_queue().expect("queue");
++        let on = OnFault::Return;
++        let command = || queue.command_buffer(on).unwrap().unwrap();
++        let desc = platform.texture_descriptor(&TextureDesc {
++            width: 4,
++            height: 4,
++            usage: 1,
++            ..TextureDesc::default()
++        });
++        let input = over_a_copy(&device, false);
++        let other = over_a_copy(&device, false);
++        let color = other
++            .buffer
++            .new_texture(on, &desc, 0, 256)
++            .unwrap()
++            .unwrap();
++        let alias = input
++            .buffer
++            .new_texture(on, &desc, 0, 256)
++            .unwrap()
++            .unwrap();
++        let cb = command();
++        let query = |order, at, width| input.buffer.geometry_read(&cb, &color, order, at, width);
++        let indices = [0u16, 1, 2, 2, 1, 3];
++        // SAFETY: six halfwords within the retained CPU mapping before publication.
++        unsafe {
++            std::ptr::copy_nonoverlapping(indices.as_ptr(), input.pages.as_ptr::<u16>(), 6);
++        }
++        for (i, &index) in indices.iter().enumerate() {
++            let r = query(0, 2 * i as u64, 2);
++            assert_eq!(r.legacy, 1);
++            assert_eq!((r.reason, r.value), (0, Some(u32::from(index))));
++        }
++        assert_eq!(query(0, 2, 4).reason, 2);
++        assert_eq!(query(0, u64::MAX - 1, 2).reason, 2);
++        for order in [20, 21, 22, 23, 24] {
++            assert_eq!(query(order, 0, 2).reason, order);
++        }
++        assert_eq!(input.buffer.geometry_read(&cb, &alias, 0, 0, 2).reason, 8);
++        let dest = device.new_buffer_of_length(on, 64, 0).unwrap().unwrap();
++        assert_eq!(dest.geometry_read(&cb, &color, 0, 0, 2).reason, 3);
++        let copy = BlitCmd::CopyBufferToBuffer {
++            source_buffer: Some(&input.buffer),
++            source_offset: 0,
++            destination_buffer: Some(&dest),
++            destination_offset: 0,
++            size: 12,
++        };
++        blit_and_wait(&queue, vec![copy]);
++        assert_eq!(read(dest.contents(), 12), read(input.pages, 12));
++        assert_eq!(query(0, 10, 2).value, Some(3));
++        let pending = command();
++        let enc = pending.blit_encoder(on).unwrap().unwrap();
++        let write = BlitCmd::CopyBufferToBuffer {
++            source_buffer: Some(&dest),
++            source_offset: 0,
++            destination_buffer: Some(&input.buffer),
++            destination_offset: 0,
++            size: 12,
++        };
++        assert!(enc.encode(on, write).unwrap().recorded());
++        assert!(enc.encode(on, BlitCmd::EndEncoding).unwrap().recorded());
++        assert_eq!(
++            input.buffer.geometry_read(&pending, &color, 0, 0, 2).reason,
++            9
++        );
++        drop(enc);
++        drop(pending);
++        input.mark(&queue);
++        assert_eq!(query(0, 0, 2).reason, 12);
++    }
++
+     impl OverACopy {
+         /// Where the copy's GPU writes reach its pages, its chunks first take their bases at the
+         /// commit of a command buffer of `queue` that declares the buffer for writing
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 67e6c4ef9433295b77e4073ea8ae4205641b9f0f..28a6d40de82c4aaa3d6e7e417bf74faaeef5db21 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -2093,6 +2093,56 @@ impl Copied {
+         0
+     }
+ 
++    pub(super) fn geometry_kind(&self) -> u64 {
++        match self.kind {
++            Kind::Merges => 1,
++            Kind::Drops => 2,
++            Kind::Unchanging {
++                copy_on_write: false,
++            } => 3,
++            Kind::Unchanging {
++                copy_on_write: true,
++            } => 4,
++        }
++    }
++    pub(super) fn geometry_id(&self) -> u64 {
++        self.detail
++    }
++
++    /// An ordinary Shared input is stable from the guest's publication until
++    /// completion under Metal's CPU/GPU synchronization contract. Its home can
++    /// nevertheless be older than its device bytes. A merging copy assigns a
++    /// base to every chunk a GPU writer may touch *before* submitting it, and
++    /// retains that bit through writeback and suballocation reuse. Never consult
++    /// the Vulkan bytes. The caller excludes pending producers and local writes.
++    pub(super) fn geometry_word(&self, byte: u64, width: u64) -> Result<u32, u32> {
++        if self.kind != Kind::Merges {
++            return Err(10);
++        }
++        let at = usize::try_from(byte).map_err(|_| 5u32)?;
++        if !matches!(width, 2 | 4)
++            || byte % width != 0
++            || at >= self.len
++            || self.home.as_ptr().align_offset(8) != 0
++        {
++            return Err(5);
++        }
++        let chunk = at / CHUNK;
++        let base = self.base.try_lock().ok_or(11u32)?;
++        if base.is_given(chunk) {
++            return Err(12);
++        }
++        // SAFETY: Merges holds aligned complete chunks until the last Arc goes;
++        // aligned 16/32-bit fields cannot straddle this 64-bit atom. Use the
++        // same atomic reader as the merge path, holding the base lock here.
++        let bits = unsafe { read_word(self.home.as_ptr().add(at & !7)) } >> ((at & 7) * 8);
++        Ok(if width == 2 {
++            u32::from(bits as u16)
++        } else {
++            bits as u32
++        })
++    }
++
+     /// Four bytes of a live encoder upload. Only called for internal upload-arena
+     /// ranges, retained until completion. Read the published CPU side, never the
+     /// Vulkan copy whose synchronization happens later in the submit path.
+@@ -2844,6 +2894,43 @@ mod tests {
+         unsafe { std::slice::from_raw_parts(at.as_ptr(), len) }.to_vec()
+     }
+ 
++    #[test]
++    fn geometry_inputs_require_current_unwritten_chunks() {
++        let len = 2 * CHUNK;
++        let mut pages = chunks(2);
++        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).unwrap();
++        // SAFETY: the aligned test pages remain alive until both copies drop.
++        let c = unsafe { copy_of(home, len, Kind::Merges) }.unwrap();
++        // SAFETY: the test owns both pages and no work is concurrent.
++        unsafe {
++            home.as_ptr().cast::<u64>().write(0x0003_0002_0001_0000u64);
++        }
++        assert_eq!(c.geometry_word(0, 2), Ok(0));
++        assert_eq!(c.geometry_word(2, 2), Ok(1));
++        assert_eq!(c.geometry_word(4, 4), Ok(0x00030002));
++        assert_eq!(c.geometry_word(1, 2), Err(5));
++        assert_eq!(c.geometry_word(len as u64, 2), Err(5));
++        assert_eq!(c.geometry_word(u64::MAX, 4), Err(5));
++        assert_eq!(c.geometry_word(0, 1), Err(5));
++        {
++            let _updating = c.base.lock();
++            assert_eq!(c.geometry_word(0, 2), Err(11));
++        }
++        assert_eq!(c.geometry_word(6, 2), Ok(3));
++        c.copy_in_use(std::iter::once(0..1), None);
++        assert_eq!(c.geometry_word(2, 2), Ok(1));
++        let mut writes = Ranges::EMPTY;
++        writes.add_chunks(0..1);
++        c.copy_in_use(std::iter::once(0..1), Some(&writes));
++        assert_eq!(c.geometry_word(0, 2), Err(12));
++        assert!(c.geometry_word(CHUNK as u64, 2).is_ok());
++        c.merge_back(std::iter::once(0..1));
++        assert_eq!(c.geometry_word(0, 2), Err(12));
++        // SAFETY: same pages with a separate test-only copy.
++        let d = unsafe { copy_of(home, len, Kind::Drops) }.unwrap();
++        assert_eq!(d.geometry_word(0, 2), Err(10));
++    }
++
+     /// The bytes past the copy's first `len` in its memory, as [`copy_of`] makes it.
+     const TAIL: usize = 64;
+ 
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 6fe5198a8dc27afb5acace05f1f06ed5b7a53178..690161fad749eb5b754a2cd3351530a1b3f8a233 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -4482,7 +4482,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                         ordinal += 1;
+                         scope
+                     });
+-                    self.framing_op((tag, body, &ops[len..]), cb, encoder, events)?;
++                    self.framing_op((tag, body, &ops[len..]), cb, encoder, events, chunk)?;
+                     drop(_trace);
+                     if tag == RGFX_OP_ENCODER_END {
+                         self.reconcile_laid(cb)?;
+@@ -4896,6 +4896,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+         mut ops: &[u8],
+         old: [u32; 4],
+         ticket: u64,
++        command: &P::CommandBuffer,
++        chunk: usize,
++        has_wait: bool,
+     ) -> Option<[u32; 4]> {
+         use reims_vgpu_graphics::ops::render::*;
+         use reims_vgpu_vulkan::core::platform::resource::{
+@@ -5028,16 +5031,39 @@ impl<P: Platform> GraphicsDecoder<P> {
+                         let mut failed = 0;
+                         let mut slot_mask = 0u64;
+                         let count = u32::try_from(draw.index_count).ok()?;
+-                        // Never use CPU contents of an arbitrary Metal index buffer.
+-                        // A missing or incomplete immutable word invalidates the proof.
++                        // A helper may walk a later chunk before the earlier part commits.
++                        // Only the first chunk, on the owner with a settled predecessor
++                        // order and no event wait, can use a published ordinary input.
++                        let order = if chunk != 0 {
++                            20
++                        } else if ndraw != 1 {
++                            21
++                        } else if has_wait || self.events_walked.get() != 0 {
++                            22
++                        } else if self.context.is_none()
++                            || self.mark.get().is_none()
++                            || self.turn.borrow().is_none()
++                        {
++                            23
++                        } else if !self.commits_at_once() {
++                            24
++                        } else {
++                            0
++                        };
+                         let mut index = |i: u32| {
+                             let at = draw.index_buffer_offset.checked_add(u64::from(i) * bytes)?;
+-                            let value = ib.upload_word(at & !3)?;
+-                            match bytes {
+-                                2 => Some((value >> ((at & 2) * 8)) & 0xffff),
+-                                4 => Some(value),
+-                                _ => None,
++                            let proof = ib.geometry_read(command, texture, order, at, bytes);
++                            if i == 0 || proof.value.is_none() {
++                                proof.note(
++                                    ticket,
++                                    u64::from(ndraw),
++                                    0,
++                                    draw.index_buffer_obj_id,
++                                    at,
++                                    bytes,
++                                );
+                             }
++                            proof.value
+                         };
+                         let proof = pipeline.indexed_position_bounds(
+                             viewport,
+@@ -5046,9 +5072,23 @@ impl<P: Platform> GraphicsDecoder<P> {
+                             &mut |slot, at| {
+                                 failed = 1;
+                                 let (id, base) = (*bindings.get(slot as usize)?)?;
+-                                slot_mask |= 1u64.checked_shl(slot)?;
++                                let bit = 1u64.checked_shl(slot)?;
++                                let first = slot_mask & bit == 0;
++                                slot_mask |= bit;
+                                 let buf = self.get_buffer(id).ok()??;
+-                                let word = buf.upload_word(base.checked_add(u64::from(at))?)?;
++                                let at = base.checked_add(u64::from(at))?;
++                                let input = buf.geometry_read(command, texture, order, at, 4);
++                                if first || input.value.is_none() {
++                                    input.note(
++                                        ticket,
++                                        u64::from(ndraw),
++                                        u64::from(slot) + 1,
++                                        id,
++                                        at,
++                                        4,
++                                    );
++                                }
++                                let word = input.value?;
+                                 failed = 0;
+                                 Some(word)
+                             },
+@@ -5137,6 +5177,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         cb: &P::CommandBuffer,
+         encoder: &mut Option<OpenEncoder<P>>,
+         events: &mut EventOps,
++        walk_chunk: usize,
+     ) -> RaiseResult<()> {
+         match tag {
+             RGFX_OP_ENCODER_BEGIN_RENDER => {
+@@ -5167,7 +5208,15 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 let mode = reims_vgpu_vulkan::s12::geometry_mode();
+                 if matches!(mode, 1 | 2) {
+                     if let Some([0, 0, w, h]) = area {
+-                        if let Some(local) = self.geometry_hint(body, rest, [0, 0, w, h], id) {
++                        if let Some(local) = self.geometry_hint(
++                            body,
++                            rest,
++                            [0, 0, w, h],
++                            id,
++                            cb,
++                            walk_chunk,
++                            !events.waits.is_empty(),
++                        ) {
+                             reims_vgpu_vulkan::s12::add(104, 1);
+                             if id != 0 {
+                                 reims_vgpu_vulkan::s12::event(

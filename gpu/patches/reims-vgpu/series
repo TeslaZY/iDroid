@@ -72,3 +72,4 @@ Pair-full-scissor-indexed-draws-with-S12-coverage-me.patch
 Gate-local-render-hints-on-verified-vertex-bounds-in.patch
 Report-indexed-geometry-rejection-stages-on-S12-pass.patch
 Use-strict-placement-for-cached-IOSurface-images.patch
+Check-publication-and-write-history-for-S12-geometry.patch
