@@ -67,3 +67,4 @@ Exercise-a-shared-A8-backing-through-strided-views-a.patch
 Distinguish-texture-views-from-new-cache-generations.patch
 Test-Vulkan-surface-visibility-across-CPU-writes-and.patch
 Keep-render-bounds-when-no-draw-consumes-a-scissor-a.patch
+Pair-wire-scissors-split-submissions-and-display-sur.patch

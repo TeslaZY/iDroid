@@ -1,0 +1,517 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 04:11:18 +0800
+Subject: [PATCH] Trace effective render areas and completed GPU intervals for
+ tagged passes
+
+Reuse device-local timestamp pairs only after retirement. Report the Vulkan begin rectangle and every executed BGRA preload separately from the caller hint.
+
+Upstream-Status: Inappropriate [local S12 instrumentation]
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs    |   6 +
+ crates/metal2vulkan-runtime/src/device.rs     |   4 +
+ crates/metal2vulkan-runtime/src/pass.rs       |  17 ++
+ crates/metal2vulkan-runtime/src/pass_trace.rs | 223 +++++++++++++++++-
+ .../src/render_encoder.rs                     |  16 +-
+ .../metal2vulkan-runtime/src/render_pass.rs   |   1 +
+ 6 files changed, 249 insertions(+), 18 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index b48f73eec5c33f9eeefa7bb3f545357783046c9c..eeaa57da09914a99f5f5d9b078d976f68b36f839 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -2032,6 +2032,12 @@ impl Building {
+         self.gpu.is_empty() && self.presents.is_empty()
+     }
+ 
++    pub(crate) fn trace_area(&mut self) {
++        if self.gpu.trace.is_none() {
++            self.gpu.trace = Some(crate::pass_trace::Trace::area_only());
++        }
++    }
++
+     pub(crate) fn pass_trace(&mut self) -> Option<&mut crate::pass_trace::Trace> {
+         self.gpu.trace.as_deref_mut()
+     }
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 84e4b5e0a2ec2fba4a4d3ae55f925ad5ef512dd6..b9762d28db1d000087d6b27c8070697e68de72bd 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -696,6 +696,8 @@ pub(crate) struct Core {
+     pub(crate) reaper: Reaper,
+     /// The timestamp pools every command buffer takes its pair of queries from.
+     pub(crate) stamps: StampPools,
++    /// Dedicated to pass samples. Never borrow the scheduler's timestamp slots.
++    pub(crate) area_stamps: StampPools,
+     /// The occlusion query pools command buffers take their visibility results' queries from.
+     pub(crate) occlusion: OcclusionPools,
+     /// The pools command buffers take their sets of set 0 from (`crate::bound`).
+@@ -1730,6 +1732,7 @@ impl Device {
+             done,
+             reaper,
+             stamps: StampPools::new(),
++            area_stamps: StampPools::new(),
+             occlusion: OcclusionPools::new(),
+             buffer_sets: crate::bound::SetPools::new(crate::bound::Kind::Buffers),
+             input_sets: crate::bound::SetPools::new(crate::bound::Kind::Inputs),
+@@ -3203,6 +3206,7 @@ impl Drop for Core {
+         self.imports.destroy(&self.device);
+         self.settle.destroy(&self.device);
+         self.stamps.destroy(&self.device, &self.counters);
++        self.area_stamps.destroy(&self.device, &self.counters);
+         self.occlusion.destroy(&self.device, &self.counters);
+         self.buffer_sets.destroy(&self.device, &self.counters);
+         self.input_sets.destroy(&self.device, &self.counters);
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 1eeebb4a533ca430d19c61439d7d7cff06531823..3880f7736d5ad4a478e530a168304bca802d3d69 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -484,6 +484,10 @@ pub struct RenderPassDescriptor {
+     /// any depth/stencil attachment loads or has `StoreAction::DontCare`, no resolves, no YCbCr or
+     /// stand-in copies). `None` renders the full pass reach.
+     pub render_area_hint: Option<[u32; 4]>,
++    /// S12 diagnostics only. The sink receives the caller's opaque pass id
++    /// and numeric records. It must not wait for the GPU or call this library.
++    #[doc(hidden)]
++    pub area_probe: Option<(u64, fn(u64, u64, [u64; 10]))>,
+     /// No Metal counterpart: optional Vulkan hint that at least one draw in this pass reads a
+     /// colour attachment in place (`[[color(n)]]`). On `separate_input_stores`, lets an inline pass
+     /// open directly in its two-subpass `own_inputs` form instead of starting in single-subpass
+@@ -1235,6 +1239,7 @@ pub(crate) struct Pass {
+     /// (aligned up to the driver's granularity, clamped to `reach`). Full `(0, 0, reach)` unless
+     /// narrowed by [`RenderPassDescriptor::render_area_hint`].
+     pub(crate) render_area: vk::Rect2D,
++    pub(crate) area_probe: Option<(u64, fn(u64, u64, [u64; 10]))>,
+     /// Attachments whose stores the final rendering may omit.
+     pub(crate) discard: DiscardMask,
+     /// Every attachment's samples, one bit: the pass refuses attachments of two counts.
+@@ -1284,6 +1289,7 @@ impl Default for Pass {
+             area: [0; 2],
+             reach: [0; 2],
+             render_area: vk::Rect2D::default(),
++            area_probe: None,
+             discard: DiscardMask::EMPTY,
+             samples: vk::SampleCountFlags::empty(),
+             layers: 1,
+@@ -1643,6 +1649,16 @@ impl Pass {
+             },
+             self.reach,
+         );
++        crate::pass_trace::aligned(
++            self,
++            discard,
++            area,
++            vk::Extent2D {
++                width: REACH,
++                height: REACH,
++            },
++            false,
++        );
+         let mut info = vk::RenderingInfo::default()
+             .flags(flags)
+             .render_area(area)
+@@ -2211,6 +2227,7 @@ impl Pass {
+             self.area[axis] = area;
+             self.reach[axis] = area.next_multiple_of(REACH).min(level[axis]);
+         }
++        self.area_probe = d.area_probe;
+         self.render_area = vk::Rect2D {
+             offset: vk::Offset2D { x: 0, y: 0 },
+             extent: vk::Extent2D {
+diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
+index 38ba70a4c6f2669b2a36fc2e76dc3f9a29a57b00..f0ba23ad0e0e11553de6c7ec7d786086c2f98f46 100644
+--- a/crates/metal2vulkan-runtime/src/pass_trace.rs
++++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
+@@ -17,6 +17,11 @@ const MAX_SPANS: u32 = 256;
+ struct Span {
+     label: String,
+     interrupts: u32,
++    probe: Option<(u64, fn(u64, u64, [u64; 10]))>,
++    loads: u64,
++    pixels: u64,
++    rect: Option<vk::Rect2D>,
++    stamps: Option<times::Pair>,
+ }
+ 
+ /// A private, bounded query pool. Dropped command buffers never lend out unwritten queries.
+@@ -27,6 +32,7 @@ pub(crate) struct Trace {
+     spans: Vec<Span>,
+     open: bool,
+     truncated: bool,
++    log_line: bool,
+ }
+ 
+ fn sampled() -> bool {
+@@ -41,11 +47,51 @@ fn sampled() -> bool {
+     step != 0 && NEXT.fetch_add(1, Ordering::Relaxed).is_multiple_of(step)
+ }
+ 
++fn pair(x: u32, y: u32) -> u64 {
++    (u64::from(x) << 32) | u64::from(y)
++}
++fn xy(r: vk::Rect2D) -> u64 {
++    pair(r.offset.x as u32, r.offset.y as u32)
++}
++fn wh(r: vk::Rect2D) -> u64 {
++    pair(r.extent.width, r.extent.height)
++}
++
++/// Observe the exact rectangle supplied to Vulkan, including resumes and late stores.
++pub(crate) fn aligned(
++    pass: &Pass,
++    discard: DiscardMask,
++    area: vk::Rect2D,
++    grain: vk::Extent2D,
++    subpass: bool,
++) {
++    if let Some((tag, send)) = pass.area_probe {
++        let requested = pass.area_for_stores(discard);
++        send(
++            tag,
++            59,
++            [
++                xy(requested),
++                wh(requested),
++                xy(area),
++                wh(area),
++                pair(grain.width, grain.height),
++                u64::from(subpass),
++                0,
++                0,
++                0,
++                0,
++            ],
++        );
++    }
++}
++
+ impl Trace {
+     pub(crate) fn sample(device: &ash::Device) -> Option<Box<Self>> {
+         if !sampled() {
+             return None;
+         }
++
+         let recording = times::host_time();
+         let info = vk::QueryPoolCreateInfo::default()
+             .query_type(vk::QueryType::TIMESTAMP)
+@@ -56,6 +102,7 @@ impl Trace {
+         Some(Box::new(Self {
+             pool,
+             recording,
++            log_line: true,
+             committed: 0,
+             spans: Vec::new(),
+             open: false,
+@@ -63,6 +110,20 @@ impl Trace {
+         }))
+     }
+ 
++    /// Dealing one command buffer can put dozens of small parts in flight.
++    /// Allocate two slots per observed render rather than a pool per part.
++    pub(crate) fn area_only() -> Box<Self> {
++        Box::new(Self {
++            pool: vk::QueryPool::null(),
++            recording: times::host_time(),
++            committed: 0,
++            spans: Vec::new(),
++            open: false,
++            truncated: false,
++            log_line: false,
++        })
++    }
++
+     fn start(
+         &mut self,
+         device: &ash::Device,
+@@ -76,10 +137,17 @@ impl Trace {
+             return;
+         }
+         self.spans.push(Span {
+-            label: label(),
++            label: if self.log_line {
++                label()
++            } else {
++                String::new()
++            },
+             ..Span::default()
+         });
+         self.open = true;
++        if !self.log_line {
++            return;
++        }
+         // SAFETY: outside rendering, in the current primary. Every slot is reset and used once.
+         unsafe {
+             device.cmd_write_timestamp2(
+@@ -93,11 +161,15 @@ impl Trace {
+ 
+     pub(crate) fn render(
+         &mut self,
+-        device: &ash::Device,
++        core: &Core,
+         command: vk::CommandBuffer,
+         pass: &Pass,
+         desc: Option<&RenderPassDescriptor>,
+     ) {
++        if !self.log_line && desc.and_then(|d| d.area_probe).is_none() {
++            return;
++        }
++        let device = &core.device;
+         self.start(device, command, || {
+             let [w, h] = pass.reach;
+             let mut label = format!("R{w}x{h}");
+@@ -129,6 +201,63 @@ impl Trace {
+             }
+             label
+         });
++        let Some(d) = desc else { return };
++        let Some((tag, send)) = d.area_probe else {
++            return;
++        };
++        if !self.open {
++            send(tag, 56, [1; 10]);
++            return;
++        }
++        let span = self.spans.last_mut().unwrap();
++        span.probe = d.area_probe;
++        if !self.log_line {
++            span.stamps = core.area_stamps.take(device, &core.counters);
++            if let Some(q) = span.stamps {
++                // SAFETY: outside rendering, in the recording primary, freshly reset pair.
++                unsafe {
++                    device.cmd_write_timestamp2(
++                        command,
++                        vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
++                        q.pool,
++                        q.first,
++                    );
++                }
++            }
++        }
++        let [x, y, w, h] = d.render_area_hint.unwrap_or_default();
++        send(
++            tag,
++            54,
++            [
++                pair(x, y),
++                pair(w, h),
++                pair(pass.reach[0], pass.reach[1]),
++                xy(pass.render_area),
++                wh(pass.render_area),
++                pair(pass.area[0], pass.area[1]),
++                u64::from(pass.resolving),
++                u64::from(pass.samples.as_raw()),
++                u64::from(pass.objects.is_some()),
++                u64::from(d.render_area_hint.is_some()),
++            ],
++        );
++    }
++
++    pub(crate) fn preloaded(&mut self, rect: vk::Rect2D) {
++        if self.open {
++            let span = self.spans.last_mut().unwrap();
++            if let Some((tag, send)) = span.probe {
++                span.loads += 1;
++                span.pixels += u64::from(rect.extent.width) * u64::from(rect.extent.height);
++                span.rect = Some(rect);
++                send(
++                    tag,
++                    57,
++                    [span.loads, xy(rect), wh(rect), 0, 0, 0, 0, 0, 0, 0],
++                );
++            }
++        }
+     }
+ 
+     pub(crate) fn dispatch(
+@@ -137,6 +266,9 @@ impl Trace {
+         command: vk::CommandBuffer,
+         groups: Option<[u32; 3]>,
+     ) {
++        if !self.log_line {
++            return;
++        }
+         self.start(device, command, || match groups {
+             Some([x, y, z]) => format!("C{x}x{y}x{z}"),
+             None => "Cindirect".into(),
+@@ -168,12 +300,16 @@ impl Trace {
+ 
+     pub(crate) fn end(&mut self, device: &ash::Device, command: vk::CommandBuffer) {
+         if self.open {
+-            times::write_end(
+-                device,
+-                command,
+-                self.pool,
+-                (self.spans.len() as u32 - 1) * 2,
+-            );
++            if self.log_line {
++                times::write_end(
++                    device,
++                    command,
++                    self.pool,
++                    (self.spans.len() as u32 - 1) * 2,
++                );
++            } else if let Some(q) = self.spans.last().and_then(|s| s.stamps) {
++                times::write_end(device, command, q.pool, q.first);
++            }
+             self.open = false;
+         }
+     }
+@@ -217,15 +353,71 @@ impl Trace {
+         gpu_times: Option<(u64, u64)>,
+         retiring: u64,
+     ) {
+-        if let Some(line) = self.line(scheduled, gpu_times, retiring, |first| {
+-            // SAFETY: both queries belong to this sample, now complete. The read never waits.
++        let ticks = |first| {
++            // SAFETY: retirement after successful execution only. No wait flag.
+             let pair = unsafe { readback::timestamps(&core.device, self.pool, first) };
+             pair.map(|(a, b)| core.ticks.span(a, b))
+-        }) {
+-            let _ = writeln!(std::io::stderr().lock(), "{line}");
++        };
++        for (i, span) in self.spans.iter().enumerate() {
++            let Some((tag, send)) = span.probe else {
++                continue;
++            };
++            let valid = scheduled.is_some() && !self.open;
++            let ns = if self.log_line {
++                if valid {
++                    ticks(i as u32 * 2)
++                } else {
++                    None
++                }
++            } else if let Some(q) = span.stamps {
++                // A failed submission may have written only one query. Do not
++                // read it or recycle an uncertain pair. The device owns the pool.
++                if valid {
++                    // SAFETY: this pair is exclusive until after this read.
++                    let raw = unsafe { q.times(&core.device, &core.counters) };
++                    if raw.is_some() {
++                        times::reset(&core.device, q.pool, q.first, 2);
++                        core.area_stamps.give_back(q);
++                    }
++                    raw.map(|(a, b)| core.ticks.span(a, b))
++                } else {
++                    if retiring == 0 {
++                        core.area_stamps.give_back(q);
++                    }
++                    None
++                }
++            } else {
++                None
++            };
++            let (start, end) = gpu_times.unwrap_or_default();
++            let rect = span.rect.unwrap_or_default();
++            send(
++                tag,
++                55,
++                [
++                    xy(rect),
++                    wh(rect),
++                    span.loads,
++                    span.pixels,
++                    u64::from(span.interrupts),
++                    ns.unwrap_or(u64::MAX),
++                    start,
++                    end,
++                    u64::from(self.truncated),
++                    u64::from(valid),
++                ],
++            );
++        }
++        if self.log_line {
++            if let Some(line) = self.line(scheduled, gpu_times, retiring, |first| ticks(first)) {
++                let _ = writeln!(std::io::stderr().lock(), "{line}");
++            }
+         }
+         // SAFETY: only this recording used the pool. It has retired, or was never submitted.
+-        unsafe { core.device.destroy_query_pool(self.pool, None) };
++        if self.log_line {
++            // SAFETY: this pool belonged to the retiring logging trace alone.
++            unsafe { core.device.destroy_query_pool(self.pool, None) };
++        }
+     }
+ }
+ 
+@@ -233,16 +425,19 @@ impl Trace {
+ fn completed_passes_do_not_need_calibration() {
+     let trace = Trace {
+         pool: vk::QueryPool::null(),
++        log_line: true,
+         recording: 1,
+         committed: 2,
+         spans: vec![
+             Span {
+                 label: "R".into(),
+                 interrupts: 1,
++                ..Span::default()
+             },
+             Span {
+                 label: "C".into(),
+                 interrupts: 0,
++                ..Span::default()
+             },
+         ],
+         open: false,
+@@ -319,11 +514,13 @@ fn discard_label_reports_colour_depth_and_stencil_bits() {
+     for (mask, expected) in cases {
+         let mut trace = Trace {
+             pool: vk::QueryPool::null(),
++            log_line: true,
+             recording: 0,
+             committed: 0,
+             spans: vec![Span {
+                 label: "R".into(),
+                 interrupts: 0,
++                ..Span::default()
+             }],
+             open: true,
+             truncated: false,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 4cc85d0dcfe4228c03e9774251dce50be1553462..46f3c4ea72be1cb937e754e9670e964c85e2a283 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2141,12 +2141,15 @@ fn begin(
+     }
+     building.overs_after(overs_after(), false);
+     building.count(Metric::Passes);
++    let descriptor = match *source {
++        Source::New(d) => Some(d),
++        Source::Continued(_) => None,
++    };
++    if descriptor.is_some_and(|d| d.area_probe.is_some()) {
++        building.trace_area();
++    }
+     if let Some(trace) = building.pass_trace() {
+-        let descriptor = match *source {
+-            Source::New(d) => Some(d),
+-            Source::Continued(_) => None,
+-        };
+-        trace.render(&core.device, command, pass, descriptor);
++        trace.render(core, command, pass, descriptor);
+     }
+     if fragments || !unaliased.is_empty() {
+         let reach = if fragments {
+@@ -8543,6 +8546,9 @@ impl RenderCommandEncoder {
+             unsafe { self.pass.begin(&self.core.device, self.command, false) };
+             if let Some((p, a, block)) = preload {
+                 self.draw_preload(p, a, block);
++                if let Some(trace) = self.building().pass_trace() {
++                    trace.preloaded(a);
++                }
+             }
+         }
+         // A clear writes its attachment as a colour attachment (vkspec 1.4.366, 8.5, Render Pass
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 3e251608a08eaf5884e2961768666a78d6611523..377975bce52dd5068eca7eaddf59583ed0e2bf0e 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -1156,6 +1156,7 @@ impl Begun {
+             object.granularity,
+             pass.reach,
+         );
++        crate::pass_trace::aligned(pass, discard, area, object.granularity, true);
+         let info = vk::RenderPassBeginInfo::default()
+             .render_pass(object.pass)
+             .framebuffer(held.framebuffer.framebuffer)

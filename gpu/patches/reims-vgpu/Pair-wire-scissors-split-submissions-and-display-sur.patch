@@ -1,0 +1,409 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 04:11:18 +0800
+Subject: [PATCH] Pair wire scissors, split submissions and display surface
+ writers with pass timings
+
+Use a gated per-encoder ticket with original chunk order and per-command render counts so missing records never shift subsequent passes.
+
+Upstream-Status: Inappropriate [local S12 instrumentation]
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../src/rt_platform/command.rs                |  14 +-
+ crates/reims-vgpu-vulkan/src/s12.rs           |  43 ++++-
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 158 +++++++++++++++++-
+ crates/reims-vgpu/src/graphics/present.rs     |   5 +
+ guest/bundle/src/RgfxCommandObjects.mm        |   9 +
+ 5 files changed, 221 insertions(+), 8 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index 452dd52b4020303737655c594a393ff9fe9e69a4..2af341127e5fd5dceae13cc30c935898606b241a 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -618,6 +618,8 @@ fn finished(cb: &rt::CommandBuffer) -> bool {
+ 
+ /// `id<MTLCommandBuffer>` on metal2vulkan-runtime.
+ pub struct RtCommandBuffer {
++    // Allocated at first observed encoder or at commit, also for split parts.
++    pass_ticket: OnceLock<u64>,
+     /// rt's command buffer.
+     rt: rt::CommandBuffer,
+     /// rt's queue, which makes its parts.
+@@ -984,6 +986,7 @@ impl RtCommandBuffer {
+             flight: AtomicU64::new(0),
+         });
+         RtCommandBuffer {
++            pass_ticket: OnceLock::new(),
+             rt: made,
+             queue,
+             device,
+@@ -1520,7 +1523,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+         let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
+             let sel = "commit";
+             let cb=self.failure.work.get().map_or(0,|w|w.cb());
+-            let ticket=crate::s12::id();
++            let ticket=*self.pass_ticket.get_or_init(crate::s12::id);
+             let _cmd=crate::s12::Cmd::new(ticket);
+             crate::s12::event(20,[ticket,cb]);
+             if self.held.lock().committed {
+@@ -1851,10 +1854,17 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+             || -> RaiseResult<Option<<RtPlatform as Platform>::RenderEncoder>> {
+                 let _ = on;
+                 let sel = "renderCommandEncoderWithDescriptor:";
+-                let pass = match render_pass_descriptor.rt_pass() {
++                let mut pass = match render_pass_descriptor.rt_pass() {
+                     Ok(pass) => pass,
+                     Err(why) => return Ok(refused_metal(sel, &why)),
+                 };
++                let (id, _, _) = crate::s12::render_scope();
++                if id != 0 {
++                    let cb = self.failure.work.get().map_or(0, |w| w.cb());
++                    let part = *self.pass_ticket.get_or_init(crate::s12::id);
++                    crate::s12::event(53, [id, cb, part]);
++                    pass.area_probe = Some((id, crate::s12::pass_record));
++                }
+                 Ok(match self.rt.render_command_encoder(&pass) {
+                     Ok(encoder) => {
+                         super::precision::noted(sel, pass.precision_notes());
+diff --git a/crates/reims-vgpu-vulkan/src/s12.rs b/crates/reims-vgpu-vulkan/src/s12.rs
+index 6ffc128975e76e69047a16af4105862a51ff1056..bf21c0adeb402248f384d34c235496f67992144c 100644
+--- a/crates/reims-vgpu-vulkan/src/s12.rs
++++ b/crates/reims-vgpu-vulkan/src/s12.rs
+@@ -20,8 +20,12 @@ fn page()->usize {
+     *M.get_or_init(|| {
+         use std::os::fd::AsRawFd;
+         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
++        #[cfg(target_os="macos")]
++        let Some(path)=std::env::var_os("IDROID_S12_CAPTURE") else {return 0};
++        #[cfg(not(target_os="macos"))]
++        let path="/data/user/0/local.xring.o3.idroid/files/mac/root/private/var/tmp/idroid-s12-detail.bin";
+         let Ok(f)=std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW)
+-            .open("/data/user/0/local.xring.o3.idroid/files/mac/root/private/var/tmp/idroid-s12-detail.bin") else {return 0};
++            .open(path) else {return 0};
+         if !f.metadata().is_ok_and(|m|m.is_file()&&m.len()==67108864&&m.permissions().mode()&0o077==0){return 0}
+         // SAFETY: fixed size, app-private file stays mapped until host exit.
+         let p=unsafe{libc::mmap(std::ptr::null_mut(),67108864,libc::PROT_READ|libc::PROT_WRITE,libc::MAP_SHARED,f.as_raw_fd(),0)};
+@@ -113,3 +117,40 @@ impl Delta{
+   self.full+=u64::from((x.wrapping_sub(0x0101010101010101)&!x&0x8080808080808080)==0);
+  }
+ }
++
++/// This second gate keeps the larger records and timestamps off for ordinary samples.
++pub fn area_on() -> bool {
++    if !on() {
++        return false;
++    }
++    // SAFETY: on() checked the mapping. Word 127 is reserved before the ticket counter.
++    unsafe { (*(page() as *const AtomicU64).add(127)).load(Ordering::Acquire) == 1 }
++}
++
++thread_local! {
++    static CURRENT: std::cell::Cell<(u64,u64,u64)> = const { std::cell::Cell::new((0,0,0)) };
++}
++/// Installed only around opening one render encoder, never shared across workers.
++pub struct RenderScope((u64, u64, u64));
++impl RenderScope {
++    /// The original chunk order and the render ordinal inside it survive helper dispatch.
++    pub fn enter(chunk: usize, ordinal: u64) -> Self {
++        Self(CURRENT.with(|c| c.replace((id(), chunk as u64, ordinal))))
++    }
++}
++impl Drop for RenderScope {
++    fn drop(&mut self) {
++        CURRENT.with(|c| c.set(self.0));
++    }
++}
++/// Pass ticket and its position in the original walk.
++pub fn render_scope() -> (u64, u64, u64) {
++    CURRENT.with(|c| c.get())
++}
++/// Numeric callback called at pass begin and on retirement. No image or shader data.
++pub fn pass_record(id: u64, kind: u64, data: [u64; 10]) {
++    let mut row = [0; 11];
++    row[0] = id;
++    row[1..].copy_from_slice(&data);
++    event(kind, row);
++}
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 804a556c6b239e3b1b52c77d3960af0f615763e6..0f6f16a034fd30ddb29e1fbfac5d0631be388d19 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -2646,6 +2646,17 @@ impl<P: Platform> GraphicsDecoder<P> {
+         let Some(ops) = read::<RgfxCommandBuffer>(message).and_then(|m| ops_of(message, &m)) else {
+             return Ok(Err(DecodeError::Malformed));
+         };
++        if reims_vgpu_vulkan::s12::area_on() {
++            let mut stream = ops;
++            let mut count = 0u64;
++            while let Some((tag, _, size)) = next_op(stream) {
++                count += u64::from(tag == RGFX_OP_ENCODER_BEGIN_RENDER);
++                stream = &stream[size..];
++            }
++            reims_vgpu_vulkan::s12::event(49, [
++                cb_obj_id, queue_obj_id, seqno, count, stream.len() as u64,
++            ]);
++        }
+         // cenc: queue, seqno, its op bytes, then its ops, encoders, dispatches, fence updates and
+         // fence waits ([`walk_counts`]): its walk's start, on the thread that walks it and commits
+         // it, whose `cbcommit`s up to its `cbwalked` are its parts'
+@@ -3701,7 +3712,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         split: &mut Option<Splitting>,
+     ) -> RaiseResult<Result<(), DecodeError>> {
+         self.walk_begins(ops);
+-        self.walk_range(ops, cb, events, split)
++        self.walk_range(0, ops, cb, events, split)
+     }
+ 
+     /// What a command buffer's walk does once, before its first op, whatever ranges it is
+@@ -3730,6 +3741,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+     /// of it that starts at an encoder's begin, after what it does once ([`Self::walk_begins`]).
+     fn walk_range(
+         &self,
++        chunk: usize,
+         ops: &[u8],
+         cb: &mut P::CommandBuffer,
+         events: &mut EventOps,
+@@ -3738,7 +3750,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         // The rt platform's boot diagnostics total a refused draw by its process.
+         reims_vgpu_vulkan::rt_platform::diag::walk_context(self.context);
+         let mut encoder: Option<OpenEncoder<P>> = None;
+-        let walked = refusing(|| self.walk(ops, cb, &mut encoder, events, split));
++        let walked = refusing(|| self.walk(chunk, ops, cb, &mut encoder, events, split));
+         if let Some(open) = encoder.take() {
+             end_abandoned(open);
+         }
+@@ -3908,7 +3920,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         let clock = self.shared.platform.clock();
+         for k in (0..n).filter(|&k| !deal.helper[k]) {
+             let began = clock.now_mono();
+-            let outcome = self.walk_range(&ops[deal.chunks[k].clone()], cb, events, &mut None);
++            let outcome = self.walk_range(k, &ops[deal.chunks[k].clone()], cb, events, &mut None);
+             let walk = clock.now_mono().saturating_duration_since(began);
+             deal.stats.walk_here += walk;
+             // No helper took its chunks: they are walked here, as a whole walk goes on from the
+@@ -3925,7 +3937,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 }
+                 let rest = &ops[deal.chunks[1].start..];
+                 self.split_here(cb, split, rest)?;
+-                return self.walk_range(rest, cb, events, split);
++                return self.walk_range(1, rest, cb, events, split);
+             }
+             let walked = Walked {
+                 cb: None,
+@@ -3981,7 +3993,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+             }
+             let began = clock.now_mono();
+             let mut events = EventOps::default();
+-            let outcome = self.walk_range(&bytes[range], &mut cb, &mut events, &mut None);
++            let outcome = self.walk_range(at, &bytes[range], &mut cb, &mut events, &mut None);
+             let walked = Walked {
+                 cb: Some((cb, Some(place))),
+                 outcome,
+@@ -4437,6 +4449,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+     /// the buffer in parts ([`Self::split_here`]), each next part then `cb`.
+     fn walk(
+         &self,
++        chunk: usize,
+         mut ops: &[u8],
+         cb: &mut P::CommandBuffer,
+         encoder: &mut Option<OpenEncoder<P>>,
+@@ -4445,6 +4458,8 @@ impl<P: Platform> GraphicsDecoder<P> {
+     ) -> RaiseResult<Result<(), DecodeError>> {
+         #[cfg(test)]
+         let (mut index, hook) = (0, self.walk_hook());
++        let tracing = reims_vgpu_vulkan::s12::area_on();
++        let mut ordinal = 0;
+         while !ops.is_empty() {
+             let Some((tag, body, len)) = next_op(ops) else {
+                 return Ok(Err(DecodeError::Malformed));
+@@ -4462,7 +4477,13 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     if event && RgfxOpEvent::read_from_prefix(body).is_ok() {
+                         self.events_walked.set(self.events_walked.get() + 1);
+                     }
++                    let _trace = (tracing && tag == RGFX_OP_ENCODER_BEGIN_RENDER).then(|| {
++                        let scope = reims_vgpu_vulkan::s12::RenderScope::enter(chunk, ordinal);
++                        ordinal += 1;
++                        scope
++                    });
+                     self.framing_op((tag, body, &ops[len..]), cb, encoder, events)?;
++                    drop(_trace);
+                     if tag == RGFX_OP_ENCODER_END {
+                         self.reconcile_laid(cb)?;
+                         self.reconcile_shapes(cb)?;
+@@ -4902,6 +4923,10 @@ impl<P: Platform> GraphicsDecoder<P> {
+                         .flatten()
+                         .is_some_and(|p| p.uses_own_inputs())
+                 });
++                let (id, chunk, ordinal) = reims_vgpu_vulkan::s12::render_scope();
++                if id != 0 {
++                    trace_scissors(id, chunk, ordinal, body, rest, hints.render_area);
++                }
+                 if let Some(hint) = hints.render_area {
+                     pass.set_render_area_hint(hint);
+                 }
+@@ -5324,6 +5349,129 @@ struct RenderPassHints {
+     prefer_own_inputs: bool,
+ }
+ 
++/// Replay only the state relevant to clip attribution. This diagnostic scan
++/// cannot influence the hint. Keep the raw setters even after an early bailout.
++fn trace_scissors(
++    id: u64,
++    chunk: u64,
++    ordinal: u64,
++    body: &[u8],
++    mut ops: &[u8],
++    hint: Option<[u32; 4]>,
++) {
++    use reims_vgpu_graphics::ops::render::{
++        RGFX_OP_RENDER_SET_SCISSOR_RECT, RGFX_OP_RENDER_SET_SCISSOR_RECTS, RgfxOpSetScissorRect,
++        RgfxOpSetScissorRects, RgfxScissorRectElem,
++    };
++    use reims_vgpu_vulkan::s12::event;
++    let Ok((desc, _)) = RgfxRenderPassDesc::read_from_prefix(body) else {
++        return;
++    };
++    let color = body
++        .get(RGFX_RENDER_PASS_COLOR_OFFSET as usize..)
++        .filter(|_| desc.color_count != 0)
++        .and_then(|b| RgfxRenderPassColorAttachment::read_from_prefix(b).ok());
++    let (target, load, store) = color.map_or((0, 0, 0), |(a, _)| {
++        (
++            a.texture_obj_id,
++            u64::from(a.load_action),
++            u64::from(a.store_action),
++        )
++    });
++    let mut count = 0;
++    let mut draws = 0;
++    let mut complete = false;
++    while let Some((tag, payload, size)) = next_op(ops) {
++        if tag == RGFX_OP_ENCODER_END {
++            complete = true;
++            break;
++        }
++        let code = u64::from(tag);
++        let emit = |n: u64, i: u64, x: u64, y: u64, w: u64, h: u64| {
++            event(51, [id, count, code, n, i, x, y, w, h]);
++        };
++        let fail = |why| event(58, [id, count, code, why]);
++        if matches!(
++            tag,
++            RGFX_OP_SURFACE_USE
++                | RGFX_OP_SUBMITTED
++                | RGFX_OP_SURFACE_ORDER
++                | RGFX_OP_COMMIT_ORDER
++                | RGFX_OP_GUEST_TIMES
++                | RGFX_OP_UPLOADS_WRITTEN
++        ) {
++            // Same metadata as the hint scanner.
++        } else if op_group(tag) != RGFX_OP_GROUP_RENDER {
++            fail(1);
++        } else if tag == RGFX_OP_RENDER_SET_SCISSOR_RECT {
++            if let Ok((m, _)) = RgfxOpSetScissorRect::read_from_prefix(payload) {
++                emit(1, 0, m.x, m.y, m.width, m.height);
++            } else {
++                fail(2);
++            }
++        } else if tag == RGFX_OP_RENDER_SET_SCISSOR_RECTS {
++            if let Ok((m, mut tail)) = RgfxOpSetScissorRects::read_from_prefix(payload) {
++                if (1..=16).contains(&m.count)
++                    && tail.len() == m.count as usize * size_of::<RgfxScissorRectElem>()
++                {
++                    for i in 0..m.count {
++                        let Ok((r, rest)) = RgfxScissorRectElem::read_from_prefix(tail) else {
++                            fail(2);
++                            break;
++                        };
++                        emit(
++                            u64::from(m.count),
++                            u64::from(i),
++                            r.x,
++                            r.y,
++                            r.width,
++                            r.height,
++                        );
++                        tail = rest;
++                    }
++                } else {
++                    fail(2);
++                }
++            } else {
++                fail(2);
++            }
++        } else {
++            match render::classify_pass_op(tag, payload) {
++                render::PassOp::Draw => {
++                    event(52, [id, count, code, 0]);
++                    draws += 1;
++                }
++                render::PassOp::UnboundedDraw => {
++                    event(52, [id, count, code, 1]);
++                    draws += 1;
++                }
++                render::PassOp::Unbounded => fail(3),
++                _ => {}
++            }
++        }
++        count += 1;
++        ops = &ops[size..];
++    }
++    let [x, y, w, h] = hint.unwrap_or_default().map(u64::from);
++    event(
++        50,
++        [
++            id,
++            chunk,
++            ordinal,
++            target,
++            load,
++            store,
++            u64::from(desc.color_count),
++            draws,
++            (x << 32) | y,
++            (w << 32) | h,
++            count,
++            u64::from(complete),
++        ],
++    );
++}
++
+ /// Pre-scans the render ops of one pass (`ops`, immediately after `ENCODER_BEGIN_RENDER`) up to
+ /// `ENCODER_END` in a single linear pass, returning:
+ /// - `render_area`: `[x, y, width, height]` covering the union of every draw's explicit scissor
+diff --git a/crates/reims-vgpu/src/graphics/present.rs b/crates/reims-vgpu/src/graphics/present.rs
+index f6feccac1a545247cd2642de593e38c87d198642..441902fed7a175bdfbad82f8f933e75d61fdca59 100644
+--- a/crates/reims-vgpu/src/graphics/present.rs
++++ b/crates/reims-vgpu/src/graphics/present.rs
+@@ -523,6 +523,11 @@ impl<P: Platform> PresentQueue<P> {
+             let k=waiting.taken.at().as_nanos();
+             reims_vgpu_vulkan::s12::event(30,[k,display as u64,waiting.writers.len() as u64,waiting.fill.is_some() as u64,waiting.signal.is_some() as u64]);
+             for w in &waiting.writers{ reims_vgpu_vulkan::s12::event(31,[k,w.queue_obj_id,w.seqno]); }
++            if reims_vgpu_vulkan::s12::area_on() {
++                if let Shows::Surface(id, _) = &waiting.shows {
++                    reims_vgpu_vulkan::s12::event(36, [k, *id as u64]);
++                }
++            }
+         }
+         #[cfg(test)]
+         if let Some(stop) = self.before_push.lock().take() {
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index e6e592bdcf0d4876e5547e762d53769835c9cd9c..0adc4e7e448434a761e659171c5255de74effd7e 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -349,6 +349,15 @@ __attribute__((always_inline)) inline uint64_t rgfxNote(RgfxEncoder *enc, __unsa
+ 	}
+ 	__unsafe_unretained RgfxResource *r = (RgfxResource *)obj;
+ 	const bool surface = r->_rgfxSurfaceRoot != nil;
++    if (how == kRgfxWrites && surface && enc && s12::active() &&
++        __atomic_load_n(s12::page() + 127, __ATOMIC_ACQUIRE) == 1 &&
++        [obj isKindOfClass:[RgfxTexture class]]) {
++        __unsafe_unretained RgfxTexture *t = (RgfxTexture *)obj;
++        __unsafe_unretained RgfxTexture *root = r->_rgfxSurfaceRoot;
++        IOSurfaceRef io = root ? root.iosurface : nullptr;
++        s12::emit(19, enc->traceCB(), r->_objId, io ? IOSurfaceGetID(io) : 0,
++                  t.width, t.height, t.pixelFormat);
++    }
+ 	// Record large declared inputs even when neither copy path is live. Keep the
+ 	// trace bounded on small repeated glyphs. Never request a CPU mapping.
+ 	if (how == kRgfxBinds && enc != nullptr && s12::active() &&
