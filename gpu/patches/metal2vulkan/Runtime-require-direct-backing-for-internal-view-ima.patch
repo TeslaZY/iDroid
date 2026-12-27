@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 07:12:25 +0800
+Subject: [PATCH] Runtime: require direct backing for internal view images
+
+Port the strict placement check from ad94c295 to the S12 memory
+type predicates. Leave the guest heap rules alone. Advance the local
+runtime version to 2722 to distinguish strict placement from the
+separately built 5409 candidates.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/texture.rs | 86 ++++++++++++++++++++++
+ crates/metal2vulkan/src/cache/mod.rs       |  2 +-
+ 2 files changed, 87 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index d0db21baf0c3bf727fbaef96930517b9a67ca3f5..f682be88007408620921fb73fbc8cf26022c7343 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3049,6 +3049,54 @@ impl Device {
+         self.texture(descriptor, Reach::Views, source, None)
+     }
+ 
++    /// Internal backing for a surface whose first use fills its contents. Unlike a
++    /// guest heap, this block has no purpose unless the image binds to its bytes.
++    /// Return the texture and number of bytes held. On failure the caller can use
++    /// `new_texture_for_views` and the ordinary first-fill path.
++    ///
++    /// Returns `Gap::HeapTexture` before taking a block for incompatible types and
++    /// dedicated images. Other errors are the descriptor, block or binding errors.
++    pub fn new_placed_private_image_for_views(
++        &self,
++        descriptor: &TextureDescriptor,
++    ) -> Result<(Texture, u64), Error> {
++        let unfit = || {
++            Error::Unsupported(Gap::HeapTexture {
++                pixel_format: descriptor.pixel_format,
++            })
++        };
++        if descriptor.storage_mode != StorageMode::Private
++            || descriptor.texture_type != TextureType::Type2D
++        {
++            return Err(unfit());
++        }
++        let class = MemoryClass::Private;
++        let (requirements, dedicated) = self.heap_image_requirements(descriptor)?;
++        let ty = self.core().memory_type(class);
++        if !can_place_private_image(&requirements, dedicated, ty) {
++            return Err(unfit());
++        }
++        let fit = heap_fit(self.core(), descriptor, class, &requirements, dedicated)?;
++        let handle = self.take_block(class, fit.size.max(fit.align))?;
++        let block = self.block(handle.id)?;
++        if block.memory.own.is_some()
++            || block.memory.is_exported_dmabuf()
++            || block.memory.spilled()
++            || block.memory.memory_type() != ty
++        {
++            return Err(unfit());
++        }
++        let heap = HeapRange {
++            block: handle.id,
++            offset: 0,
++            len: handle.len,
++        };
++        // An actual Bind::Heap checks the created image against this block again.
++        // Going through heap_source here could turn a failed placement into HeapOwn.
++        let image = self.texture(descriptor, Reach::Views, Source::Heap(block, heap, 0), None)?;
++        Ok((image, handle.len))
++    }
++
+     /// The source of a texture placed at `offset` in `heap`: the heap's block, which the consumer
+     /// holds and which is a Private or Shared block of the pool's memory. Where an image cannot
+     /// bind to the block, or for a Shared heap without unified memory, the
+@@ -7798,6 +7846,14 @@ fn heap_image_can_bind(bits: u32, ty: u32, dedicated: bool, exported_dmabuf: boo
+     !exported_dmabuf && heap_image_fits_type(bits, ty, dedicated)
+ }
+ 
++// A successful logical heap query may still require HeapOwn. Only physical
++// placement can save an allocation for an internal surface image.
++fn can_place_private_image(r: &vk::MemoryRequirements, dedicated: bool, ty: u32) -> bool {
++    r.size != 0
++        && r.alignment.is_power_of_two()
++        && heap_image_fits_type(r.memory_type_bits, ty, dedicated)
++}
++
+ /// Rounds an image's memory size and alignment to the device's buffer-image granularity.
+ pub(crate) fn heap_size_and_align(
+     granularity: u64,
+@@ -14101,6 +14157,36 @@ mod explicit_in_block_tests {
+         ));
+     }
+ 
++    #[test]
++    fn internal_placement_needs_real_private_backing() {
++        let req = vk::MemoryRequirements {
++            size: 4096,
++            alignment: 256,
++            memory_type_bits: 0b1100,
++        };
++        assert!(can_place_private_image(&req, false, 2));
++        assert!(!can_place_private_image(&req, false, 1));
++        assert!(!can_place_private_image(&req, true, 2));
++        for bad in [
++            vk::MemoryRequirements::default(),
++            vk::MemoryRequirements { size: 0, ..req },
++            vk::MemoryRequirements {
++                alignment: 0,
++                ..req
++            },
++            vk::MemoryRequirements {
++                alignment: 3,
++                ..req
++            },
++            vk::MemoryRequirements {
++                memory_type_bits: 0,
++                ..req
++            },
++        ] {
++            assert!(!can_place_private_image(&bad, false, 2));
++        }
++    }
++
+     #[test]
+     fn exported_heap_requires_own_backing_even_for_a_matching_type() {
+         let bits = 1 << 4;
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 0043d530c4c9cce444d78f2e888492f77833940a..27b439031e4ae24404bff0186b7c087ad0b71788 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 648;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2718;
++pub const RUNTIME_VERSION: u32 = 2722;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

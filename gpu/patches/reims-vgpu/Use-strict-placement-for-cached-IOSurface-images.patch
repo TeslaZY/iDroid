@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 07:12:25 +0800
+Subject: [PATCH] Use strict placement for cached IOSurface images
+
+An unplaceable image can have a valid logical heap size. Ask the
+runtime for an image bound to a real block or let the existing shape
+cache choose its ordinary image and first-fill path. Avoid reserving
+an unused Private block throughout a cached image lifetime.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../src/rt_platform/texture.rs                | 52 ++++++++++++-------
+ 1 file changed, 33 insertions(+), 19 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+index d1a4bc7a980f074f1451d762fb02e2baa52e66e9..15dfc7f6eb7831f67b3e3af97c534ca78d74f9c1 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+@@ -27,10 +27,10 @@
+ //!
+ //! **Placed images for views.** A shape's image may be placed instead
+ //! (`ApiPlatform::placed_shape_image`, [`RtObj::new_placed_texture_for_views`]): rt's texture for
+-//! views bound at the start of a Private block of its own (rt's `take_block` and
+-//! `new_heap_texture_for_views`), the block `max(size, align)` bytes of the image's
+-//! `heap_texture_size_and_align`, so its base, which rt aligns to the block's length rounded up
+-//! to a power of two, is aligned for the image. rt clears no placed image: its bytes are the
++//! views bound at the start of a Private block of its own. The runtime's
++//! `new_placed_private_image_for_views` checks physical compatibility before taking that block.
++//! A logical heap texture with separate backing would keep an unused block alive with the
++//! image. Here the ordinary image path handles that case. rt clears no placed image: its bytes are the
+ //! block's as they are, which the caller fills before anything reads them. The texture holds the
+ //! block, and the block goes back to rt as the image does. Counted with the blocks' bytes
+ //! ([`PLACED_IMAGES_CODE`], [`PLACED_IMAGE_BYTES_CODE`]); one rt places none of is counted by its
+@@ -1252,21 +1252,7 @@ impl RtObj<RtDevice> {
+     fn placed_image_for_views(&self, desc: &TextureDesc) -> Option<RtObj<RtTexture>> {
+         let sel = "newTextureWithDescriptor:offset:";
+         let d = rt_texture_descriptor(desc).ok()?;
+-        let placed = (|| {
+-            let rt::SizeAndAlign { size, align } = self.rt().heap_texture_size_and_align(&d)?;
+-            let block = self
+-                .rt()
+-                .take_block(rt::MemoryClass::Private, size.max(align))?;
+-            let heap = rt::HeapRange {
+-                block: block.id,
+-                offset: 0,
+-                len: block.len,
+-            };
+-            // The texture holds the block from here: this handle goes at once.
+-            let made = self.rt().new_heap_texture_for_views(&d, heap, 0);
+-            drop(block);
+-            made.map(|texture| (texture, heap.len))
+-        })();
++        let placed = self.rt().new_placed_private_image_for_views(&d);
+         let (texture, len) = match placed {
+             Ok(placed) => placed,
+             Err(error) => {
+@@ -2076,6 +2062,34 @@ fn counted_copy(bytes: usize) {
+ mod tests {
+     use super::*;
+ 
++    // The cache attempts exact placement, then falls back to a regular image.
++    // An incompatible descriptor must never retain a second, unused heap range.
++    #[test]
++    fn surface_image_keeps_a_private_block_only_if_placed_on_vulkan() {
++        let platform = RtPlatform::new();
++        let device = platform.system_default_device().expect("an rt device");
++        let desc = TextureDesc {
++            pixel_format: 80,
++            width: 256,
++            height: 256,
++            usage: 0x5,
++            resource_options: Some(STORAGE_PRIVATE),
++            ..TextureDesc::default()
++        };
++        let counters = device.rt().counters();
++        let before = counters.gauges().private_placed_bytes;
++        let placed = device.new_placed_texture_for_views(&desc);
++        let expected = placed.is_some();
++        let image = placed.or_else(|| device.new_texture_for_views(&desc)).expect("a surface image");
++        let after = counters.gauges().private_placed_bytes;
++        if expected {
++            assert!(after > before);
++        } else {
++            assert_eq!(after, before);
++        }
++        drop(image);
++    }
++
+     /// A refused texture's detail names its descriptor's pixel format, size, levels, array
+     /// length, sample count, texture type and usage, as Metal numbers them, and the storage mode
+     /// of its resource options.
