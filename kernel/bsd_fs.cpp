@@ -368,12 +368,12 @@ constexpr size_t kDarwinPathMax = 1024;
 int copy_in_path(uint64_t p, char* out) { return copy_in_str(p, out, kDarwinPathMax); }
 
 int at_path(int64_t dirfd, const char* g, bool follow, char* host_out, char* guest_out = nullptr,
-            bool no_link_anywhere = false) {
+            bool no_link_anywhere = false, bool beneath = false) {
   if (g[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_)
-    return path::resolve(g, follow, host_out, guest_out, nullptr, no_link_anywhere);
+    return path::resolve(g, follow, host_out, guest_out, nullptr, no_link_anywhere, beneath);
   char base[path::kMax];
   if (int e = fd_guest_path(static_cast<int>(dirfd), base)) return e;
-  return path::resolve(g, follow, host_out, guest_out, base, no_link_anywhere);
+  return path::resolve(g, follow, host_out, guest_out, base, no_link_anywhere, beneath);
 }
 
 int at(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out = nullptr,
@@ -1209,12 +1209,43 @@ int xattr_name(const char* darwin_name, char* out, size_t cap) {
 constexpr uint32_t kCmnSet = 0x51C7FF00u, kCmnVolSet = 0x00006700u, kVolSet = 0x80002000u, kFileSet = 0x20u;
 constexpr uint64_t kAttrMaxBuffer = 8192;
 // Not following a link, which FSOPT_NOFOLLOW and FSOPT_NOFOLLOW_ANY ask for, is done below.
-// The other restriction a lookup can carry - nothing outside the starting directory,
-// FSOPT_RESOLVE_BENEATH - is not one ikernel can keep: a path is resolved to a host path
-// here (path::resolve) and the host then looks that up again for each operation, so what
-// was checked is not held until the file is changed. A call that asks for it is refused
-// before anything is looked at, not answered as if the restriction held.
-constexpr uint64_t kFsoptRestrictedLookup = kFsoptResolveBeneath;
+// The other restriction a lookup can carry, FSOPT_RESOLVE_BENEATH, is nothing outside the
+// starting directory: the walk (path::resolve, beneath) answers ENOTCAPABLE for an absolute
+// path, a link to one, or a ".." out of the starting directory, even one that comes back
+// down, as XNU does (tests/abi/setattrlist.c), the links met followed as it goes. The file
+// found is then held open, and every change is made through it (do_setattrlist), so a path
+// is not looked up again; held_beneath checks that the file held is still inside, in case a
+// directory on the way was swapped for a link in between.
+
+// ENOTCAPABLE unless the file held open is the starting directory (dirfd's, or the current
+// one) or inside it, by where the host has them: errno where either cannot be told.
+static int held_beneath(int held, int64_t dirfd) {
+  auto where = [](int fd, std::string* out) {
+    char link[32], buf[path::kMax];
+    path::format_proc_self_fd(link, sizeof link, fd);
+    ssize_t n = readlink(link, buf, sizeof buf - 1);
+    if (n <= 0) return false;
+    out->assign(buf, static_cast<size_t>(n));
+    return true;
+  };
+  std::string base, file;
+  if (static_cast<int32_t>(dirfd) == d::AT_FDCWD_) {
+    char host[path::kMax];
+    if (int e = path::resolve(path::cwd(), true, host)) return e;
+    int cwd = open(host, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (cwd < 0) return d::err(errno);
+    bool ok = where(cwd, &base);
+    close(cwd);
+    if (!ok) return d::ENOTCAPABLE_;
+  } else if (!where(static_cast<int>(dirfd), &base)) {
+    return d::EBADF_;
+  }
+  if (!where(held, &file)) return d::ENOTCAPABLE_;
+  if (file == base) return 0;
+  if (base == "/") return 0;
+  return file.size() > base.size() && file.compare(0, base.size(), base) == 0 && file[base.size()] == '/'
+             ? 0 : d::ENOTCAPABLE_;
+}
 
 // Whether the caller may write the file, by the guest's owner and mode of it (the host's
 // say nothing: every guest user is the one host user).
@@ -2176,6 +2207,7 @@ int list_volumes(AttachedVolume* out, int cap) {
     AttachedVolume& a = out[n++];
     snprintf(a.on, sizeof a.on, "%s", v.on);
     snprintf(a.image, sizeof a.image, "%s", v.image);
+    snprintf(a.name, sizeof a.name, "%s", v.name);
     a.fsid = v.fsid;
     a.size = v.size;
   }
@@ -3474,12 +3506,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_setattrlistat;
       int64_t dirfd = isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_;
       uint64_t opts = isat ? a[5] : a[4];
-      if (opts & kFsoptRestrictedLookup) {
-        ILOG(kMissing, "%s: lookup options %#llx are not kept", bsd_name(n),
-             static_cast<unsigned long long>(opts & kFsoptRestrictedLookup));
-        *out = Sys::fail(d::ENOTSUP_);
-        return true;
-      }
+      const bool beneath = (opts & kFsoptResolveBeneath) != 0;
       char name[kDarwinPathMax];
       if ((e = copy_in_path(a[isat ? 1 : 0], name))) { *out = Sys::fail(e); return true; }
       // A path that ends in a slash names a directory: a link there is followed, and
@@ -3497,12 +3524,17 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // FSOPT_NOFOLLOW_ANY refuses a link anywhere in the path, not only in the last
       // component: the resolver answers ELOOP for one in the middle.
       const bool no_links = (opts & kFsoptNoFollowAny) != 0;
-      if ((e = at_path(dirfd, name, follow, hp, nullptr, no_links))) { *out = Sys::fail(e); return true; }
+      if ((e = at_path(dirfd, name, follow, hp, nullptr, no_links, beneath))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       // The file itself, held from here to the last change (do_setattrlist).
       int held = open(hp, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW) | (dir_only ? O_DIRECTORY : 0));
       if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
+      if (beneath && (e = held_beneath(held, dirfd))) {
+        close(held);
+        *out = Sys::fail(e);
+        return true;
+      }
       *out = do_setattrlist(held, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts);
       close(held);
       return true;

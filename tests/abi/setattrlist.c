@@ -449,6 +449,23 @@ int main(void) {
   set_at("beneath, the directory above", "..", ATTR_CMN_MODTIME, &one, sizeof one, FSOPT_RESOLVE_BENEATH);
   snprintf(up, sizeof up, "%s/file", dir);
   set_at("beneath, from the root", up, ATTR_CMN_MODTIME, &one, sizeof one, FSOPT_RESOLVE_BENEATH);
+  // Links are followed as the walk goes: one to two directories down, then two ".." back,
+  // stays inside; one that leads out and back in, or to an absolute path, does not.
+  mkdirat(g_dir, "sub/deep", 0755);
+  symlinkat("sub/deep", g_dir, "deeplink");
+  snprintf(up, sizeof up, "../%s", strrchr(dir, '/') + 1);
+  symlinkat(up, g_dir, "outlink");
+  symlinkat(dir, g_dir, "abslink");
+  set_at("beneath, through a link and back up inside", "deeplink/../../file", ATTR_CMN_MODTIME, &one, sizeof one,
+         FSOPT_RESOLVE_BENEATH);
+  set_at("beneath, through a link out and back", "outlink/file", ATTR_CMN_MODTIME, &one, sizeof one,
+         FSOPT_RESOLVE_BENEATH);
+  set_at("beneath, through a link to an absolute path", "abslink/file", ATTR_CMN_MODTIME, &one, sizeof one,
+         FSOPT_RESOLVE_BENEATH);
+  unlinkat(g_dir, "deeplink", 0);
+  unlinkat(g_dir, "outlink", 0);
+  unlinkat(g_dir, "abslink", 0);
+  unlinkat(g_dir, "sub/deep", AT_REMOVEDIR);
 #endif
 
   // A creation time read through a descriptor whose file was unlinked since: the open file
