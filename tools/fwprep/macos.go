@@ -739,9 +739,8 @@ var macCoreDaemons = map[string]bool{
 // Telemetry (analyticsd, SubmitDiagInfo, replayd) stays cut: the pane does not wait for it.
 // com.apple.biometrickitd is kept too: SecurityAgent's authorization sheet asks coreauthd
 // for a LocalAuthentication context, and coreauthd looks the daemon up through launchd.
-// With the job cut, that lookup answers error 3 (No such process) and the sheet never gets
-// a context, so the password it is given is never verified and the sheet only shakes
-// (issue #3317, twelve "Unable to get LA context" entries in the guest's unified log).
+// With the job cut, that lookup answers error 3 (No such process). The password itself is
+// checked by the kernel's credential manager (kernel/acm_password.h, issue #3317).
 // It stays on demand like the rest of this list: launchd spawns it when a client asks.
 // com.apple.suhelperd is kept on demand as well: softwareupdated asks it to create the
 // download folder of an update, and with the job cut every download (the Command Line

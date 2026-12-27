@@ -35,6 +35,7 @@
 
 #include "aks.h"
 #include "acm.h"
+#include "acm_password.h"
 #include "battery.h"
 #include "bluetooth.h"
 #include "carplay_touch.h"
@@ -739,6 +740,44 @@ void add_credential_manager() {
   n.parent = parent;
   g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
   g_nodes.push_back(std::move(n));
+}
+
+std::vector<uint8_t> read_guest_file(const std::string& guest) {
+  std::vector<uint8_t> data;
+  char host[path::kMax];
+  if (path::resolve(guest.c_str(), true, host)) return data;
+  const int fd = ::open(host, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return data;
+  constexpr size_t kLimit = 1 << 20;
+  uint8_t part[4096];
+  ssize_t n;
+  while (data.size() < kLimit && (n = ::read(fd, part, sizeof part)) > 0) data.insert(data.end(), part, part + n);
+  ::close(fd);
+  return data;
+}
+
+// Whether password is that of a Mac's local administrator, a user its admin group lists. Any
+// of them: the request does not say whose name is on the sheet. A user who is none never
+// passes, so another's name gains them nothing.
+bool mac_admin_password(const std::string& password) {
+  static const std::string kNode = "/private/var/db/dslocal/nodes/Default/";
+  for (const std::string& user : acm::group_users(read_guest_file(kNode + "groups/admin.plist"))) {
+    if (user.empty() || user[0] == '.' || user.find('/') != std::string::npos ||
+        user.find('\0') != std::string::npos)
+      continue;
+    if (acm::record_matches(read_guest_file(kNode + "users/" + user + ".plist"), password)) return true;
+  }
+  return false;
+}
+
+// A Mac's credential contexts, in the process that makes them.
+struct MacCredentials {
+  std::mutex lock;
+  acm::Contexts contexts;
+};
+MacCredentials& mac_credentials() {
+  static MacCredentials credentials;
+  return credentials;
 }
 
 bool conforms(const Node& n, const std::string& cls);
@@ -1678,8 +1717,9 @@ void load() {
   configure_platform();
   size_disk();
   add_virtual_services();
-  // The iOS passcode model has no macOS prelogin context for SecurityAgent.
-  if (!identity::mac()) add_credential_manager();
+  // A Mac's authorization sheet needs it too, to check a password (acm_password.h). Login does
+  // not wait on it: SecurityAgent's prelogin variables are answered as absent (acm.h).
+  add_credential_manager();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_devices(kUsageKeyboard, g_keyboards, &Node::keyboard);
@@ -7716,6 +7756,25 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // The command's id only: what follows it can carry a credential.
         ILOG(kMissing, "ACM command %#x, selector %u: %zu bytes in, %u out",
              inband.size() > 4 ? static_cast<uint8_t>(inband[4]) : 0, selector, inband.size(), inband_out);
+        const bool command = selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4);
+        if (command && identity::mac()) {
+          // A Mac's contexts can hold a password; what this does not answer is answered below.
+          MacCredentials& mac = mac_credentials();
+          std::lock_guard<std::mutex> hold(mac.lock);
+          std::vector<uint8_t> answer;
+          const auto served = mac.contexts.serve(
+              reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), inband_out, answer,
+              [](const std::string& password) {
+                const bool ok = mac_admin_password(password);
+                logf("iokit: the credential manager %s a password", ok ? "takes" : "refuses");
+                return ok;
+              });
+          if (served == acm::Contexts::Answer::kNoRoom) { out.ret = kIOReturnNoSpace; return true; }
+          if (served == acm::Contexts::Answer::kDone) {
+            method_reply(answer.data(), static_cast<uint32_t>(answer.size()), oscal);
+            return true;
+          }
+        }
         if (selector == 2 && scalar_out >= 1) {
           // The library's read of the kext's log level (updateLogLevelFromKext): 0.
           oscal[0] = 0;
@@ -7729,6 +7788,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           inband_out = 21;
           obytes.assign(21, 0);
           if (getrandom(obytes.data(), 16, 0) != 16) { out.ret = kIOReturnNoResources; return true; }
+          if (identity::mac()) {
+            uint8_t seed[acm::kSeedSize];
+            if (getrandom(seed, sizeof seed, 0) != sizeof seed) { out.ret = kIOReturnNoResources; return true; }
+            MacCredentials& mac = mac_credentials();
+            std::lock_guard<std::mutex> hold(mac.lock);
+            mac.contexts.add(obytes.data(), seed);
+          }
         } else if (selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4)) {
           // The commands of the client library (ACMLib's LibCall_*, by the id at +4; the
           // library's own code says which reply it reads). No passcode is set, so no
@@ -7749,6 +7815,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           //   and serialized requirement (acm.h).
           switch (static_cast<uint8_t>(inband[4])) {
             case 0x02: case 0x05: case 0x06: case 0x09: case 0x13:
+              inband_out = 0;
+              break;
+            case 0x16:  // a Mac's coreauthd sends it around a password, and reads nothing back
+              if (!identity::mac()) { out.ret = kIOReturnUnsupported; return true; }
               inband_out = 0;
               break;
             case 0x12: case 0x25: {

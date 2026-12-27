@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Host test of the Apple Credential Manager stand-in: SEPControl and verify policy.
+// Host test of the Apple Credential Manager stand-in: SEPControl, verify policy, and a Mac's
+// password check.
 //   scripts/test-host.sh
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "../../kernel/acm.h"
+#include "../../kernel/acm_password.h"
 
 static int failures;
 
@@ -88,6 +91,179 @@ std::vector<uint8_t> acl_request(uint8_t cmd, const std::vector<uint8_t>& constr
     v.resize(v.size() + len, 0x11);
   }
   return v;
+}
+
+// ---- A Mac's password check (kernel/acm_password.h) ----
+
+std::vector<uint8_t> unhex(const char* hex) {
+  std::vector<uint8_t> v(strlen(hex) / 2);
+  for (size_t i = 0; i < v.size(); ++i) {
+    auto digit = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+    v[i] = static_cast<uint8_t>(digit(hex[2 * i]) << 4 | digit(hex[2 * i + 1]));
+  }
+  return v;
+}
+
+const uint8_t* text(const char* s) { return reinterpret_cast<const uint8_t*>(s); }
+
+// A user whose password is "correct horse" (1000 iterations) and a group of root and user,
+// made with Python's hashlib and plistlib.
+constexpr char kRecord[] =
+    "62706c6973743030d2010203055e536861646f774861736844617461546e616d65a1044f11011362706c6973743030d1"
+    "01025f101453414c5445442d5348413531322d50424b444632d303040506070857656e74726f70795a69746572617469"
+    "6f6e735473616c744f10807b34d72b3aedbb7b91554546e40b31f86213a18bd9b3a03ca7d553f77879ad34b783837461"
+    "d823d5e1e1a127c26a425b67ef3206dad971458f257476ee35b10e225eb342bd492b1716ab5b625efe1f61e3caa1387f"
+    "e38e4ff5a7eb75ee21107ad0159b07eb60d7e72958fd16e242ecbd1fc1ef4993c6e4d106ea948b42c92eeb1103e84f10"
+    "20000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f080b2229313c41c4c7000000000000"
+    "01010000000000000009000000000000000000000000000000eaa10654757365720008000d001c00210023013a013c00"
+    "00000000000201000000000000000700000000000000000000000000000141";
+constexpr char kGroup[] =
+    "62706c6973743030d201020305546e616d65557573657273a1045561646d696ea2060754726f6f745475736572080d12"
+    "181a202328000000000000010100000000000000080000000000000000000000000000002d";
+
+void password_primitives() {
+  using namespace idroid::aks::crypto;
+  std::vector<uint8_t> out(64);
+  sha512(text("abc"), 3, out.data());
+  check(out == unhex("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+                     "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"), "SHA-512 of abc");
+  const std::vector<uint8_t> a(200, 'a');
+  sha512(a.data(), a.size(), out.data());
+  check(out == unhex("4b11459c33f52a22ee8236782714c150a3b2c60994e9acee17fe68947a3e6789"
+                     "f31e7668394592da7bef827cddca88c4e6f86e4df7ed1ae6cba71f3e98faee9f"),
+        "SHA-512 over two blocks");
+  out.resize(100);
+  pbkdf2_sha512(text("password"), 8, text("salt"), 4, 3, out.data(), out.size());
+  check(out == unhex("b6b07cb2cebf4ad84468391a543824fccffe0e0769dbe6bddf10a65673c4b648"
+                     "e612d44918f9ce9a19a1294cf5140628084ba994c3b21a4ef4741220b811c633"
+                     "cfc0641fccbcc4164f1bbfcb1f33f595ae9aa4a33ddcce570157775980362c0e"
+                     "e28aa340"), "PBKDF2-HMAC-SHA512 over two blocks");
+  // AES-256-GCM, test case 14 of the GCM specification: a zero key, IV and block.
+  const std::vector<uint8_t> zero(32);
+  uint8_t sealed[16], tag[16], opened[16];
+  aes256_gcm(zero.data(), zero.data(), 12, zero.data(), 16, false, sealed, tag);
+  check(std::vector<uint8_t>(sealed, sealed + 16) == unhex("cea7403d4d606b6e074ec5d3baf39d18") &&
+            std::vector<uint8_t>(tag, tag + 16) == unhex("d0d1c8a799996bf0265b98b5d48ab919"),
+        "AES-256-GCM seals");
+  check(aes256_gcm_open(zero.data(), zero.data(), 12, sealed, 16, tag, opened) &&
+            !memcmp(opened, zero.data(), 16), "AES-256-GCM opens");
+  tag[0] ^= 1;
+  check(!aes256_gcm_open(zero.data(), zero.data(), 12, sealed, 16, tag, opened), "AES-256-GCM refuses a wrong tag");
+}
+
+void password_records() {
+  using namespace idroid::acm;
+  // A password a Mac's sheet sealed, "darwin", with the seed and context of tiann/iDroid#3998.
+  const auto seed = unhex("4a0f06a22d9a2a3849ab7a6aefa3f346c974f764ac5d33c2aa2ae30c911a295b");
+  auto context = unhex("35d692dc4d460e98848f9ee9a2209b5b");
+  const auto sealed = unhex("021f5c11d0ed259c9c4748caebfb9490c853c7a74d0470abd1c2ff5b00bd3184f710dd5543e675");
+  std::string password;
+  check(open_password(seed.data(), context.data(), sealed.data(), sealed.size(), password) &&
+            password == "darwin", "a password sealed by a Mac opens");
+  check(!open_password(seed.data(), context.data(), sealed.data(), 32, password), "a short one is refused");
+  context[0] ^= 1;
+  check(!open_password(seed.data(), context.data(), sealed.data(), sealed.size(), password) &&
+            password.empty(), "one sealed for another context is refused");
+
+  const auto record = unhex(kRecord);
+  check(record_matches(record, "correct horse"), "a record matches its password");
+  check(!record_matches(record, "correct horsf") && !record_matches(record, ""), "and no other");
+  check(group_users(unhex(kGroup)) == std::vector<std::string>{"root", "user"}, "a group's users");
+  // A list cut short or with any byte changed is read within its bounds (run with ASan).
+  size_t matched = 0;
+  for (size_t n = 0; n < record.size(); ++n) matched += record_matches({record.begin(), record.begin() + n}, "x");
+  for (size_t n = 0; n < record.size(); ++n) {
+    auto bad = record;
+    bad[n] ^= 0xff;
+    // Not the iteration count's bytes: they only make it slow.
+    Bplist list;
+    Bplist::Object top;
+    if (list.open(bad.data(), bad.size(), top)) matched += group_users(bad).size();
+  }
+  check(matched == 0, "damaged records match nothing");
+}
+
+// What coreauthd sends for one sheet: the answers, with "correct horse" the password taken.
+struct Sheet {
+  idroid::acm::Contexts contexts;
+  std::vector<uint8_t> id = std::vector<uint8_t>(16, 0x11), out;
+  using Answer = idroid::acm::Contexts::Answer;
+
+  Answer send(uint8_t command, const std::vector<uint8_t>& body, uint32_t room = 128) {
+    std::vector<uint8_t> v = {'D', 'R', 'C', 'S', command, 0, 0, 2};
+    if (command != 0x19) v.insert(v.end(), id.begin(), id.end());
+    v.insert(v.end(), body.begin(), body.end());
+    return contexts.serve(v.data(), v.size(), room, out,
+                          [](const std::string& p) { return p == "correct horse"; });
+  }
+  std::vector<uint8_t> data_request(uint32_t type, bool size_only) {
+    std::vector<uint8_t> v;
+    add(v, type);
+    v.push_back(size_only);
+    return v;
+  }
+  void give(const std::string& password) {
+    send(0x29, data_request(0x0d, false));
+    uint8_t key[32];
+    std::vector<uint8_t> sealed(1 + 16 + password.size() + 16, 0x5a);
+    sealed[0] = 2;
+    idroid::acm::transport_key(out.data(), id.data(), key);
+    idroid::aks::crypto::aes256_gcm(key, sealed.data() + 1, 16, text(password.c_str()), password.size(), false,
+                                    sealed.data() + 17, sealed.data() + 17 + password.size());
+    std::vector<uint8_t> body;
+    add(body, 7);
+    add(body, static_cast<uint32_t>(sealed.size()));
+    body.insert(body.end(), sealed.begin(), sealed.end());
+    send(0x28, body);
+  }
+  bool satisfied(const char* policy = "DeviceOwnerAuthentication") {
+    std::vector<uint8_t> body(text(policy), text(policy) + strlen(policy) + 1);
+    return send(0x03, body) == Answer::kDone && out.size() >= 4 && out[0] == 1;
+  }
+};
+
+void password_sheet() {
+  using Answer = Sheet::Answer;
+  const std::vector<uint8_t> seed(32, 0x22);
+  Sheet s;
+  s.contexts.add(s.id.data(), seed.data());
+  check(!s.satisfied() && s.out == std::vector<uint8_t>(128), "a new context satisfies nothing and names no requirement");
+  check(s.send(0x29, s.data_request(0x0d, true)) == Answer::kDone && s.out == std::vector<uint8_t>{32, 0, 0, 0} &&
+            s.send(0x29, s.data_request(0x0d, false)) == Answer::kDone && s.out == seed, "its seed");
+  check(s.send(0x29, s.data_request(0x0d, false), 31) == Answer::kNoRoom, "no room for the seed");
+  s.give("wrong");
+  check(!s.satisfied() && s.send(0x29, s.data_request(7, false)) == Answer::kNotMine,
+        "a wrong password satisfies nothing and is not kept");
+  s.give("correct horse");
+  check(s.satisfied() && s.out.size() == 20, "the right one satisfies the device owner's policy");
+  check(!s.satisfied("DeviceOwnerAuthenticationWithBiometrics"), "but not biometry's");
+  check(s.send(0x29, s.data_request(7, false)) == Answer::kDone && s.out.size() == 33 + 13, "it is read back sealed");
+  s.id[0] ^= 1;
+  check(!s.satisfied(), "another context is not satisfied by it");
+  s.id[0] ^= 1;
+  s.give("wrong");
+  check(!s.satisfied(), "a wrong one after it takes it away");
+  s.give("correct horse");
+  s.send(0x28, {7, 0, 0, 0, 0, 0, 0, 0});
+  check(!s.satisfied(), "so does an empty one");
+  s.give("correct horse");
+  s.send(0x06, {});
+  check(!s.satisfied(), "and removing the credentials");
+  check(s.send(0x28, {7, 0, 0, 0, 0xff, 0xff, 0xff, 0xff}) == Answer::kNotMine, "a length past the request is refused");
+  s.give("correct horse");
+  s.send(0x02, {});
+  check(!s.satisfied() && s.contexts.size() == 0, "a deleted context is gone");
+  check(s.send(0x19, {0x45, 0, 0, 0}, 18) == Answer::kDone && s.out.size() == 18 && s.out[0] == 32,
+        "the pool of disposable contexts has room");
+  check(s.send(0x19, {16, 0, 0, 0}) == Answer::kNotMine, "other variables are answered as before");
+
+  for (size_t i = 0; i <= idroid::acm::Contexts::kMax; ++i) {
+    s.id.assign(16, static_cast<uint8_t>(i));
+    s.contexts.add(s.id.data(), seed.data());
+  }
+  check(s.contexts.size() == idroid::acm::Contexts::kMax, "no more contexts than the limit");
+  s.give("correct horse");
+  check(s.satisfied(), "and the newest is one of them");
 }
 
 }  // namespace
@@ -231,6 +407,10 @@ int main() {
   check(sizeof kUnsatisfiedEmpty == 20 && kUnsatisfiedEmpty[0] == 0 && kUnsatisfiedEmpty[1] == 6 &&
             kUnsatisfiedEmpty[2] == 1 && kUnsatisfiedEmpty[4] == 0,
         "kUnsatisfiedEmpty carries 20-byte unsatisfied leaf requirement");
+
+  password_primitives();
+  password_records();
+  password_sheet();
 
   if (failures) {
     fprintf(stderr, "acmtest: %d failed\n", failures);

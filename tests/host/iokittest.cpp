@@ -2408,6 +2408,35 @@ static int32_t acm_call(uint64_t conn, const std::string& command, uint32_t room
   return served ? out.ret : 0x7fffffff;
 }
 
+// On a Mac the service is there too (the authorization sheet needs it), its contexts have a
+// seed, and what is not satisfied names no passcode (kernel/acm_password.h).
+static void test_mac_credential_manager() {
+  std::string match, type;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleCredentialManager</string></dict>");
+  put32(type, 0);
+  const uint64_t node = ask_port(2802, mig::Kobj::kIoIterator, ask_port(2804, mig::Kobj::kIoObject, 0, match));
+  const uint64_t conn = ask_port(2862, mig::Kobj::kIoObject, node, type);
+  expect("open a Mac's credential manager", node != ~0ull && conn != ~0ull, 1);
+  if (node == ~0ull || conn == ~0ull) return;
+  std::string reply, logged;
+  auto command = [](uint8_t id) { return std::string("DRCS") + static_cast<char>(id) + std::string("\0\0\x02", 3); };
+  expect("create a context", acm_call(conn, command(0x24), 21, reply, logged), 0);
+  const std::string context = reply.substr(4, 16);
+  std::string seed = command(0x29) + context;
+  put32(seed, 0x0d);
+  seed.push_back(0);
+  expect("its seed", acm_call(conn, seed, 128, reply, logged), 0);
+  expect("of 32 bytes", u32At(reply, 0), 32);
+  std::string pool = command(0x19);
+  put32(pool, 0x45);
+  expect("the pool of contexts", acm_call(conn, pool, 18, reply, logged), 0);
+  expect("has room", static_cast<uint8_t>(reply[4]), 32);
+  const std::string policy = command(0x03) + context + std::string("DeviceOwnerAuthentication\0", 26);
+  expect("a policy without a password", acm_call(conn, policy, 64, reply, logged), 0);
+  expect("is not satisfied and names no requirement",
+         u32At(reply, 0) == 64 && reply.substr(4, 64) == std::string(64, '\0'), 1);
+}
+
 static void test_credential_manager() {
   std::string match, type;
   putCStr(match, "<dict><key>IOProviderClass</key><string>AppleCredentialManager</string></dict>");
@@ -3227,6 +3256,8 @@ int main() {
     pid_t child = fork();
     if (child == 0) {
       g_test_mac = true;
+      g_scratch = root;
+      test_mac_credential_manager();
       auto find_bsd = [](const char* bsd) {
         std::string m;
         putCStr(m, (std::string("<dict><key>BSD Name</key><string>") + bsd + "</string></dict>").c_str());
