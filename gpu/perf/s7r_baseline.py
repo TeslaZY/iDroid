@@ -32,10 +32,16 @@ def input_start(lines):
     return start
 
 
-def window(lines, start):
+def window(lines, start, *, dynamic=False):
     # Never replace the period headers. frames() also checks adjacent SF windows.
-    period, shown = frames(lines)
-    if period is None or abs(period - SECOND / HZ) > 2:
+    period, shown = frames(lines, allow_period_changes=dynamic)
+    if dynamic:
+        periods = {int(line) for line in lines if len(line.split()) == 1}
+        if not any(abs(p - SECOND / HZ) <= 2 for p in periods):
+            raise ValueError("no 120 Hz sample")
+        if any(min(abs(p - SECOND / rate) for rate in (60, HZ)) > 2 for p in periods):
+            raise ValueError("unexpected display period")
+    elif period is None or abs(period - SECOND / HZ) > 2:
         raise ValueError("not a 120 Hz capture")
     stop = start + SECONDS * SECOND
     if shown[0] > start or shown[-1] < stop:
@@ -64,7 +70,7 @@ def temperatures(text):
     return result
 
 
-def load(folder):
+def load(folder, *, dynamic=False):
     segments = {}
     last_end = 0
     for key in ORDER:
@@ -88,7 +94,7 @@ def load(folder):
             headers = [i for i, line in enumerate(lines) if len(line.split()) == 1]
             if len(headers) != 34 or any(b <= a + 1 for a, b in zip(headers, headers[1:] + [len(lines)])):
                 raise ValueError("expected 34 nonempty SF snapshots")
-            bins, gaps = window(lines, start)
+            bins, gaps = window(lines, start, dynamic=dynamic)
             segments[key] = (bins, gaps, temps)
         except ValueError as error:
             raise ValueError(f"{part}: {error}") from error
@@ -123,9 +129,54 @@ def report(title, run, reference=None):
                   f"{s['below60'] - base['below60']:+d}s below 60")
 
 
+def routes(root):
+    """Read one Reader/direct/direct/Reader experiment with per-boot route evidence."""
+    runs = {}
+    version = None
+    last_end = 0
+    for name in ("R1", "D1", "D2", "R2"):
+        folder = root / "raw" / name
+        current = (folder / "version").read_text().splitlines()[:2]
+        if (len(current) != 2 or not re.fullmatch("[0-9a-f]{64}", current[0])
+                or not re.fullmatch("[0-9a-f]{40}", current[1])):
+            raise ValueError(f"{name}: missing APK identity")
+        if version is not None and current != version:
+            raise ValueError(f"{name}: APK changed")
+        version = current
+        log = (root / (name + ".log")).read_text()
+        route = "AImageReader" if name.startswith("R") else "direct AHB"
+        seen = re.findall(r"the display: delivered seq=.*? via (AImageReader|direct AHB)", log)
+        if set(seen) != {route}:
+            raise ValueError(f"{name}: expected {route}")
+        runs[name] = load(folder, dynamic=True)
+        for key in ORDER:
+            start = int((folder / ("B-" + key) / "local.input").read_text().splitlines()[0])
+            if start <= last_end:
+                raise ValueError(f"{name}: drag times overlap or run order changed")
+            last_end = start + SECONDS * SECOND
+    return runs
+
+
+def report_routes(root):
+    runs = routes(root)
+    for name, run in runs.items():
+        report(name, run)
+    for prefix in ("R", "D"):
+        # Pool individual frame intervals, never percentiles or across-run gaps.
+        for axis in ("h", "x", ""):
+            parts = [run[k] for n, run in runs.items() if n.startswith(prefix)
+                     for k in ORDER if k.startswith(axis)]
+            s = summarize(parts)
+            print(f"{prefix} {axis or 'all'}: {s['frames']} frames, {s['fps']:.2f} FPS, "
+                  f"P95 {s['p95']:.2f} ms, >20ms {s['over20']}/{s['intervals']}, "
+                  f"below 60 {s['below60']}s")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("candidate", nargs="?", type=Path, help="directory with B-h1/B-x2/B-x3/B-h2")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("candidate", nargs="?", type=Path, help="directory with B-h1/B-x2/B-x3/B-h2")
+    group.add_argument("--routes", type=Path, help="dynamic 60/120 Hz study with raw/{R1,D1,D2,R2} and logs")
     args = parser.parse_args()
     try:
         if hashlib.sha256((GOLD / "S7R.apk").read_bytes()).hexdigest() != APK_SHA256:
@@ -137,6 +188,8 @@ def main():
         report("S7R", ref)
         if args.candidate:
             report(str(args.candidate), load(args.candidate), ref)
+        elif args.routes:
+            report_routes(args.routes)
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
