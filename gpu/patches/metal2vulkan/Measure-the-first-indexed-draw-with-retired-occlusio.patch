@@ -1,0 +1,445 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 05:08:07 +0800
+Subject: [PATCH] Measure the first indexed draw with retired occlusion queries
+
+Keep sample counting inside a single rendering. Opt-in spatial diagnostics subdivide only eligible draws into disjoint scissors and restore dynamic state. The trace does not change any render area or feed back historical bounds.
+
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../src/coverage_probe.rs                     | 211 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/lib.rs        |   1 +
+ crates/metal2vulkan-runtime/src/pass.rs       |   3 +
+ crates/metal2vulkan-runtime/src/pass_trace.rs |  17 ++
+ crates/metal2vulkan-runtime/src/readback.rs   |  15 ++
+ .../src/render_encoder.rs                     |  71 +++++-
+ crates/metal2vulkan-runtime/src/visibility.rs |   4 +-
+ 7 files changed, 312 insertions(+), 10 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/coverage_probe.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/coverage_probe.rs b/crates/metal2vulkan-runtime/src/coverage_probe.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..04bfabb02f9465f4acbacaade6c4a54ee7df7bf9
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/coverage_probe.rs
+@@ -0,0 +1,211 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Diagnostic-only sample counts for the first indexed draw. No buffer contents leave Vulkan.
++//! The unpartitioned measurement is the control. Spatial measurements change command
++//! counts, and must never be used as a performance benchmark or to trim another draw.
++
++use crate::{command::Building, visibility::Query};
++use ash::vk;
++
++#[derive(Default)]
++pub(super) struct Coverage {
++    pub(super) request: Option<(u32, [u32; 4])>,
++    bins: Vec<(vk::Rect2D, Query)>,
++}
++
++fn pack(x: u32, y: u32) -> u64 {
++    u64::from(x) << 32 | u64::from(y)
++}
++
++fn regions(whole: vk::Rect2D, roi: [u32; 4], mode: u32) -> Vec<vk::Rect2D> {
++    let [x, y, w, h] = roi;
++    let (width, height) = (whole.extent.width, whole.extent.height);
++    if whole.offset != vk::Offset2D::default()
++        || w == 0
++        || h == 0
++        || x.saturating_add(w) > width
++        || y.saturating_add(h) > height
++        || width > i32::MAX as u32
++        || height > i32::MAX as u32
++        || !(2..=4).contains(&mode)
++    {
++        return vec![whole];
++    }
++    let axis = |a: u32, n: u32, end: u32, sweep: bool| {
++        let mut edges = vec![0, end];
++        if mode == 4 {
++            edges.extend([a, a + 1, a + n - 1, a + n]);
++        } else if sweep && n <= 192 {
++            edges.extend(a.saturating_sub(32)..=(a + n).saturating_add(32).min(end));
++        }
++        edges.sort_unstable();
++        edges.dedup();
++        edges
++    };
++    let xx = axis(x, w, width, mode == 2);
++    let yy = axis(y, h, height, mode == 3);
++    let mut rows = Vec::new();
++    for ys in yy.windows(2) {
++        for xs in xx.windows(2) {
++            rows.push(vk::Rect2D {
++                offset: vk::Offset2D {
++                    x: xs[0] as i32,
++                    y: ys[0] as i32,
++                },
++                extent: vk::Extent2D {
++                    width: xs[1] - xs[0],
++                    height: ys[1] - ys[0],
++                },
++            });
++        }
++    }
++    rows
++}
++
++impl Coverage {
++    pub(super) fn report(
++        &self,
++        device: &ash::Device,
++        tag: u64,
++        send: fn(u64, u64, [u64; 10]),
++        valid: bool,
++    ) {
++        for (i, (r, q)) in self.bins.iter().enumerate() {
++            // SAFETY: retire runs after completion, before giving this command's queries back.
++            let samples = if valid {
++                unsafe { crate::readback::passed(device, q.pool, q.index) }
++            } else {
++                None
++            };
++            send(
++                tag,
++                61,
++                [
++                    i as u64,
++                    pack(r.offset.x as u32, r.offset.y as u32),
++                    pack(r.extent.width, r.extent.height),
++                    samples.unwrap_or(0),
++                    u64::from(samples.is_some()),
++                    0,
++                    0,
++                    0,
++                    0,
++                    0,
++                ],
++            );
++        }
++    }
++}
++
++/// Called only at the actual indexed command, with no application query active.
++/// The full original scissor is restored before subsequent state tracking.
++pub(super) unsafe fn issue(
++    building: &mut Building,
++    device: &ash::Device,
++    cmd: vk::CommandBuffer,
++    bounds: vk::Rect2D,
++    flags: u32,
++    count: u32,
++    instances: u32,
++    base: i32,
++    start: u32,
++) -> bool {
++    let Some((tag, send, mode, roi)) = building.pass_trace().and_then(|t| t.coverage_request())
++    else {
++        return false;
++    };
++    let mode = if flags == 0 { mode } else { 1 };
++    let mut bins = Vec::new();
++    for r in regions(bounds, roi, mode) {
++        let Ok(q) = building.take_query() else {
++            return false;
++        };
++        bins.push((r, q));
++    }
++    let split = bins.len() > 1;
++    let Some(trace) = building.pass_trace() else {
++        return false;
++    };
++    let Some(cov) = trace.coverage_mut() else {
++        return false;
++    };
++    cov.bins = bins;
++    send(
++        tag,
++        60,
++        [
++            pack(count, instances),
++            pack(base as u32, start),
++            pack(bounds.offset.x as u32, bounds.offset.y as u32),
++            pack(bounds.extent.width, bounds.extent.height),
++            u64::from(flags),
++            if split { u64::from(mode) } else { 1 },
++            cov.bins.len() as u64,
++            pack(roi[0], roi[1]),
++            pack(roi[2], roi[3]),
++            0,
++        ],
++    );
++    // SAFETY: the encoder has bound this primary's pipeline and indices, each query belongs
++    // to its Building, is freshly reset and ends in this very rendering. A single scissor
++    // is subdivided only for pure single-view draws. Restore it even for a last draw.
++    unsafe {
++        for (r, q) in &cov.bins {
++            if split {
++                device.cmd_set_scissor_with_count(cmd, &[*r]);
++            }
++            device.cmd_begin_query(cmd, q.pool, q.index, vk::QueryControlFlags::PRECISE);
++            device.cmd_draw_indexed(cmd, count, instances, 0, base, start);
++            device.cmd_end_query(cmd, q.pool, q.index);
++        }
++        if split {
++            device.cmd_set_scissor_with_count(cmd, &[bounds]);
++        }
++    }
++    true
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn diagnostic_bins_partition_unmodified_scissor() {
++        for (w, h) in [(1, 1), (2, 3), (64, 60), (3408, 2272)] {
++            let all = vk::Rect2D {
++                offset: vk::Offset2D::default(),
++                extent: vk::Extent2D {
++                    width: w,
++                    height: h,
++                },
++            };
++            for roi in [
++                [0, 0, w, h],
++                [0, 0, 1, 1],
++                [w - 1, h - 1, 1, 1],
++                [2289, 1052, 138, 94],
++                [u32::MAX, 1, 33, 1],
++            ] {
++                for mode in 1..5 {
++                    let bins = regions(all, roi, mode);
++                    assert!(bins.len() <= 259);
++                    let mut area = 0;
++                    for (i, r) in bins.iter().enumerate() {
++                        let (x, y) = (r.offset.x as u32, r.offset.y as u32);
++                        let (x1, y1) = (x + r.extent.width, y + r.extent.height);
++                        assert!(x < x1 && x1 <= w && y < y1 && y1 <= h);
++                        for t in &bins[..i] {
++                            let (a, b) = (t.offset.x as u32, t.offset.y as u32);
++                            assert!(
++                                x1 <= a
++                                    || y1 <= b
++                                    || a + t.extent.width <= x
++                                    || b + t.extent.height <= y
++                            );
++                        }
++                        area += r.extent.width * r.extent.height;
++                    }
++                    assert_eq!(area, w * h);
++                }
++            }
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 091419ddb6ccf1ee465700f5f15fc4cbfc430c59..fbc55ca643d5b8100334ea10bf0e550584953442 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -59,6 +59,7 @@ mod mesh_draw;
+ mod over;
+ mod own;
+ mod pass;
++mod coverage_probe;
+ mod pass_trace;
+ mod pipeline;
+ mod pixel_format_info;
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 3880f7736d5ad4a478e530a168304bca802d3d69..b26494f78a1aa21768c23a281627414379b2e816 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -488,6 +488,9 @@ pub struct RenderPassDescriptor {
+     /// and numeric records. It must not wait for the GPU or call this library.
+     #[doc(hidden)]
+     pub area_probe: Option<(u64, fn(u64, u64, [u64; 10]))>,
++    /// Diagnostic sample count, optionally with an explicit scissor partition.
++    #[doc(hidden)]
++    pub coverage_probe: Option<(u32, [u32; 4])>,
+     /// No Metal counterpart: optional Vulkan hint that at least one draw in this pass reads a
+     /// colour attachment in place (`[[color(n)]]`). On `separate_input_stores`, lets an inline pass
+     /// open directly in its two-subpass `own_inputs` form instead of starting in single-subpass
+diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
+index f0ba23ad0e0e11553de6c7ec7d786086c2f98f46..ac7482f7ff4f86c964697af61cfb9a7716afc951 100644
+--- a/crates/metal2vulkan-runtime/src/pass_trace.rs
++++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
+@@ -22,6 +22,7 @@ struct Span {
+     pixels: u64,
+     rect: Option<vk::Rect2D>,
+     stamps: Option<times::Pair>,
++    coverage: crate::coverage_probe::Coverage,
+ }
+ 
+ /// A private, bounded query pool. Dropped command buffers never lend out unwritten queries.
+@@ -211,6 +212,7 @@ impl Trace {
+         }
+         let span = self.spans.last_mut().unwrap();
+         span.probe = d.area_probe;
++        span.coverage.request = d.coverage_probe;
+         if !self.log_line {
+             span.stamps = core.area_stamps.take(device, &core.counters);
+             if let Some(q) = span.stamps {
+@@ -244,6 +246,20 @@ impl Trace {
+         );
+     }
+ 
++    pub(crate) fn coverage_request(&self) -> Option<(u64, fn(u64, u64, [u64; 10]), u32, [u32; 4])> {
++        if !self.open {
++            return None;
++        }
++        let s = self.spans.last()?;
++        let (id, send) = s.probe?;
++        let (mode, roi) = s.coverage.request?;
++        (s.loads == 1 && s.interrupts == 0).then_some((id, send, mode, roi))
++    }
++
++    pub(crate) fn coverage_mut(&mut self) -> Option<&mut crate::coverage_probe::Coverage> {
++        self.spans.last_mut().map(|s| &mut s.coverage)
++    }
++
+     pub(crate) fn preloaded(&mut self, rect: vk::Rect2D) {
+         if self.open {
+             let span = self.spans.last_mut().unwrap();
+@@ -363,6 +379,7 @@ impl Trace {
+                 continue;
+             };
+             let valid = scheduled.is_some() && !self.open;
++            span.coverage.report(&core.device, tag, send, valid);
+             let ns = if self.log_line {
+                 if valid {
+                     ticks(i as u32 * 2)
+diff --git a/crates/metal2vulkan-runtime/src/readback.rs b/crates/metal2vulkan-runtime/src/readback.rs
+index 727d3c5550db76d6a04cd77f4ea29820c63a997d..c040d7797d703ef4708fda52620de64b1406314a 100644
+--- a/crates/metal2vulkan-runtime/src/readback.rs
++++ b/crates/metal2vulkan-runtime/src/readback.rs
+@@ -70,3 +70,18 @@ pub(crate) unsafe fn texels(
+         };
+     }
+ }
++
++/// Diagnostic only. Unavailable counts stay unknown. Never wait or let the count
++/// affect an allocation, command, or application-visible result.
++///
++/// # Safety
++/// The caller owns this completed precise query until this call returns.
++pub(crate) unsafe fn passed(device: &ash::Device, pool: vk::QueryPool, index: u32) -> Option<u64> {
++    let mut result = [0u64];
++    // SAFETY: the query is held until retirement and the result is one 64-bit word.
++    unsafe {
++        device.get_query_pool_results(pool, index, &mut result, vk::QueryResultFlags::TYPE_64)
++    }
++    .ok()
++    .map(|()| result[0])
++}
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 46f3c4ea72be1cb937e754e9670e964c85e2a283..c02b39c2f0aeb3b2c3abe1fc47663c1af83c5c38 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -6478,6 +6478,19 @@ impl RenderCommandEncoder {
+                     || (patch_buffers.iter().flatten())
+                         .any(|buffer| buffer.managed_overs().is_some())))
+             || overs;
++        // Observe only a single direct indexed draw, outside application queries.
++        let measure_first = self.pass.area_probe.is_some()
++            && !self.pass_drew
++            && self.visibility.is_none()
++            && !self.results.open()
++            && !split_piece
++            && bits.is_none()
++            && !self.secondary
++            && twin == vk::Pipeline::null()
++            && self.viewport_count == 1
++            && !draws.selects_viewport
++            && self.scissor_count == 1
++            && !hidden;
+         // The colours the draw writes, where a draw that wrote none read them before it. An
+         // execution's commands may each set a pipeline of their own: it may write every colour,
+         // and may write none.
+@@ -6612,6 +6625,31 @@ impl RenderCommandEncoder {
+                 }
+             }
+         }
++        // Flags disqualify diagnostic partitions. The unsplit count is still useful.
++        let coverage = measure_first.then(|| {
++            let bounds = rect(self.drawn_through(0));
++            let flags = u32::from(writes_memory)
++                | (u32::from(discards) << 1)
++                | (u32::from(written != 1) << 2)
++                | (u32::from(self.pass.depth.is_some() || self.pass.stencil.is_some()) << 3)
++                | (u32::from(
++                    self.pass.samples != vk::SampleCountFlags::TYPE_1 || self.pass.layers != 1,
++                ) << 4)
++                | (u32::from(
++                    self.secondary
++                        || !matches!(
++                            topology,
++                            vk::PrimitiveTopology::TRIANGLE_LIST
++                                | vk::PrimitiveTopology::TRIANGLE_STRIP
++                        ),
++                ) << 5)
++                | (u32::from(self.facts.attachments || self.pass.resolving) << 6)
++                | (u32::from(
++                    bounds.offset != vk::Offset2D::default()
++                        || [bounds.extent.width, bounds.extent.height] != self.pass.reach,
++                ) << 7);
++            (bounds, flags)
++        });
+         // Any interruption before the draw starts a new rendering. Its first split
+         // always has to order the load, even if no earlier scissor overlaps it.
+         let ordinary = track_ordinary && self.drew_here && !self.wrote && !self.owed;
+@@ -6980,14 +7018,31 @@ impl RenderCommandEncoder {
+                         if building.index_needed((buffer, offset, ty)) {
+                             device.cmd_bind_index_buffer(command, buffer, offset, ty);
+                         }
+-                        device.cmd_draw_indexed(
+-                            command,
+-                            index_count,
+-                            instance_count,
+-                            0,
+-                            base_vertex,
+-                            base_instance,
+-                        );
++                        // Sample the actual bound draw only, never the BGRA seed or an
++                        // application visibility query. Unmeasured draws are unchanged.
++                        let issued = coverage.is_some_and(|(bounds, flags)| {
++                            crate::coverage_probe::issue(
++                                building,
++                                device,
++                                command,
++                                bounds,
++                                flags,
++                                index_count,
++                                instance_count,
++                                base_vertex,
++                                base_instance,
++                            )
++                        });
++                        if !issued {
++                            device.cmd_draw_indexed(
++                                command,
++                                index_count,
++                                instance_count,
++                                0,
++                                base_vertex,
++                                base_instance,
++                            );
++                        }
+                     }
+                     (
+                         Call::Direct {
+diff --git a/crates/metal2vulkan-runtime/src/visibility.rs b/crates/metal2vulkan-runtime/src/visibility.rs
+index d6bb079086c312c5cec97ce16ea5cba19144d55c..e1c165b81b482f4613e9715f337f684686b0a762 100644
+--- a/crates/metal2vulkan-runtime/src/visibility.rs
++++ b/crates/metal2vulkan-runtime/src/visibility.rs
+@@ -69,8 +69,8 @@ pub(crate) const PAGE: u64 = CHUNK;
+ /// An occlusion query: its pool and its index there.
+ #[derive(Clone, Copy)]
+ pub(crate) struct Query {
+-    pool: vk::QueryPool,
+-    index: u32,
++    pub(crate) pool: vk::QueryPool,
++    pub(crate) index: u32,
+ }
+ 
+ /// The device's occlusion query pools that no command buffer holds: at most [`FREE_POOLS`], every

@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 05:08:07 +0800
+Subject: [PATCH] Pair full-scissor indexed draws with S12 coverage
+ measurements
+
+Use a separate gate and the pass ticket to request an ordinary count or diagnostic spatial queries. Later scissors only choose measurement boundaries, never the rendering hint.
+
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../src/rt_platform/command.rs                |  1 +
+ crates/reims-vgpu-vulkan/src/s12.rs           | 52 +++++++++++++++++++
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 33 ++++++++++++
+ 3 files changed, 86 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index 2af341127e5fd5dceae13cc30c935898606b241a..f581fca09a9b965680879663c429573728d12078 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -1864,6 +1864,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+                     let part = *self.pass_ticket.get_or_init(crate::s12::id);
+                     crate::s12::event(53, [id, cb, part]);
+                     pass.area_probe = Some((id, crate::s12::pass_record));
++                    pass.coverage_probe = crate::s12::take_coverage(id);
+                 }
+                 Ok(match self.rt.render_command_encoder(&pass) {
+                     Ok(encoder) => {
+diff --git a/crates/reims-vgpu-vulkan/src/s12.rs b/crates/reims-vgpu-vulkan/src/s12.rs
+index bf21c0adeb402248f384d34c235496f67992144c..7a8a2a151655e6fbabf1e7f30af403fa6f615dd8 100644
+--- a/crates/reims-vgpu-vulkan/src/s12.rs
++++ b/crates/reims-vgpu-vulkan/src/s12.rs
+@@ -154,3 +154,55 @@ pub fn pass_record(id: u64, kind: u64, data: [u64; 10]) {
+     row[1..].copy_from_slice(&data);
+     event(kind, row);
+ }
++
++thread_local! {
++    static COVERAGE: std::cell::Cell<Option<(u64, u32, [u32; 4])>> = const {std::cell::Cell::new(None)};
++}
++
++/// Match the scope's ticket, not the order of worker callbacks. Mode 1 counts
++/// without partitioning. Mode 5 interleaves controls and sparse spatial samples.
++pub fn mark_coverage(id: u64, mut roi: [u32; 4]) {
++    if id == 0 || !area_on() {
++        return;
++    }
++    // SAFETY: area_on checked the fixed mapping. Word 126 is a diagnostic option.
++    let option = unsafe { (*(page() as *const AtomicU64).add(126)).load(Ordering::Acquire) };
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++    let mode = match option & 255 {
++        1..=4 => option as u32 & 255,
++        5 => match NEXT.fetch_add(1, Ordering::Relaxed) % 13 {
++            0 => 2,
++            6 => 3,
++            10 => 4,
++            _ => 1,
++        },
++        _ => return,
++    };
++    if mode == 4 {
++        // Optional offsets to the four edges of the box, relative to the
++        // later draws. Restrict adjustments to signed single-byte distances.
++        let [x, y, w, h] = roi.map(i64::from);
++        let adjust = |i: u32| i64::from((option >> (8 * i)) as i8);
++        let x1 = x + adjust(1);
++        let y1 = y + adjust(2);
++        let x2 = x + w + adjust(3);
++        let y2 = y + h + adjust(4);
++        if x1 < 0
++            || y1 < 0
++            || x2 <= x1
++            || y2 <= y1
++            || x2 > i64::from(u32::MAX)
++            || y2 > i64::from(u32::MAX)
++        {
++            return;
++        }
++        roi = [x1 as u32, y1 as u32, (x2 - x1) as u32, (y2 - y1) as u32];
++    }
++    COVERAGE.with(|c| c.set(Some((id, mode, roi))));
++}
++
++/// Consume at most once and only while opening this ticket's rendering.
++pub fn take_coverage(id: u64) -> Option<(u32, [u32; 4])> {
++    let (tag, mode, roi) = COVERAGE.with(|c| c.take())?;
++    (id == tag).then_some((mode, roi))
++}
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 0f6f16a034fd30ddb29e1fbfac5d0631be388d19..2ec6e29b8c3fc1a3440a60b1f9f0eeba90efe13a 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -5378,6 +5378,9 @@ fn trace_scissors(
+             u64::from(a.store_action),
+         )
+     });
++    let mut active = None;
++    let mut boxes = Vec::new();
++    let mut eligible = true;
+     let mut count = 0;
+     let mut draws = 0;
+     let mut complete = false;
+@@ -5406,10 +5409,12 @@ fn trace_scissors(
+         } else if tag == RGFX_OP_RENDER_SET_SCISSOR_RECT {
+             if let Ok((m, _)) = RgfxOpSetScissorRect::read_from_prefix(payload) {
+                 emit(1, 0, m.x, m.y, m.width, m.height);
++                active = Some([m.x, m.y, m.width, m.height]);
+             } else {
+                 fail(2);
+             }
+         } else if tag == RGFX_OP_RENDER_SET_SCISSOR_RECTS {
++            eligible = false;
+             if let Ok((m, mut tail)) = RgfxOpSetScissorRects::read_from_prefix(payload) {
+                 if (1..=16).contains(&m.count)
+                     && tail.len() == m.count as usize * size_of::<RgfxScissorRectElem>()
+@@ -5439,6 +5444,13 @@ fn trace_scissors(
+             match render::classify_pass_op(tag, payload) {
+                 render::PassOp::Draw => {
+                     event(52, [id, count, code, 0]);
++                    if tag
++                        != reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES
++                    {
++                        eligible = false;
++                    } else if boxes.len() < 3 {
++                        boxes.push(active);
++                    }
+                     draws += 1;
+                 }
+                 render::PassOp::UnboundedDraw => {
+@@ -5452,6 +5464,27 @@ fn trace_scissors(
+         count += 1;
+         ops = &ops[size..];
+     }
++    // Diagnostic selector only. The original hint, pass and draw state are unchanged.
++    if eligible && complete && draws == 3 && load == 1 && store == 1 && desc.color_count == 1 {
++        if let [Some([0, 0, w, h]), Some(a), Some(b)] = boxes.as_slice() {
++            let (x, y) = (a[0].min(b[0]), a[1].min(b[1]));
++            let right = a[0].saturating_add(a[2]).max(b[0].saturating_add(b[2]));
++            let bottom = a[1].saturating_add(a[3]).max(b[1].saturating_add(b[3]));
++            if right <= *w
++                && bottom <= *h
++                && right <= u64::from(u32::MAX)
++                && bottom <= u64::from(u32::MAX)
++                && right - x < *w
++                && bottom - y < *h
++                && hint.map(|r| r.map(u64::from)) == Some([0, 0, *w, *h])
++            {
++                reims_vgpu_vulkan::s12::mark_coverage(
++                    id,
++                    [x as u32, y as u32, (right - x) as u32, (bottom - y) as u32],
++                );
++            }
++        }
++    }
+     let [x, y, w, h] = hint.unwrap_or_default().map(u64::from);
+     event(
+         50,
