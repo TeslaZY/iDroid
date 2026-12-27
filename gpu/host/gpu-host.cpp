@@ -110,6 +110,7 @@
 #include "frame_trace.hpp"
 #include "gpu_perf.hpp"
 #include "peer_watch.hpp"
+#include "private_surface_writes.hpp"
 #include "surface_writes.hpp"
 #include "queue_waiters.hpp"
 
@@ -1817,6 +1818,7 @@ class Host {
   // The context's close, as the kext's at a process's end: its queues no longer watched and
   // destroyed, its CONTEXT_CLOSE answered, then its id chunks and blocks free again.
   void close_context(Client& c) {
+    private_surface_writes_.disconnect(c.id);
     std::vector<Queue> queues;
     std::map<uint64_t, uint64_t> blocks;
     std::map<uint64_t, uint64_t> pool_blocks;
@@ -2243,7 +2245,7 @@ class Host {
         // Safari tiles to private copies that the compositor cannot share with WebKit.
         if (surfaces_in_place_) out[0] |= RGFX_FEATURE_SURFACE_CACHE_EVERY;
         out[1] = kRgfxKextFeatureZeroedBlocks | kRgfxKextFeatureContextSpan | batch_features_ |
-                 kRgfxKextFeatureDeferredAnswers |
+                 kRgfxKextFeatureDeferredAnswers | kRgfxKextFeaturePrivateSurfaceSync |
                  (taken_ & RGFX_FEATURE_PIPELINE_KEYS ? uint64_t{kRgfxKextFeatureSharedPipelines} : 0) |
                  (taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES ? uint64_t{kRgfxKextFeatureSharedEvents} : 0) |
                  (taken_ & RGFX_FEATURE_POOL ? uint64_t{kRgfxKextFeaturePool} : 0) |
@@ -2868,6 +2870,39 @@ class Host {
           surface_writes_.add(it->second.writes, words[0], words[1]);
         }
         return kIOReturnSuccess;
+      }
+      case kRgfxAccelMethodPrivateSurface: {
+        static_assert(kRgfxAccelMethodPrivateSurface == gpulink::kPrivateSurface &&
+                      kRgfxPrivateSurfaceRead == gpulink::kPrivateRead &&
+                      kRgfxPrivateSurfaceWriteBack == gpulink::kPrivateWriteBack &&
+                      kRgfxPrivateSurfaceRelease == gpulink::kPrivateRelease);
+        if (n_in != 4 || n_out || rq.struct_in_size || !in[0] || in[0] > UINT32_MAX)
+          return kIOReturnBadArgument;
+        const uint32_t surface = static_cast<uint32_t>(in[0]);
+        switch (in[1]) {
+          case kRgfxPrivateSurfaceNote:
+          case kRgfxPrivateSurfaceRetire:
+            if (!in[3] || (in[2] >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context)
+              return kIOReturnBadArgument;
+            if (in[1] == kRgfxPrivateSurfaceNote)
+              private_surface_writes_.note(surface, c.id, in[2], in[3]);
+            else
+              private_surface_writes_.retire(surface, c.id, in[2], in[3]);
+            return kIOReturnSuccess;
+          case kRgfxPrivateSurfaceRead:
+          case kRgfxPrivateSurfaceWriteBack: {
+            auto result = private_surface_writes_.acquire(
+                surface, c.id, in[1] == kRgfxPrivateSurfaceRead,
+                PrivateSurfaceWrites::Clock::now() + std::chrono::seconds(2), gone);
+            if (result == PrivateSurfaceWrites::Result::Gone) return kIOReturnAborted;
+            if (result == PrivateSurfaceWrites::Result::Timeout) return kIOReturnTimeout;
+            return kIOReturnSuccess;
+          }
+          case kRgfxPrivateSurfaceRelease:
+            private_surface_writes_.release(surface, c.id);
+            return kIOReturnSuccess;
+        }
+        return kIOReturnBadArgument;
       }
       case kRgfxAccelMethodSurfaceRetire: {
         if (n_in != 2) return kIOReturnBadArgument;
@@ -5048,6 +5083,7 @@ class Host {
   // through any refused releases, until the device accepts the release.
   std::unordered_map<uint64_t, SurfaceBlock*> surfaces_by_offset_;
   SurfaceWrites surface_writes_;
+  PrivateSurfaceWrites private_surface_writes_;
   static constexpr size_t kMaxIdlePresentedBlocks = 6;
   static constexpr uint64_t kMaxIdlePresentedBytes = 80ull << 20;
   static constexpr auto kIdlePresentedTtl = std::chrono::seconds(3);
