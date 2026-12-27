@@ -31,6 +31,7 @@
 
 #include "../../kernel/gpu.h"
 #include "../../kernel/gpu_link.h"
+#include "../../kernel/gpu_shm_rpc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/vm.h"
 
@@ -154,6 +155,9 @@ struct MockHost {
   std::string name;
   std::atomic<bool> open_seen{false};
   std::atomic<bool> advertise_one_way{false};
+  std::atomic<bool> advertise_shm_rpc{false};
+  std::atomic<bool> crash_after_shm_attach{false};
+  std::atomic<uint32_t> shm_calls{0};
   std::atomic<bool> registering{false}, complete{false}, drained{false};
   std::atomic<bool> stop{false};
   std::atomic<uint64_t> next_seqno{41};
@@ -269,12 +273,106 @@ struct MockHost {
           while (!stop.load() && !release_open.load(std::memory_order_acquire)) usleep(1000);
           rp.client = 1;
           rp.key = 2;
-          if (advertise_one_way.load(std::memory_order_acquire)) {
+          uint64_t caps = 0;
+          if (advertise_one_way.load(std::memory_order_acquire)) caps |= gpulink::kOpenOneWay;
+          if (advertise_shm_rpc.load(std::memory_order_acquire)) caps |= gpulink::kOpenShmRpc;
+          if (caps) {
             rp.scalars_out = 1;
-            rp.out[0] = gpulink::kOpenOneWay;
+            rp.out[0] = caps;
           }
           pass_fd = region_fd;
           break;
+        }
+        case gpulink::kAttachShmRpc: {
+          const int rpc_fd = memfd_create("gpulocktest-rpc", MFD_CLOEXEC);
+          if (rpc_fd < 0 || ftruncate(rpc_fd, static_cast<off_t>(sizeof(gpulink::ShmRpc))) != 0) {
+            if (rpc_fd >= 0) close(rpc_fd);
+            rp.result = -1;
+            break;
+          }
+          void* mapped = mmap(nullptr, sizeof(gpulink::ShmRpc), PROT_READ | PROT_WRITE, MAP_SHARED, rpc_fd, 0);
+          if (mapped == MAP_FAILED) {
+            close(rpc_fd);
+            rp.result = -1;
+            break;
+          }
+          auto* rpc = static_cast<gpulink::ShmRpc*>(mapped);
+          gpulink::shm_rpc_init(rpc);
+          rp.scalars_out = 1;
+          rp.out[0] = sizeof(gpulink::ShmRpc);
+          const bool sent = send_reply(fd, rp, nullptr, 0, rpc_fd);
+          close(rpc_fd);
+          if (sent && crash_after_shm_attach.load(std::memory_order_acquire)) {
+            // Simulate abrupt gpu-host crash: close companion socket without setting rpc->closed.
+            munmap(rpc, sizeof(gpulink::ShmRpc));
+            close(fd);
+            return;
+          }
+          if (sent) {
+            uint32_t cons = 0;
+            while (!stop.load() && !rpc->closed.load(std::memory_order_acquire)) {
+              const uint32_t prod = rpc->req_prod.load(std::memory_order_acquire);
+              if (cons == prod) {
+                pollfd pfd{fd, POLLIN | POLLRDHUP | POLLHUP, 0};
+                if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLRDHUP | POLLHUP | POLLERR))) break;
+                const uint32_t wake_gen = rpc->host_wake_gen.load(std::memory_order_acquire);
+                rpc->host_sleeping.store(1, std::memory_order_seq_cst);
+                if (rpc->req_prod.load(std::memory_order_seq_cst) == cons &&
+                    !rpc->closed.load(std::memory_order_acquire) &&
+                    rpc->host_wake_gen.load(std::memory_order_seq_cst) == wake_gen) {
+                  gpulink::shm_rpc_futex_wait(&rpc->host_wake_gen, wake_gen, 20);
+                }
+                rpc->host_sleeping.store(0, std::memory_order_relaxed);
+                continue;
+              }
+              const uint32_t pos = cons & gpulink::kShmRpcRingMask;
+              gpulink::ShmRpcRecordHead head{};
+              memcpy(&head, rpc->req_ring + pos, sizeof head);
+              if (head.record_len == 0) {
+                cons += gpulink::kShmRpcRingBytes - pos;
+                rpc->req_cons.store(cons, std::memory_order_seq_cst);
+                continue;
+              }
+              gpulink::Request srq{};
+              memcpy(&srq, rpc->req_ring + pos + sizeof head, sizeof srq);
+              std::vector<uint8_t> sin(srq.struct_in_size);
+              if (srq.struct_in_size)
+                memcpy(sin.data(), rpc->req_ring + pos + sizeof head + sizeof srq, srq.struct_in_size);
+              cons += head.record_len;
+              rpc->req_cons.store(cons, std::memory_order_seq_cst);
+              if (rpc->client_space_waiting.load(std::memory_order_seq_cst) != 0)
+                gpulink::shm_rpc_futex_wake(&rpc->req_cons, 1);
+
+              shm_calls.fetch_add(1, std::memory_order_relaxed);
+              {
+                std::lock_guard<std::mutex> hold(log_lock);
+                seen.push_back({srq.op, srq.selector});
+              }
+              if (srq.op == gpulink::kMethod && head.seq != 0) {
+                gpulink::Reply srp{};
+                srp.scalars_out = srq.scalars_out;
+                if (srq.selector == 0x100 && srq.scalars_out >= 5) {
+                  srp.out[0] = 7;
+                  srp.out[1] = 7ull << 40;
+                  srp.out[2] = 1ull << 46;
+                  srp.out[4] = 4ull << 20;
+                } else if (srq.selector == 0x10b && srq.struct_out_max >= 16) {
+                  srp.struct_out_size = 16;
+                  memset(rpc->reply_struct, 0x5a, 16);
+                } else if (srq.selector == 5 && srq.scalars_out >= 1) {
+                  srp.out[0] = srq.struct_in_size;
+                }
+                memcpy(&rpc->reply, &srp, sizeof srp);
+                rpc->reply_seq.store(head.seq, std::memory_order_seq_cst);
+                if (rpc->client_sleeping.load(std::memory_order_seq_cst) != 0)
+                  gpulink::shm_rpc_futex_wake(&rpc->reply_seq, 1);
+              }
+            }
+          }
+          gpulink::shm_rpc_close(rpc);
+          munmap(rpc, sizeof(gpulink::ShmRpc));
+          close(fd);
+          return;
         }
         default:
           break;
@@ -525,6 +623,135 @@ int main() {
   }
   gpu::close(gpu::kBundleClient);
   host.advertise_one_way.store(false, std::memory_order_release);
+
+  // Verify shared-memory SPSC RPC ring: upgrade via kAttachShmRpc, struct_out payload,
+  // ring wrap-around past 256 KiB, mixed one-way + sync FIFO, and pooled TakeAnswers drain.
+  host.advertise_one_way.store(true, std::memory_order_release);
+  host.advertise_shm_rpc.store(true, std::memory_order_release);
+  host.shm_calls.store(0, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> hold(host.log_lock);
+    host.seen.clear();
+  }
+  check(gpu::open(gpu::kBundleClient) == 0, "open with kOpenOneWay | kOpenShmRpc host");
+  {
+    std::vector<uint64_t> out5(5, 0);
+    std::vector<uint8_t> bytes;
+    check(gpu::method(gpu::kBundleClient, 0x100, {}, "", 0, out5, bytes) == 0 && out5[0] == 7,
+          "shm RPC OpenContext returns context 7");
+    std::vector<uint64_t> none;
+    check(gpu::method(gpu::kBundleClient, 0x10b, {}, "", 16, none, bytes) == 0 && bytes.size() == 16 &&
+              bytes[0] == 0x5a && bytes[15] == 0x5a,
+          "shm RPC returns struct_out bytes intact");
+    // Exercise ring wrap-around (> 256 KiB total) with mixed one-way Doorbells and 4 KiB sync SubmitBatch.
+    std::string big_in(4000, 'B');
+    std::vector<uint64_t> out1(1, 0);
+    const uint64_t bell_in[] = {1};
+    bool wrap_ok = true;
+    for (int i = 0; i < 80; ++i) {
+      wrap_ok &= gpu::method(gpu::kBundleClient, 0, bell_in, "", 0, none, bytes) == 0;
+      wrap_ok &= gpu::method(gpu::kBundleClient, 5, {}, big_in, 0, out1, bytes) == 0 && out1[0] == 4000;
+    }
+    check(wrap_ok && host.shm_calls.load() >= 162,
+          "shm RPC handles 80 wrap-around rounds (>320 KiB) with mixed one-way and sync calls");
+    // One-way call followed by pooled TakeAnswers must drain shm RPC first.
+    {
+      std::lock_guard<std::mutex> hold(host.log_lock);
+      host.seen.clear();
+    }
+    check(gpu::method(gpu::kBundleClient, 0, bell_in, "", 0, none, bytes) == 0,
+          "shm RPC one-way Doorbell before pooled TakeAnswers");
+    const uint64_t wait_in[] = {0};
+    check(gpu::method(gpu::kBundleClient, 7, wait_in, "", 64, out1, bytes) == 0,
+          "pooled TakeAnswers drains shm RPC ring first");
+    std::vector<std::pair<uint32_t, uint32_t>> want_drain = {
+        {gpulink::kMethodNoReply, 0},
+        {gpulink::kMethod, 3},
+        {gpulink::kMethod, 7},
+    };
+    std::lock_guard<std::mutex> hold(host.log_lock);
+    check(host.seen == want_drain, "shm RPC FIFO order preserved across pooled TakeAnswers drain");
+  }
+  gpu::close(gpu::kBundleClient);
+
+  // Verify abrupt gpu-host crash after ShmRpc attach (companion socket closes without setting
+  // rpc->closed) aborts ordered sync calls promptly instead of hanging forever.
+  host.crash_after_shm_attach.store(true, std::memory_order_release);
+  check(gpu::open(gpu::kBundleClient) == 0, "open for abrupt ShmRpc host crash test");
+  {
+    std::vector<uint64_t> out5(5, 0);
+    std::vector<uint8_t> bytes;
+    const int64_t t0 = now_ms();
+    const int32_t r = gpu::method(gpu::kBundleClient, 0x100, {}, "", 0, out5, bytes);
+    const int64_t elapsed = now_ms() - t0;
+    check(r == static_cast<int32_t>(0xE00002EB) /* kIOReturnAborted */ && elapsed < 500,
+          "abrupt ShmRpc host crash aborts sync call via companion socket without rpc->closed");
+  }
+  gpu::close(gpu::kBundleClient);
+  host.crash_after_shm_attach.store(false, std::memory_order_release);
+  host.advertise_one_way.store(false, std::memory_order_release);
+  host.advertise_shm_rpc.store(false, std::memory_order_release);
+
+  // Exercise ShmRpc ring-full host crash and host disconnect/fallback race between last check and FUTEX_WAIT.
+  {
+    const int rfd = memfd_create("gpulocktest-shm-race", MFD_CLOEXEC);
+    check(rfd >= 0 && ftruncate(rfd, static_cast<off_t>(sizeof(gpulink::ShmRpc))) == 0,
+          "create memfd for ShmRpc race tests");
+    auto* rpc = static_cast<gpulink::ShmRpc*>(
+        mmap(nullptr, sizeof(gpulink::ShmRpc), PROT_READ | PROT_WRITE, MAP_SHARED, rfd, 0));
+    close(rfd);
+    check(rpc != MAP_FAILED, "mmap ShmRpc for race tests");
+    gpulink::shm_rpc_init(rpc);
+
+    // 1) Ring-full backpressure aborts promptly when peer socket closes without rpc->closed.
+    int sp[2] = {-1, -1};
+    check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp) == 0,
+          "socketpair for ring-full peer-gone test");
+    gpulink::Request rq{};
+    rq.magic = gpulink::kMagic;
+    rq.op = gpulink::kMethodNoReply;
+    rq.struct_in_size = gpulink::kStructMax;
+    std::vector<uint8_t> filler(gpulink::kStructMax, 0x11);
+    // Fill ring until next enqueue must wait for space.
+    while (gpulink::kShmRpcRingBytes -
+               (rpc->req_prod.load(std::memory_order_relaxed) -
+                rpc->req_cons.load(std::memory_order_relaxed)) >=
+           gpulink::kStructMax + 256) {
+      if (!gpulink::shm_rpc_enqueue(rpc, rq, filler.data(), nullptr, [] { return false; }, sp[0]))
+        break;
+    }
+    std::thread killer([&] {
+      usleep(20000);
+      close(sp[1]);
+    });
+    const int64_t t0 = now_ms();
+    const bool enq =
+        gpulink::shm_rpc_enqueue(rpc, rq, filler.data(), nullptr, [] { return false; }, sp[0]);
+    const int64_t elapsed = now_ms() - t0;
+    killer.join();
+    close(sp[0]);
+    check(!enq && elapsed < 500, "ring-full shm_rpc_enqueue aborts when peer socket closes");
+
+    // 2) Fallback wake (shm_rpc_wake_host) advances host_wake_gen without closing rpc,
+    //    so an indefinite FUTEX_WAIT entered after the wake returns immediately.
+    gpulink::shm_rpc_init(rpc);
+    uint32_t wake_gen = rpc->host_wake_gen.load(std::memory_order_acquire);
+    gpulink::shm_rpc_wake_host(rpc);
+    const int64_t t1 = now_ms();
+    gpulink::shm_rpc_futex_wait(&rpc->host_wake_gen, wake_gen, -1);
+    check(now_ms() - t1 < 200 && rpc->closed.load(std::memory_order_acquire) == 0,
+          "shm_rpc_wake_host wakes indefinite host FUTEX_WAIT without setting closed");
+
+    // 3) Disconnect between final peer_dead() check and indefinite FUTEX_WAIT never hangs.
+    wake_gen = rpc->host_wake_gen.load(std::memory_order_acquire);
+    gpulink::shm_rpc_close(rpc);
+    const int64_t t2 = now_ms();
+    gpulink::shm_rpc_futex_wait(&rpc->host_wake_gen, wake_gen, -1);
+    check(now_ms() - t2 < 200 && rpc->closed.load(std::memory_order_acquire) == 1,
+          "shm_rpc_close before indefinite host FUTEX_WAIT cannot miss final wake");
+
+    munmap(rpc, sizeof(gpulink::ShmRpc));
+  }
 
   host.stop = true;
   host.thread.join();

@@ -31,9 +31,11 @@ is built and is tested: [gpu/README.md](../../gpu/README.md).
   does not interpret Metal.
 - **G2. The GPU link is the stage boundary.** `SOCK_SEQPACKET` connections carrying
   requests and replies (or one-way `kMethodNoReply` packets on the client's ordered
-  connection when `kOpen` advertises `kOpenOneWay`), magic `IGLK`, operations 1 to 21
-  (`kernel/gpu_link.h`). `gpu_link.h` includes no `ikernel` header, so a host builds
-  against it alone.
+  connection when `kOpen` advertises `kOpenOneWay`, optionally upgraded via
+  `kAttachShmRpc` to a shared-memory SPSC RPC ring in `kernel/gpu_shm_rpc.h` when
+  `kOpen` advertises `kOpenShmRpc`), magic `IGLK`, operations 1 to 22
+  (`kernel/gpu_link.h`). `gpu_link.h` and `gpu_shm_rpc.h` include no `ikernel` header, so
+  a host builds against them alone.
 
   When `kOpen` returns `kOpenOneWay` in `out[0]`, the client keeps a dedicated ordered
   connection and may send `kMethodNoReply` (op 21) without waiting for a reply packet for
@@ -49,18 +51,21 @@ is built and is tested: [gpu/README.md](../../gpu/README.md).
   caller's hold synchronously while offloading device writeback), single-object `Submit`
   (selector `0x105`, which returns a nonzero host sequence number for non-queue destroys),
   and tracked queue destroys — remain synchronous `kMethod` calls. Long-blocking calls
-  (`TakeAnswers`, `kEventExport`, `kEventImport`, and shader/pipeline compilation
-  `Submit`s) use separate pooled connections and drain pending one-way packets on the
-  ordered connection first via a synchronous `Features` (selector `3`) barrier.
+  (`TakeAnswers`, `SurfaceBlock`, `kEventExport`, `kEventImport`, and shader/pipeline
+  compilation `Submit`s) use separate pooled connections and drain pending one-way packets
+  on the ordered connection first via a synchronous `Features` (selector `3`) barrier.
 - **G3. The device is described before it is opened.** `kHello` returns a device record
   that the bundle is answered from. `--gpu-record FILE` answers from a stored record with
   no host: a device object, nothing drawn (`gpu/record/`).
-- **G4. Memory is shared, not copied.** Two files reach the guest as descriptors over the
-  link and are mapped by both sides:
+- **G4. Memory is shared, not copied.** Two required files — and one optional RPC ring —
+  reach the guest as descriptors over the link and are mapped by both sides:
   - the client's region (`kOpen`), blocks of which the host grants to the guest
     (`map_offset`, `map_size` in a reply);
   - the surface RAM (`kSurfaceRam`), one file from which `ikernel` allocates every
-    IOSurface, in whole 16 KiB pages, so the GPU works on a surface's own pages in place.
+    IOSurface, in whole 16 KiB pages, so the GPU works on a surface's own pages in place;
+  - optionally, a per-client shared-memory SPSC RPC ring (`kAttachShmRpc`, when `kOpen`
+    advertises `kOpenShmRpc`) carrying ordered `kMethod` and `kMethodNoReply` calls
+    (`kernel/gpu_shm_rpc.h`).
 
   The GPU host and the guest processes must therefore be able to map the same memory.
 - **G5. Presentation has two paths.** With a presenter (`kPresent`, `kSwap`), the swap's
