@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Sun, 27 Dec 2026 23:12:31 +0800
+Subject: [PATCH] Profile the effect of changed byte distribution in copied
+ pages
+
+Exercise copy_in_use through the read-only entry with a fixed scan
+and store count. Check the result byte-for-byte after each iteration.
+Keep elapsed times out of pass criteria and run only on request.
+
+Upstream-Status: Inappropriate [local experiment]
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../src/rt_platform/copied.rs                 | 43 +++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 98027cbcc15881373a4ce3230d1f51cff5f5ce80..c77ab26db537f1147d6182c6b6a0cc844a2566ea 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -2610,6 +2610,49 @@ unsafe fn store(to: *mut u8, new: u64, was: u64, other: Option<u64>) -> u64 {
+ mod tests {
+     use super::*;
+ 
++    /// Keep scan and store counts fixed, changing only which bytes differ.
++    #[test]
++    #[ignore = "local cost experiment; no timing thresholds"]
++    fn s12_profile_copy_shape() {
++        const PAGES: usize = 128;
++        let mut pages = chunks(PAGES);
++        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).unwrap();
++        // SAFETY: all test buffers stay live to the end of this run.
++        let c = unsafe { copy_of(home, PAGES * CHUNK, Kind::Merges) }.unwrap();
++        let names = ["clean","head","tail","sparse","dense-pages"];
++        let mut samples: [Vec<u128>; 5] = Default::default();
++        let mut changes: [Vec<usize>; 5] = Default::default();
++        for i in 0..PAGES {
++            let base = i * CHUNK;
++            changes[1].extend(base..base+224);
++            changes[2].extend(base+CHUNK-224..base+CHUNK);
++            changes[3].extend((0..224).map(|k| base+16*k));
++        }
++        changes[4].extend(0..224*PAGES);
++        for round in 0..71 {
++            for j in 0..names.len() {
++                let k = (round+j) % names.len();
++                for &offset in &changes[k] {
++                    // SAFETY: each offset is less than PAGES * CHUNK.
++                    unsafe { *home.as_ptr().add(offset) ^= 1 };
++                }
++                let t = std::time::Instant::now();
++                let (written, scanned) = c.copy_in(std::iter::once(0..PAGES));
++                let ns = t.elapsed().as_nanos();
++                assert_eq!(written, changes[k].len() as u64);
++                assert_eq!(scanned, (PAGES * CHUNK) as u64);
++                if round>=10 { samples[k].push(ns); }
++                assert_eq!(bytes(c.copy, PAGES * CHUNK), bytes(home, PAGES * CHUNK));
++            }
++        }
++        for (i,row) in samples.iter_mut().enumerate() {
++            row.sort_unstable();
++            println!("S12 {} scanned={} stored={} median_ns_per_page={}", names[i],
++                     PAGES*CHUNK,changes[i].len(),row[row.len()/2]/PAGES as u128);
++        }
++    }
++
++
+     // S12: measure the actual comparison counter, not just the size of a range list.
+     #[test]
+     fn s12_ranges_stop_at_chunk_and_copy_boundaries() {

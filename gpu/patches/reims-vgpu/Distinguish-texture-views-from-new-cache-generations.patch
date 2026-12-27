@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 02:16:04 +0800
+Subject: [PATCH] Distinguish texture views from new cache generations across
+ two queues
+
+Upstream-Status: Inappropriate [local regression fixture]
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../src/graphics/decode/surface_shapes.rs     | 46 +++++++++++++++++++
+ 1 file changed, 46 insertions(+)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+index 7a9565aff331767c9e440cd4f955e1024b6a7468..f1ca32c105679f4cfe16115176fde0b341df7b30 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_shapes.rs
+@@ -1167,6 +1167,52 @@ mod tests {
+             .collect()
+     }
+ 
++    /// Keep the input bytes fixed. Vary generation, queue and view identity separately.
++    #[test]
++    fn s12_repeated_views_and_generation_changes_are_distinct() {
++        for step in [0_u64, 60, 1] {
++            let mut r = shaped();
++            let mut expected = 0;
++            let mut last = None;
++            // surface_texture uses 64 + object id. shaped() owns 65..=128.
++            r.dec.hold_resource_ids(0, 2);
++            r.dec.hold_resource_ids(0, 3);
++            for i in 0..120_u64 {
++                let generation = i.checked_div(step).unwrap_or(0);
++                // Two formats of the same layout, new guest ids, alternating queues.
++                texture(&mut r, 21 + i, 80 + (i % 2) as u32, (32, 8));
++                use_surfaces(&mut r, 1 + i % 2, 0x1000 + i, &[(BLOCK, generation, false)]);
++                r.p.world().complete_all(CompleteOn::Caller);
++                if last != Some(generation) {
++                    expected += 1;
++                    last = Some(generation);
++                }
++                let c = r.dec.caches().counts();
++                assert_eq!((c.fills, c.shapes.fills), (expected, expected), "step {step}, i {i}");
++                assert_eq!((c.shapes.made, c.shapes.found), (1, i));
++                assert_eq!((c.refills, c.host_writes, c.shapes.fills_made), (0, 0, 0));
++            }
++            let c = r.dec.caches().counts();
++            println!("step={step} fills={} shape_fills={} found={} bytes={}",
++                     c.fills, c.shapes.fills, c.shapes.found, c.shapes.filled_bytes);
++        }
++    }
++
++    /// Adding another shape of unchanged bytes need not re-upload the whole cache.
++    #[test]
++    fn s12_one_extra_layout_over_same_generation() {
++        let mut r = shaped();
++        for (id, width) in [(21, 32), (22, 16), (23, 16), (24, 32)] {
++            texture(&mut r, id, 80, (width, 8));
++            use_surfaces(&mut r, 1, 0x1000 + id, &[(BLOCK, 0, false)]);
++            r.p.world().complete_all(CompleteOn::Caller);
++            let c = r.dec.caches().counts();
++            let extra = u64::from(id > 21);
++            assert_eq!((c.fills, c.shapes.fills, c.shapes.fills_made), (1, 1+extra, extra));
++            assert_eq!(c.shapes.filled_bytes, 1024 + 512*extra);
++        }
++    }
++
+     /// In the per-shape form a texture over a cache is a view, at the guest's resource index and
+     /// in the guest's format, of its shape's image, and no texture lies over the buffer: a second
+     /// texture of the same shape, in its format or the format's sRGB sibling, is another view of

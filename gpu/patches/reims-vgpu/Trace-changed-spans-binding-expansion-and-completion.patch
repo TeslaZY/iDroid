@@ -1,0 +1,791 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Sun, 27 Dec 2026 23:39:17 +0800
+Subject: [PATCH] Trace changed spans, binding expansion and completion edges
+ in paired S12 captures
+
+Upstream-Status: Inappropriate [local instrumentation]
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../src/rt_platform/command.rs                | 12 +++
+ .../src/rt_platform/copied.rs                 | 57 +++++++++++--
+ .../src/rt_platform/render.rs                 | 24 +++---
+ crates/reims-vgpu-vulkan/src/s12.rs           | 79 ++++++++++++++++++-
+ crates/reims-vgpu/src/graphics/present.rs     | 18 +++++
+ guest/bundle/src/RgfxCommandObjects.mm        | 23 +++---
+ guest/bundle/src/RgfxMemoryShadow.hpp         | 29 ++++---
+ guest/bundle/src/S12Counts.hpp                | 38 ++++++++-
+ 8 files changed, 239 insertions(+), 41 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index 0176e2b112f1760f4adc7086120a150f004e5ea8..452dd52b4020303737655c594a393ff9fe9e69a4 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -1209,6 +1209,9 @@ impl Kept {
+             Use::Blitted => false,
+             Use::Rendered | Use::BlittedInto => true,
+         };
++        let mut site=crate::s12::Binding::get();
++        site[5]|=match how {Use::DrawSlot=>1,Use::DispatchSlot=>2,Use::Rendered=>3,Use::Blitted=>4,Use::BlittedInto=>5}<<52;
++        let _site=crate::s12::Binding::set(site);
+         self.4.texture(texture, writes);
+     }
+ 
+@@ -1516,6 +1519,10 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+         let recorded_call = crate::recorder::rec_call!("commit", self);
+         let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
+             let sel = "commit";
++            let cb=self.failure.work.get().map_or(0,|w|w.cb());
++            let ticket=crate::s12::id();
++            let _cmd=crate::s12::Cmd::new(ticket);
++            crate::s12::event(20,[ticket,cb]);
+             if self.held.lock().committed {
+                 rt_refused(sel, &rt::Error::Refused(rt::Refusal::Committed));
+                 return Ok(());
+@@ -1561,6 +1568,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+             seen.insert(
+                 0,
+                 Box::new(move |made: &rt::CommandBuffer| {
++                    crate::s12::event(21,[ticket,cb,made.kernel_start_time(),made.kernel_end_time(),made.gpu_start_time(),made.gpu_end_time()]);
+                     crate::pacing::gpu_ran(made.gpu_start_time(), made.gpu_end_time());
+                     let error = made.error();
+                     #[cfg(test)]
+@@ -1626,11 +1634,13 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+                     settles,
+                 ))?;
+                 super::copied::declare(&self.rt, &escaped, writes_unbound)?;
++                let began_copy=crate::s12::now();
+                 super::copied::copy_in_part(
+                     &copies,
+                     &self.part_synced,
+                     self.cut.load(Ordering::Relaxed),
+                 );
++                crate::s12::event(26,[ticket,cb,began_copy,copies.len() as u64,reads_unbound as u64,writes_unbound as u64]);
+                 if let Err(error) = self.kept.takes().take(&self.device) {
+                     self.kept.refused(&error);
+                 }
+@@ -1661,7 +1671,9 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+                 if let Some(card) = &card {
+                     card.commits();
+                 }
++                let entered=crate::s12::now();
+                 let committed = self.rt.commit();
++                crate::s12::event(27,[ticket,cb,entered,number]);
+                 if called != 0 {
+                     let ns = crate::core::trip::stamp().saturating_sub(called);
+                     crate::core::trip::set_commit(called, ns);
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index c77ab26db537f1147d6182c6b6a0cc844a2566ea..02b40106cc0ddfdbbede3e00b51d84142aab5f2c 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -905,6 +905,7 @@ impl Drop for Fresh {
+ /// A copy a command buffer uses, and the 4 KiB chunks its uses reach.
+ #[derive(Clone)]
+ pub(super) struct CopyUse {
++    ticket:u64,
+     /// The copy.
+     copied: Arc<Copied>,
+     /// Chunks reached for reading. Submission visits these and those reached for writing.
+@@ -1173,6 +1174,18 @@ impl PartSynced {
+ pub struct Used(Arc<Mutex<Vec<CopyUse>>>);
+ 
+ impl Used {
++    fn observe(u:&mut CopyUse, act: impl FnOnce(&mut CopyUse)){
++        if !crate::s12::on(){act(u);return}
++        let pages=|v:&CopyUse|v.reads.chunks(&v.writes,v.copied.len).map(|r|r.len() as u64).sum::<u64>();
++        let before=pages(u);
++        act(u);
++        let after=pages(u);
++        let [kind,id,off,len,extra,stage]=crate::s12::Binding::get();
++        let flags=u64::from(u.reads==Ranges::All)+2*u64::from(u.writes==Ranges::All);
++        if before!=after || (10..=14).contains(&kind) {
++           crate::s12::event(23,[u.ticket,u.copied.detail,u.copied.len as u64,before,after,kind,id,off,len,extra,stage,flags]);
++        }
++    }
+     /// The command buffer uses `copied`, where it is a copy (an object over none holds `None`), in
+     /// a use that can write it where `writes`.
+     pub(super) fn add(&self, copied: Option<&Arc<Copied>>, writes: bool) {
+@@ -1192,9 +1205,10 @@ impl Used {
+     fn note(&self, copied: &Arc<Copied>, note: impl FnOnce(&mut CopyUse)) {
+         let mut used = self.0.lock();
+         match used.iter_mut().find(|u| Arc::ptr_eq(&u.copied, copied)) {
+-            Some(u) => note(u),
++            Some(u) => Self::observe(u,note),
+             None => {
+                 let mut use_ = CopyUse {
++                    ticket:crate::s12::id(),
+                     copied: Arc::clone(copied),
+                     reads: Ranges::EMPTY,
+                     writes: Ranges::EMPTY,
+@@ -1202,7 +1216,7 @@ impl Used {
+                     named: Vec::new(),
+                     had_named: false,
+                 };
+-                note(&mut use_);
++                Self::observe(&mut use_,note);
+                 if !use_.reads.is_empty() || !use_.writes.is_empty() || !use_.named.is_empty() {
+                     used.push(use_);
+                 }
+@@ -1240,6 +1254,8 @@ impl Used {
+             self.note_named(copied, pending);
+             return;
+         }
++        let [site,_,_,_,start,idx]=crate::s12::Binding::get();
++        let _bind=crate::s12::Binding::set([if site==0 {1+u64::from(writes)} else {site},buffer.named().id(),buffer.rt().offset(),buffer.byte_length(),start,idx]);
+         self.add_ranges(copied, writes, buffer.rt().offset(), ranges);
+     }
+ 
+@@ -1287,6 +1303,7 @@ impl Used {
+     /// visibility result buffer): its bytes in its copy, where it lies over one
+     /// ([`Self::buffer_ranges`]).
+     pub(super) fn buffer(&self, buffer: &RtBuffer) {
++        let _bind=crate::s12::Binding::set([4,0,0,0,0,0]);
+         self.buffer_ranges(buffer, true, std::iter::once(0..buffer.byte_length()));
+     }
+ 
+@@ -1313,6 +1330,7 @@ impl Used {
+     /// The command buffer's work reads `buffer` alone (as indices, as an indirect or tessellation
+     /// factor buffer): its bytes in its copy, where it lies over one ([`Self::buffer_ranges`]).
+     pub(super) fn buffer_read(&self, buffer: &RtBuffer) {
++        let _bind=(crate::s12::Binding::get()[0]==0).then(||crate::s12::Binding::set([3,0,0,0,0,0]));
+         self.buffer_ranges(buffer, false, std::iter::once(0..buffer.byte_length()));
+     }
+ 
+@@ -1362,13 +1380,27 @@ impl Used {
+             let buffer = buffer.upgrade()?;
+             Some((buffer.rt().offset(), buffer.byte_length(), bytes))
+         });
+-        self.add_span(copied, writes, texture_span(over, texture.is_two_plane()));
++        let two=texture.is_two_plane();
++        let kind=match over {
++            None if texture.over().is_none()=>13,
++            None=>14,
++            Some(_) if two=>11,
++            Some((_,_,r)) if r.is_empty()=>12,
++            _=>10,
++        };
++        let span=texture_span(over,two);
++        let (off,len)=span.as_ref().map_or((0,copied.len as u64),|(o,r)|(o.saturating_add(r.start),r.end.saturating_sub(r.start)));
++        let d=texture.rt().descriptor();
++        let shape=((d.pixel_format.as_raw() as u64)<<40)|((d.width as u64)<<20)|d.height as u64;
++        let slot=crate::s12::Binding::get()[5];
++        let _binding=crate::s12::Binding::set([kind,texture.named().id(),off,len,shape,slot|(u64::from(writes)<<48)]);
++        self.add_span(copied,writes,span);
+     }
+ 
+     /// The command buffer uses `heap`, whose resources its work can write: its copy, where it lies
+     /// over one.
+     pub(super) fn heap(&self, heap: &RtHeap) {
+-        self.add(heap.copied(), true);
++        let _bind=crate::s12::Binding::set([20,0,0,0,0,0]); self.add(heap.copied(), true);
+     }
+ 
+     /// The command buffer declares `resource` for `usage` (`useResource:usage:`): its byte span
+@@ -1396,7 +1428,7 @@ impl Used {
+         for item in escapes.copies() {
+             match item.downcast::<Copied>() {
+                 Ok(copied) => {
+-                    self.add(Some(&copied), writes);
++                    let _bind=crate::s12::Binding::set([21,0,0,0,0,0]); self.add(Some(&copied), writes);
+                     out.copies.push(copied);
+                 }
+                 Err(item) => {
+@@ -1572,6 +1604,8 @@ fn sync_in_part(copies: &[CopyUse], commit: bool, part_synced: Option<&PartSynce
+         // A write needs the pre-submit CPU bytes in the base too. Otherwise merge_back
+         // would see those bytes as CPU writes made during the submission.
+         let writes = u.is_written().then_some(&u.writes);
++        let _usage=crate::s12::Usage::new(u.ticket);
++        let stamp=crate::s12::now();
+         let copied_in = if u.copied.kind == Kind::Merges {
+             if let Some(part) = part_synced {
+                 if u.is_written() || u.had_named {
+@@ -1607,7 +1641,9 @@ fn sync_in_part(copies: &[CopyUse], commit: bool, part_synced: Option<&PartSynce
+             u.copied
+                 .copy_in_use(u.reads.chunks(&u.writes, u.copied.len), writes)
+         };
+-        if crate::s12::on(){crate::s12::add(16,copied_in.0);crate::s12::add(17,copied_in.1);}
++        if crate::s12::on(){
++            crate::s12::event(22,[crate::s12::cmd(),u.ticket,u.copied.detail,u.copied.len as u64,stamp,copied_in.0,copied_in.1,u.is_written() as u64,u.had_named as u64,u.reads.chunks(&u.writes,u.copied.len).map(|r|r.len() as u64).sum::<u64>()]);
++            crate::s12::add(16,copied_in.0);crate::s12::add(17,copied_in.1);}
+         tally.note(&u.copied, copied_in, (&clock, at));
+     }
+     tally.count(commit);
+@@ -1973,6 +2009,7 @@ use base::Base;
+ 
+ /// A copy of pages and its base (the module's docs).
+ pub struct Copied {
++    detail: u64,
+     tags: Mutex<Vec<(usize,usize,u32)>>,
+     /// The pages' first byte.
+     home: NonNull<u8>,
+@@ -2099,6 +2136,7 @@ impl Copied {
+             copy.as_ptr().add(len).write_bytes(0, cap - len);
+         }
+         Some(Copied {
++            detail: crate::s12::id(),
+             tags: Mutex::new(Vec::new()),
+             home,
+             copy,
+@@ -2141,6 +2179,7 @@ impl Copied {
+         let mut runs = Runs::default();
+         let measure=crate::s12::on();
+         let mut counts=[[0u64;3];4];
++        let mut delta=crate::s12::Delta::default();
+         for chunk in chunks.flatten() {
+             scanned += CHUNK.to_u64();
+             let at = chunk * CHUNK;
+@@ -2163,6 +2202,7 @@ impl Copied {
+             let home = unsafe { self.home.as_ptr().add(at) };
+             let copy = unsafe { self.copy.as_ptr().add(at) };
+             let saved = base.of(chunk);
++            if measure&&give{delta.give+=1;}
+             // Until the first writable use the copy itself holds the agreed bytes.
+             // Compare in place before taking a 4 KiB snapshot for the slow path.
+             let baseline = saved
+@@ -2188,6 +2228,7 @@ impl Copied {
+                             // SAFETY: the word lies in the copy's first bytes, 8-aligned.
+                             let to = unsafe { self.copy.as_ptr().add(at + 8 * i) };
+                             // SAFETY: as above.
++                            if measure{delta.see(at+8*i,*word ^ *was);}
+                             written += unsafe { store(to, *word, *was, None) };
+                             *was = *word;
+                         }
+@@ -2204,6 +2245,7 @@ impl Copied {
+                         let was = unsafe { copy_at.add(8 * i).cast::<u64>().read() };
+                         if word != was {
+                             // SAFETY: as above.
++                            if measure{delta.see(at+8*i,word ^ was);}
+                             written += unsafe { store(copy_at.add(8 * i), word, was, None) };
+                         }
+                     }
+@@ -2224,6 +2266,9 @@ impl Copied {
+             account(written);
+         }
+         if measure {
++            crate::s12::event(24,[crate::s12::usage(),self.detail,scanned,written,delta.dirty,delta.words,delta.full,delta.first,delta.end,delta.runs,delta.give,delta.span]);
++            let q=delta.quartiles;
++            crate::s12::event(25,[crate::s12::usage(),self.detail,q[0],q[1],q[2],q[3],counts[0][0],counts[0][1],counts[0][2],counts[1][0]+counts[2][0]+counts[3][0],counts[1][1]+counts[2][1]+counts[3][1]]);
+             for (i,row) in counts.iter().enumerate(){
+                 for (j,n) in row.iter().enumerate(){crate::s12::add(32+4*i+j,*n);}
+             }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index 2789a74538b753737f20fe80f84e81193557f9e8..238ede821b73648e81dad1e8b955abcbcd8c09d4 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -242,7 +242,7 @@ struct CopiedSlots {
+ impl CopiedSlots {
+     /// After each bind rt accepts, including those before a refusal in a run of binds.
+     /// A refused bind leaves the old buffer in its slot.
+-    fn bind(&mut self, index: u32, buffer: Option<&RtObj<RtBuffer>>, used: &Used) {
++    fn bind(&mut self, index: u32, buffer: Option<&RtObj<RtBuffer>>, used: &Used, stage:u64, offset:u64) {
+         let Some(buffer) = buffer.filter(|b| b.copied().is_some()) else {
+             if let Some(bound) = &mut self.bound {
+                 bound[index.to_usize()] = None;
+@@ -254,6 +254,7 @@ impl CopiedSlots {
+         // this bind's offset, so note the whole buffer once across changes of offset.
+         let slot = &mut self.bound.get_or_insert_with(Box::default)[index.to_usize()];
+         if slot.as_ref().is_none_or(|old| old.id() != buffer.id()) {
++            let _b=crate::s12::Binding::set([5,0,0,0,offset,(stage<<32)|index as u64]);
+             used.buffer_read(buffer);
+             *slot = Some(buffer.clone_ref());
+             self.pending |= bit32(index);
+@@ -357,6 +358,7 @@ impl RtRenderEncoder {
+         let made = texture.map(|t| t.made());
+         seen.bound.set(stage, slot, made, &self.targets);
+         if let Some(t) = texture {
++            let _site=crate::s12::Binding::set([0,0,0,0,0,(1u64<<47)|((stage as u64)<<32)|slot as u64]);
+             self.kept.used(t, Use::DrawSlot);
+         }
+     }
+@@ -881,7 +883,7 @@ impl RtRenderEncoder {
+                 e.set_vertex_buffer(buffer.map(|b| b.rt()), offset, index)?;
+                 copied_buffers
+                     .vertex
+-                    .bind(index, buffer, self.kept.copies());
++                    .bind(index, buffer, self.kept.copies(), 1, offset);
+             }
+             RenderCmd::SetFragmentBuffer {
+                 buffer,
+@@ -892,7 +894,7 @@ impl RtRenderEncoder {
+                 e.set_fragment_buffer(buffer.map(|b| b.rt()), offset, index)?;
+                 copied_buffers
+                     .fragment
+-                    .bind(index, buffer, self.kept.copies());
++                    .bind(index, buffer, self.kept.copies(), 2, offset);
+             }
+             RenderCmd::SetVertexBufferOffset { offset, index } => {
+                 e.set_vertex_buffer_offset(offset, small(index)?)?;
+@@ -915,7 +917,7 @@ impl RtRenderEncoder {
+                     e.set_vertex_buffer(buffer.map(|b| b.rt()), offset, index)?;
+                     copied_buffers
+                         .vertex
+-                        .bind(index, *buffer, self.kept.copies());
++                        .bind(index, *buffer, self.kept.copies(), 1, offset);
+                 }
+             }
+             RenderCmd::SetVertexBuffersAttributeStrides {
+@@ -935,7 +937,7 @@ impl RtRenderEncoder {
+                     )?;
+                     copied_buffers
+                         .vertex
+-                        .bind(index, *buffer, self.kept.copies());
++                        .bind(index, *buffer, self.kept.copies(), 1, offset);
+                 }
+             }
+             RenderCmd::SetFragmentBuffers {
+@@ -948,7 +950,7 @@ impl RtRenderEncoder {
+                     e.set_fragment_buffer(buffer.map(|b| b.rt()), offset, index)?;
+                     copied_buffers
+                         .fragment
+-                        .bind(index, *buffer, self.kept.copies());
++                        .bind(index, *buffer, self.kept.copies(), 2, offset);
+                 }
+             }
+             RenderCmd::SetFragmentTexture { texture, index } => {
+@@ -1018,7 +1020,7 @@ impl RtRenderEncoder {
+                 let at = slots(range, &[buffers.len(), offsets.len()])?;
+                 for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
+                     e.set_object_buffer(buffer.map(|b| b.rt()), offset, index)?;
+-                    (copied_buffers.object).bind(index, *buffer, self.kept.copies());
++                    (copied_buffers.object).bind(index, *buffer, self.kept.copies(), 3, offset);
+                 }
+             }
+             RenderCmd::SetObjectBufferOffset { offset, index } => {
+@@ -1061,7 +1063,7 @@ impl RtRenderEncoder {
+                 let at = slots(range, &[buffers.len(), offsets.len()])?;
+                 for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
+                     e.set_mesh_buffer(buffer.map(|b| b.rt()), offset, index)?;
+-                    (copied_buffers.mesh).bind(index, *buffer, self.kept.copies());
++                    (copied_buffers.mesh).bind(index, *buffer, self.kept.copies(), 4, offset);
+                 }
+             }
+             RenderCmd::SetMeshBufferOffset { offset, index } => {
+@@ -1574,7 +1576,7 @@ impl RtObj<RtRenderEncoder> {
+                             .set_vertex_buffer(last_rt, offset, index)
+                             .map_err(Stop::from)?;
+                         if has_copies {
+-                            copied_buffers.vertex.bind(index, buffer, used);
++                            copied_buffers.vertex.bind(index, buffer, used, 1, offset);
+                         }
+                         Ok(())
+                     });
+@@ -1613,7 +1615,7 @@ impl RtObj<RtRenderEncoder> {
+                     small(index).and_then(|index| {
+                         encoder.set_vertex_buffer(buffer.map(|b| b.rt()), offset, index)?;
+                         if has_copies {
+-                            copied_buffers.vertex.bind(index, buffer, used);
++                            copied_buffers.vertex.bind(index, buffer, used, 1, offset);
+                         }
+                         Ok(())
+                     })
+@@ -1633,7 +1635,7 @@ impl RtObj<RtRenderEncoder> {
+                     small(index).and_then(|index| {
+                         encoder.set_fragment_buffer(buffer.map(|b| b.rt()), offset, index)?;
+                         if has_copies {
+-                            copied_buffers.fragment.bind(index, buffer, used);
++                            copied_buffers.fragment.bind(index, buffer, used, 2, offset);
+                         }
+                         Ok(())
+                     })
+diff --git a/crates/reims-vgpu-vulkan/src/s12.rs b/crates/reims-vgpu-vulkan/src/s12.rs
+index b1ddc33136b315a1e02e263d65c9ee6f13d5c2d2..6ffc128975e76e69047a16af4105862a51ff1056 100644
+--- a/crates/reims-vgpu-vulkan/src/s12.rs
++++ b/crates/reims-vgpu-vulkan/src/s12.rs
+@@ -21,10 +21,10 @@ fn page()->usize {
+         use std::os::fd::AsRawFd;
+         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+         let Ok(f)=std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW)
+-            .open("/data/user/0/local.xring.o3.idroid/files/mac/root/private/var/tmp/idroid-s12-upload.bin") else {return 0};
+-        if !f.metadata().is_ok_and(|m|m.is_file()&&m.len()==16384&&m.permissions().mode()&0o077==0){return 0}
++            .open("/data/user/0/local.xring.o3.idroid/files/mac/root/private/var/tmp/idroid-s12-detail.bin") else {return 0};
++        if !f.metadata().is_ok_and(|m|m.is_file()&&m.len()==67108864&&m.permissions().mode()&0o077==0){return 0}
+         // SAFETY: fixed size, app-private file stays mapped until host exit.
+-        let p=unsafe{libc::mmap(std::ptr::null_mut(),16384,libc::PROT_READ|libc::PROT_WRITE,libc::MAP_SHARED,f.as_raw_fd(),0)};
++        let p=unsafe{libc::mmap(std::ptr::null_mut(),67108864,libc::PROT_READ|libc::PROT_WRITE,libc::MAP_SHARED,f.as_raw_fd(),0)};
+         if p==libc::MAP_FAILED {0} else {p as usize}
+     })
+ }
+@@ -40,3 +40,76 @@ pub fn add(i:usize,n:u64){
+         unsafe{(&*(p as *const AtomicU64).add(i)).fetch_add(n,Ordering::Relaxed);}
+     }
+ }
++
++// Paired, bounded trace. Counters 0..127 have the original meaning.
++pub fn id()->u64 {
++ static NEXT:AtomicU64=AtomicU64::new(1);
++ NEXT.fetch_add(1,Ordering::Relaxed)
++}
++pub fn now()->u64 {
++ let mut ts=libc::timespec{tv_sec:0,tv_nsec:0};
++ // SAFETY: the timestamp local is initialized, valid and writable.
++ unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut ts);}
++ (ts.tv_sec as u64)*1_000_000_000+ts.tv_nsec as u64
++}
++pub fn event<const N:usize>(kind:u64,data:[u64;N]){
++ if !on()||N>12{return}
++ let at=now();
++ let p=page() as *mut AtomicU64;
++ // SAFETY: Only an app-private mapping of the checked size can be armed.
++ // Ticket allocation is shared between producers. Capture never wraps or
++ // resets until all writers have exited. Publish the ticket last.
++ unsafe{
++  let n=(*p.add(128)).fetch_add(1,Ordering::Relaxed);
++  if n>=524160{return}
++  let r=p.add(2048+n as usize*16);
++  (*r.add(1)).store(kind,Ordering::Relaxed);
++  (*r.add(2)).store(at,Ordering::Relaxed);
++  #[cfg(target_os="android")]
++  (*r.add(3)).store(libc::gettid() as u64,Ordering::Relaxed);
++  for (i,value) in data.into_iter().enumerate(){(*r.add(4+i)).store(value,Ordering::Relaxed);}
++  (*r).store(n+1,Ordering::Release);
++ }
++}
++thread_local! {
++ static BIND:std::cell::Cell<[u64;6]>=const{std::cell::Cell::new([0;6])};
++ static CB:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};
++ static USAGE:std::cell::Cell<u64>=const{std::cell::Cell::new(0)};
++}
++pub struct Binding([u64;6]);
++impl Binding{
++ pub fn set(a:[u64;6])->Self{Self(BIND.with(|b|b.replace(a)))}
++ pub fn get()->[u64;6]{BIND.with(|b|b.get())}
++}
++impl Drop for Binding{fn drop(&mut self){ BIND.with(|b|b.set(self.0)); }}
++pub struct Cmd(u64);
++impl Cmd{pub fn new(i:u64)->Self{Self(CB.with(|b|b.replace(i)))}}
++impl Drop for Cmd{fn drop(&mut self){CB.with(|b|b.set(self.0));}}
++pub fn cmd()->u64{CB.with(|b|b.get())}
++pub struct Usage(u64);
++impl Usage{pub fn new(i:u64)->Self{Self(USAGE.with(|b|b.replace(i)))}}
++impl Drop for Usage{fn drop(&mut self){USAGE.with(|b|b.set(self.0));}}
++pub fn usage()->u64{USAGE.with(|b|b.get())}
++#[derive(Default)]
++pub struct Delta{
++ pub words:u64,pub full:u64,pub dirty:u64,pub give:u64,pub first:u64,pub end:u64,
++ pub runs:u64,pub quartiles:[u64;4],pub last_page:usize,pub span:u64,
++}
++impl Delta{
++ pub fn see(&mut self,at:usize,x:u64){
++  debug_assert_ne!(x,0);
++  let start=at as u64+(x.trailing_zeros()/8) as u64;
++  let end=at as u64+8-(x.leading_zeros()/8) as u64;
++  if self.words==0 {self.first=start;}
++  if self.words==0||self.last_page!=at/4096 {
++   self.dirty+=1;
++   self.last_page=at/4096;
++   self.quartiles[(start as usize%4096)/1024]+=1;
++   self.span+=end-start;
++  }else{self.span+=end-self.end;}
++  if self.words==0||((self.end-1)/8)+1!=at as u64/8{self.runs+=1;}
++  self.end=end;
++  self.words+=1;
++  self.full+=u64::from((x.wrapping_sub(0x0101010101010101)&!x&0x8080808080808080)==0);
++ }
++}
+diff --git a/crates/reims-vgpu/src/graphics/present.rs b/crates/reims-vgpu/src/graphics/present.rs
+index a65bb071ec58461fa4befb27afff28c75508fd4d..f6feccac1a545247cd2642de593e38c87d198642 100644
+--- a/crates/reims-vgpu/src/graphics/present.rs
++++ b/crates/reims-vgpu/src/graphics/present.rs
+@@ -519,6 +519,11 @@ impl<P: Platform> PresentQueue<P> {
+     /// late-show lines are on, a fill it waits for that is done already is seen done now.
+     fn push(&self, display: usize, mut waiting: Waiting<P>) {
+         let published = self.published_with_posters(&waiting.writers);
++        if reims_vgpu_vulkan::s12::on(){
++            let k=waiting.taken.at().as_nanos();
++            reims_vgpu_vulkan::s12::event(30,[k,display as u64,waiting.writers.len() as u64,waiting.fill.is_some() as u64,waiting.signal.is_some() as u64]);
++            for w in &waiting.writers{ reims_vgpu_vulkan::s12::event(31,[k,w.queue_obj_id,w.seqno]); }
++        }
+         #[cfg(test)]
+         if let Some(stop) = self.before_push.lock().take() {
+             stop();
+@@ -543,6 +548,9 @@ impl<P: Platform> PresentQueue<P> {
+         let Some(presents) = state.waiting.get_mut(display) else {
+             return;
+         };
++        if reims_vgpu_vulkan::s12::on(){
++            reims_vgpu_vulkan::s12::event(32,[waiting.taken.at().as_nanos(),presents.len() as u64,waiting.writers.len() as u64]);
++        }
+         presents.push_back(waiting);
+         let gone = self.show_ready(&mut state);
+         drop(state);
+@@ -834,6 +842,13 @@ impl<P: Platform> PresentQueue<P> {
+                         && (front.writers.iter()).all(|w| written(finished, submitted, apart, w))
+                 });
+                 if !ready {
++                    if reims_vgpu_vulkan::s12::on(){
++                        if let Some(f)=presents.front(){
++                            let blocker=f.writers.iter().find(|w|!written(finished,submitted,apart,w));
++                            reims_vgpu_vulkan::s12::event(33,[f.taken.at().as_nanos(),blocker.map_or(0,|w|w.queue_obj_id),blocker.map_or(0,|w|w.seqno),
++                              f.fill.as_ref().is_some_and(|a|!a.done()) as u64,f.signal.as_ref().is_some_and(|a|!signal_done(a,clock)) as u64]);
++                        }
++                    }
+                     break;
+                 }
+                 let Some(shown) = presents.pop_front() else {
+@@ -858,7 +873,10 @@ impl<P: Platform> PresentQueue<P> {
+                 if matches!(shown.shows, Shows::Surface(..)) {
+                     reims_vgpu_vulkan::pacing::presented(display);
+                 }
++                let key=shown.taken.at().as_nanos();
++                reims_vgpu_vulkan::s12::event(34,[key,display as u64,shown.writers.len() as u64]);
+                 gone.extend(presented.show(shown.shows, shown.color, shown.answer, shown.taken));
++                reims_vgpu_vulkan::s12::event(35,[key]);
+             }
+         }
+         // No present waits for its frame's signal: the deadlines left wake nothing, and go, so
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 98c758a1609dd18cdd1079f64fe339d5955d4561..76924ad45c04a865bd257aef46ed1580ee08287b 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -2273,7 +2273,8 @@ + (instancetype)commandBufferForQueue:(RgfxCommandQueue *)queue
+ 	                                                          device:device
+ 	                                                      serializer:serializer];
+ 	if (cb != nil) {
+-		cb->_traceId = RgfxNextTraceObjectId();
++		s12::emit(1,cbObjId,queue.rgfxObjId);
++        cb->_traceId = RgfxNextTraceObjectId();
+ 		cb->_queue = queue;
+ 		cb->_retained = retained;
+ 		cb->_ring = ring;
+@@ -2305,7 +2306,7 @@ - (void)dealloc
+ 	// A group released while entered ends the process: one whose completion never came
+ 	// (its reader went first) is left here.
+ 	if (_done != nil && !_left.exchange(true)) {
+-		dispatch_group_leave(_done);
++		s12::emit(6,[self rgfxObjId]); dispatch_group_leave(_done);
+ 		dispatch_group_leave(_queueCommitted);
+ 	}
+ 	if (_submitted != nil && !_submittedLeft.exchange(true))
+@@ -2623,6 +2624,7 @@ - (void)commitAndHold
+ 
+ - (void)commit
+ {
++    s12::Owner detOwner([self rgfxObjId]); s12::Span detCommit(2,[self rgfxObjId]);
+ 	// A no-copy buffer's escape note that an act on this thread found gone (RgfxEscapes, a
+ 	// relaxed load) goes before this buffer: the fence pairs with the release store that cleared
+ 	// the buffer's flag after the note was posted on the control ring or held in the serialiser,
+@@ -2674,7 +2676,7 @@ - (void)commit
+ 	_surfaceWritesRegion = writesRegion;
+ 	_writesInPlace = writesRegion != nullptr && rgfxIOSurfaceWritesInPlace(_surfaceWrites);
+ 	// So do the copies of app memory it uses, which take the bytes the CPU wrote since.
+-	_shadowWrites = rgfxShadowsSyncIn(_encoder->takeShadowUses());
++	{ s12::Span sync(3,[self rgfxObjId]); _shadowWrites = rgfxShadowsSyncIn(_encoder->takeShadowUses()); }
+ 	// Its encoders' inline bytes reach the GPU's copy of their chunks before it runs, where the
+ 	// chunks are Managed: named in its own stream, where its queue's device carries that out, else
+ 	// in range messages on the control ring ahead of it (RgfxUploads.h).
+@@ -2974,7 +2976,8 @@ - (void)rgfxPost
+ 	}
+ 	// On its ring: the posts of other queues from here name it (RgfxCommitOrder::posted).
+ 	if (posted) {
+-		[queue rgfxNotePosted:_seqno];
++		s12::emit(4,[self rgfxObjId],queue.rgfxObjId,_seqno);
++        [queue rgfxNotePosted:_seqno];
+ 		if (afterUpload)
+ 			[queue rgfxNamedUpload:upload.seqno];
+ 		_onRing.store(true, std::memory_order_release);
+@@ -3297,7 +3300,8 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
+ - (void)rgfxHostDone:(const RgfxCbComplete *)msg
+ {
+ 	// Failed at the device's stop (RgfxReplyReader::stop), or taken as it stopped.
+-	const uint64_t copySeqno = msg->header.seqno;
++	s12::emit(5,[self rgfxObjId],msg->header.seqno,msg->gpu_start_ns,msg->gpu_end_ns,msg->status);
++    const uint64_t copySeqno = msg->header.seqno;
+ 	const bool copySucceeded = msg->status == RGFX_CB_OK;
+ 	if (_reader != nullptr && _reader->stopped()) {
+ 		rgfxIOSurfaceTrackPrivateWrites(_surfaceWrites, [_queue rgfxObjId], copySeqno, false);
+@@ -3417,7 +3421,7 @@ - (void)rgfxWriteBackCopies:(uint64_t)seqno success:(bool)success
+ 	rgfxIOSurfaceWriteBack(_surfaceWrites, success);
+ 	rgfxIOSurfaceTrackPrivateWrites(_surfaceWrites, [_queue rgfxObjId], seqno, false);
+ 	_surfaceWrites.clear();
+-	rgfxShadowsWriteBack(_shadowWrites);
++	{s12::Owner detOwner([self rgfxObjId]); rgfxShadowsWriteBack(_shadowWrites);}
+ 	_kept.land();
+ }
+ 
+@@ -3450,7 +3454,7 @@ - (void)rgfxDeliverCompletion:(const RgfxCbComplete *)msg
+ 		_namedGone = true;
+ 	}
+ 	// So does the app memory it may have written under no-copy buffers.
+-	rgfxShadowsWriteBack(_shadowWrites);
++	{s12::Owner detOwner([self rgfxObjId]); rgfxShadowsWriteBack(_shadowWrites);}
+ 	// The resources it kept are out of flight before it is seen complete, where its take did
+ 	// not do it.
+ 	_kept.land();
+@@ -3496,7 +3500,7 @@ - (void)rgfxDeliverCompletion:(const RgfxCbComplete *)msg
+ 	[self rgfxLetResidencySetsGo];
+ 	[self rgfxRunWaiters:&_completedWaiters done:&_completedWaitersDone];
+ 	if (_done != nil && !_left.exchange(true)) {
+-		dispatch_group_leave(_done);
++		s12::emit(6,[self rgfxObjId]); dispatch_group_leave(_done);
+ 		dispatch_group_leave(_queueCommitted);
+ 	}
+ }
+@@ -3665,6 +3669,7 @@ - (void)rgfxPostScheduledAsk
+ 
+ - (void)waitUntilCompleted
+ {
++    s12::Span detWait(7,[self rgfxObjId]);
+ 	// Blocks until this buffer's RGFX_EVT_CB_COMPLETE has been delivered: its status
+ 	// flipped and its handlers run, as Metal's does.
+ 	[self rgfxWaitFor:_done reached:nullptr];
+@@ -3687,7 +3692,7 @@ - (void)rgfxWaitFor:(dispatch_group_t)group reached:(const std::atomic<bool> *)r
+ 	// The buffer's submission, which the host answers with a record of its own: looked for here
+ 	// first, from the kext's wait (rgfxWaitSubmittedInKext).
+ 	if (reached == &_submittedReached && _asksSubmitted)
+-		[self rgfxWaitSubmittedInKext];
++		{ s12::Span detSubmit(8,[self rgfxObjId]); [self rgfxWaitSubmittedInKext]; }
+ 	auto done = [self, reached] { return reached != nullptr ? reached->load() : [self rgfxFinished]; };
+ 	while (!done()) {
+ 		if (_reader->driven()) {
+diff --git a/guest/bundle/src/RgfxMemoryShadow.hpp b/guest/bundle/src/RgfxMemoryShadow.hpp
+index b93150c869ff3625883dedf44a4237ee9c65bbb2..6353d5ad693e8e5f5593d98334bee374ebeab115 100644
+--- a/guest/bundle/src/RgfxMemoryShadow.hpp
++++ b/guest/bundle/src/RgfxMemoryShadow.hpp
+@@ -113,7 +113,7 @@ public:
+ 		if (!m_writable)
+ 			std::memcpy(m_block, m_memory, m_length);
+ 		else if (m_agreed != nullptr)
+-			merge(m_memory, m_block, m_agreed.get(), m_length);
++			merge(m_memory, m_block, m_agreed.get(), m_length, 1);
+ 	}
+ 
+ 	/// Block -> memory: the bytes the GPU wrote since the last sync. Nothing for read-only
+@@ -122,7 +122,7 @@ public:
+ 	{
+ 		std::lock_guard<std::mutex> g(m_lock);
+ 		if (m_agreed != nullptr && m_writable)
+-			merge(m_block, m_memory, m_agreed.get(), m_length);
++			merge(m_block, m_memory, m_agreed.get(), m_length, 2);
+ 	}
+ 
+ 	/// Whether any shadow lives in the process: the encoders look for one only then.
+@@ -168,15 +168,21 @@ private:
+ 
+ 	/// Copies to `to` (and `agreed`) each byte of `from` that differs from `agreed`, storing
+ 	/// only those, so the bytes the other side moved stay as they are.
+-	static void merge(const uint8_t *from, uint8_t *to, uint8_t *agreed, size_t length)
++	void merge(const uint8_t *from, uint8_t *to, uint8_t *agreed, size_t length, uint64_t direction)
+ 	{
+-		s12::count(4,length); s12::count(5,1);
++		const auto begin=s12::active()?s12::now():0;
++        size_t first=length,last=0,changed=0,dirty=0,full=0;
++        auto report=[&](size_t i,size_t n){
++            if(!changed)first=i;
++            last=i+n; changed+=n;
++        };
++        s12::count(4,length); s12::count(5,1);
+ 		constexpr size_t kChunk = 4096;
+ 		for (size_t base = 0; base < length; base += kChunk) {
+ 			const size_t n = std::min(kChunk, length - base);
+ 			if (unchanged(from + base, agreed + base, n))
+ 				continue;
+-			size_t i = base;
++			++dirty; size_t i = base;
+ 			const size_t end = base + n;
+ 			for (; i + 8 <= end; i += 8) {
+ 				uint64_t f, a;
+@@ -185,25 +191,29 @@ private:
+ 				if (f == a)
+ 					continue;
+ 				if (allBytesDiffer(f ^ a)) {
++                    if(begin){report(i,8);++full;}
+ 					std::memcpy(to + i, &f, 8);
+ 					std::memcpy(agreed + i, &f, 8);
+ 					continue;
+ 				}
+ 				for (size_t k = 0; k < 8; k++)
+-					copyByte(from, to, agreed, i + k);
++					if(copyByte(from, to, agreed, i + k)&&begin)report(i+k,1);
+ 			}
+ 			for (; i < end; i++)
+-				copyByte(from, to, agreed, i);
++				if(copyByte(from, to, agreed, i)&&begin)report(i,1);
+ 		}
++        if(begin)s12::emit(15,s12::owner,begin,detailId,direction,length,dirty,changed,first,last,full);
+ 	}
+ 
+-	static void copyByte(const uint8_t *from, uint8_t *to, uint8_t *agreed, size_t i)
++	static bool copyByte(const uint8_t *from, uint8_t *to, uint8_t *agreed, size_t i)
+ 	{
+ 		const uint8_t b = from[i];
+ 		if (b != agreed[i]) {
+ 			to[i] = b;
+ 			agreed[i] = b;
++            return true;
+ 		}
++        return false;
+ 	}
+ 
+ 	static bool allBytesDiffer(uint64_t x)
+@@ -213,7 +223,8 @@ private:
+ 	}
+ 
+ 	std::mutex m_lock;
+-	uint8_t *m_memory;
++	const uint64_t detailId=s12::nextShadow();
++    uint8_t *m_memory;
+ 	uint8_t *m_block;
+ 	size_t m_length;
+ 	bool m_writable;
+diff --git a/guest/bundle/src/S12Counts.hpp b/guest/bundle/src/S12Counts.hpp
+index cecf2af36458dd5e5a7b1b7a9f8660ae330a6c02..3b980c640b310664fd93ca51d5206626349e226a 100644
+--- a/guest/bundle/src/S12Counts.hpp
++++ b/guest/bundle/src/S12Counts.hpp
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+ #pragma once
+ #include <fcntl.h>
++#include <pthread.h>
++#include <time.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -12,11 +14,11 @@ inline uint64_t *page() {
+   static uint64_t *const p=[]()->uint64_t* {
+     const char *name=getprogname();
+     if (!name || strcmp(name, "WindowServer")) return nullptr;
+-    const int fd=open("/private/var/tmp/idroid-s12-upload.bin",O_RDWR|O_NOFOLLOW|O_CLOEXEC);
++    const int fd=open("/private/var/tmp/idroid-s12-detail.bin",O_RDWR|O_NOFOLLOW|O_CLOEXEC);
+     if(fd<0) return nullptr;
+     struct stat s{};
+-    void *ptr = (!fstat(fd,&s) && S_ISREG(s.st_mode) && s.st_size == 16384 && !(s.st_mode & 0077))
+-        ? mmap(nullptr,16384,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0) : MAP_FAILED;
++    void *ptr = (!fstat(fd,&s) && S_ISREG(s.st_mode) && s.st_size == 67108864 && !(s.st_mode & 0077))
++        ? mmap(nullptr,67108864,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0) : MAP_FAILED;
+     close(fd);
+     return ptr==MAP_FAILED?nullptr:static_cast<uint64_t*>(ptr);
+   }();
+@@ -36,3 +38,33 @@ inline uint32_t tag() {
+   return nesting ? (page() ? 0x40000000u : 0x20000000u) : 0u;
+ }
+ }
++
++namespace s12 {
++inline bool active(){ auto *p=page();return p && __atomic_load_n(p,__ATOMIC_ACQUIRE)==1; }
++inline uint64_t now(){ return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++inline void emit(uint64_t kind,uint64_t a=0,uint64_t b=0,uint64_t c=0,uint64_t d=0,
++ uint64_t e=0,uint64_t f=0,uint64_t g=0,uint64_t h=0,uint64_t i=0,uint64_t j=0,
++ uint64_t k=0,uint64_t l=0){
++ if(!active())return;
++ auto at=now(); auto *p=page();
++ uint64_t n=__atomic_fetch_add(p+128,1,__ATOMIC_RELAXED);
++ if(n>=524160)return;
++ uint64_t tid=0;pthread_threadid_np(nullptr,&tid);
++ uint64_t *r=p+2048+n*16;
++ uint64_t data[]={kind,at,tid,a,b,c,d,e,f,g,h,i,j,k,l};
++ memcpy(r+1,data,sizeof(data));
++ __atomic_store_n(r,n+1,__ATOMIC_RELEASE);
++}
++inline thread_local uint64_t owner=0;
++struct Owner {
++ uint64_t old;
++ explicit Owner(uint64_t cb):old(owner){owner=cb;}
++ ~Owner(){owner=old;}
++};
++inline uint64_t nextShadow(){static uint64_t next=0;return __atomic_add_fetch(&next,1,__ATOMIC_RELAXED);}
++struct Span {
++ uint64_t tag,cb,start;
++ Span(uint64_t t,uint64_t c):tag(t),cb(c),start(active()?now():0){}
++ ~Span(){if(start)emit(tag,cb,start);}
++};
++}

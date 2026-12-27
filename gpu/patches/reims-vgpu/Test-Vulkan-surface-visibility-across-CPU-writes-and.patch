@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 02:38:58 +0800
+Subject: [PATCH] Test Vulkan surface visibility across CPU writes and repeated
+ publications
+
+Upstream-Status: Inappropriate [local validation and timing fixture]
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../src/graphics/decode/surface_cache.rs      | 174 ++++++++++++++++++
+ 1 file changed, 174 insertions(+)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index 09c0f1e69646f823890c4a5d785522d780697739..847a3afafa508f7fe7d27edb0c02351d2335616f 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -16918,6 +16918,180 @@ pub(super) mod tests {
+         assert_eq!(r.dec.caches().counts().fills, 2);
+     }
+ 
++    /// A cache's CPU generation conveys visibility, not a byte-wise comparison.
++    /// Write an edge pixel between successive publications of the same write lock.
++    #[test]
++    fn s12_cpu_generation_visibility_vulkan() {
++        generation_replay(false);
++    }
++
++    /// Wall clock from cache prepare through completion of a four-byte read.
++    #[test]
++    #[ignore = "isolated Mac Vulkan paired measurement"]
++    fn s12_cpu_generation_cost_vulkan() {
++        generation_replay(true);
++    }
++
++    fn generation_replay(benchmark: bool) {
++        use super::super::GraphicsDecoder;
++        use super::super::surface_pages::costs::{RAM as BASE, guest_ram};
++        use crate::platform::ApiPlatform as _;
++        use reims_vgpu_graphics::wire::{RGFX_CMD_SURFACE_PAGES, RGFX_CURSOR_SPAN};
++        use reims_vgpu_vulkan::core::memory::map::MemoryMap;
++        use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
++
++        type V = reims_vgpu_vulkan::RtPlatform;
++        let platform = V::process();
++        let device = platform.metal_device(None).expect("Vulkan device");
++        let len = 2048_u64 * 1536 * 4;
++        let ram = guest_ram(len, true);
++        let lease = ram.lease(platform.guest_memory(&ram.map));
++        let map = MemoryMap::new(Arc::clone(&platform), &ram.map.to_core()).unwrap();
++        let region = Arc::new(crate::platform::test_region(
++            &*platform,
++            (BLOCK + 0x100000 + RGFX_CURSOR_SPAN).to_usize(),
++        ));
++        let mut dec = GraphicsDecoder::<V>::new(Arc::clone(&platform), region);
++        dec.set_guest_memory(map, Arc::clone(&lease));
++        let m = RgfxSurfacePages {
++            header: RgfxMsgHeader {
++                r#type: RGFX_CMD_SURFACE_PAGES,
++                size: 0,
++                seqno: 0,
++            },
++            context: 0,
++            run_count: 1,
++            block_offset: BLOCK,
++            block_size: 0x2000,
++            runs_offset: BLOCK + 0x1000,
++            length: len,
++        };
++        let runs = [RgfxPageRun {
++            address: BASE,
++            length: len,
++        }];
++        let mut expected = vec![0x63u8; len.to_usize()];
++        // SAFETY: the test owns the entire allocation and no block names it yet.
++        unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(), ram.at, len.to_usize()) };
++        assert_eq!(
++            dec.surface_pages(&device, &m, &runs, RGFX_SURFACE_PAGES_CACHED),
++            RGFX_STATUS_OK
++        );
++        let queue = device.new_command_queue().unwrap();
++        let out = device.new_buffer_of_length(ON, len, 0).unwrap().unwrap();
++        let caches = &dec.surface_caches;
++        let consume = |generation: u64, size: u64| {
++            let start = std::time::Instant::now();
++            let cb = queue.command_buffer(ON).unwrap().unwrap();
++            let (_, uses) = caches
++                .before(&device, &cb, &reading(BLOCK, generation), &NO_REACH)
++                .unwrap();
++            let cache = dec.caches().buffer(BLOCK).unwrap().clone_ref();
++            let blit = cb.blit_encoder(ON).unwrap().unwrap();
++            blit.encode(
++                ON,
++                BlitCmd::CopyBufferToBuffer {
++                    source_buffer: Some(&cache),
++                    source_offset: len - size,
++                    destination_buffer: Some(&out),
++                    destination_offset: 0,
++                    size,
++                },
++            )
++            .unwrap()
++            .go_on();
++            blit.encode(ON, BlitCmd::EndEncoding).unwrap().go_on();
++            caches
++                .finish(&device, 1, None, &cb, uses.unwrap(), || cb.commit(ON))
++                .unwrap();
++            cb.wait_until_completed(ON).unwrap();
++            start.elapsed().as_nanos()
++        };
++        if benchmark {
++            let mut generation = 0;
++            for i in 0..=64 {
++                // Reverse each pair to avoid always giving one side the warmer device.
++                for refill in [i % 2 == 0, i % 2 != 0] {
++                    let before = dec.caches().counts();
++                    generation += u64::from(refill);
++                    let ns = consume(generation, 4);
++                    let after = dec.caches().counts();
++                    // SAFETY: the four-byte copy above has completed.
++                    let pixel =
++                        unsafe { std::slice::from_raw_parts(out.contents().as_ptr::<u8>(), 4) };
++                    assert_eq!(pixel, &[0x63; 4]);
++                    assert_eq!(after.fills - before.fills, u64::from(refill));
++                    if i != 0 {
++                        println!("sample {i} {} {ns}", u8::from(refill));
++                    }
++                }
++            }
++            return;
++        }
++        // Surface-use values only. The CPU lock/publish producer is tested separately.
++        for (i, (label, generation, fills)) in [
++            ("cold", 0, 1),
++            ("warm", 0, 0),
++            ("read-lock", 0, 0),
++            ("write-lock-no-store", 1, 1),
++            ("repeat-same-use", 1, 0),
++            ("publish-no-store", 2, 1),
++            ("publish-one-byte", 3, 1),
++            ("unlock", 3, 0),
++            ("two-advances-before-read", 5, 1),
++            ("write-same-value", 6, 1),
++            ("write-after-sync", 7, 1),
++        ]
++        .into_iter()
++        .enumerate()
++        {
++            // SAFETY: each prior reader was waited for before these writes. The indices
++            // lie inside the test's RAM. No other process has a mapping of these pages.
++            if i == 6 || i == 9 || i == 10 {
++                let idx = if i == 10 { 0 } else { expected.len() - 1 };
++                expected[idx] = 0xe1;
++                unsafe {
++                    ram.at.add(idx).write(expected[idx]);
++                }
++            }
++            // Negative control: simulating a lost publish must expose the stale
++            // edge byte. Only the test deliberately feeds the previous generation.
++            if i == 6 {
++                let count = dec.caches().counts().fills;
++                consume(generation - 1, 4);
++                // SAFETY: the four-byte read has completed.
++                let old = unsafe { std::slice::from_raw_parts(out.contents().as_ptr::<u8>(), 4) };
++                assert_eq!(old, &[0x63; 4]);
++                assert_ne!(old[3], *expected.last().unwrap());
++                assert_eq!(count, dec.caches().counts().fills);
++                println!("missing-publish last-byte={} expected=225", old[3]);
++            }
++            let before = dec.caches().counts();
++            consume(generation, len);
++            // SAFETY: the shared result has len bytes, written by the completed blit.
++            let actual = unsafe {
++                std::slice::from_raw_parts(out.contents().as_ptr::<u8>(), len.to_usize())
++            };
++            assert!(
++                actual == expected,
++                "{label}: first mismatch {:?}",
++                actual.iter().zip(expected.iter()).position(|(a, b)| a != b)
++            );
++            let after = dec.caches().counts();
++            assert_eq!(after.fills - before.fills, fills, "{label}");
++            assert_eq!(
++                after.filled_bytes - before.filled_bytes,
++                len * fills,
++                "{label}"
++            );
++            println!(
++                "cpu-gen {label} generation={generation} fills={fills} bytes={} gpu_ns={}",
++                len * fills,
++                after.fill_gpu_ns - before.fill_gpu_ns
++            );
++        }
++    }
++
+     /// On the Vulkan platform a new cache whose memory is the platform's alone, which the host
+     /// does not zero (the module doc, "Fill"), reads zero before its first write: through a copy
+     /// of its bytes and through a texture over it, as the guest's first use of a fresh surface

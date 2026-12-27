@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Sun, 27 Dec 2026 23:42:20 +0800
+Subject: [PATCH] Record which no-copy buffer shadows are used through textures
+ or views
+
+Upstream-Status: Inappropriate [local instrumentation]
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ guest/bundle/src/RgfxCommandObjects.mm | 17 ++++++++++++++---
+ guest/bundle/src/RgfxEncoder.hpp       |  3 ++-
+ guest/bundle/src/RgfxIOSurface.mm      |  6 ++++--
+ guest/bundle/src/RgfxMemoryShadow.hpp  |  1 +
+ 4 files changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 76924ad45c04a865bd257aef46ed1580ee08287b..7aa7d7929e1c144362cbf10ea9155cd0fb475999 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -222,12 +222,22 @@ uint64_t rgfxId(__unsafe_unretained id obj)
+ /// Records on `enc` that its command buffer uses the copy of app memory `obj` reaches, if any
+ /// (rgfxShadowOf: a no-copy buffer's, or a texture's over one), which its commit syncs in and,
+ /// where it `writes`, its completion writes back.
++static void traceShadowBinding(RgfxEncoder *enc, __unsafe_unretained id obj, const RgfxMemoryShadow &shadow, bool writes, bool bound)
++{
++    if(!s12::active()) return;
++    __unsafe_unretained RgfxTexture *tex=[obj isKindOfClass:[RgfxTexture class]]?(RgfxTexture *)obj:nil;
++    s12::emit(16,enc->traceCB(),shadow.traceNumber(),shadow.length(),rgfxId(obj),
++              tex?rgfxId([tex buffer]):0,tex.width,tex.height,tex.pixelFormat,
++              tex.bufferOffset,tex.bufferBytesPerRow,writes,bound);
++}
+ void rgfxNoteShadowUse(RgfxEncoder *enc, __unsafe_unretained id obj, bool writes)
+ {
+ 	if (enc == nullptr || obj == nil || !RgfxMemoryShadow::anyLive())
+ 		return;
+-	if (std::shared_ptr<RgfxMemoryShadow> shadow = rgfxShadowOf(obj))
+-		enc->noteShadowUse(shadow, writes);
++	if (std::shared_ptr<RgfxMemoryShadow> shadow = rgfxShadowOf(obj)) {
++        traceShadowBinding(enc,obj,*shadow,writes,false);
++        enc->noteShadowUse(shadow,writes);
++    }
+ }
+ 
+ /// The objects a command buffer keeps from its encode until it completes or goes
+@@ -314,7 +324,8 @@ void rgfxNoteShadowAs(RgfxEncoder *enc, __unsafe_unretained id obj, RgfxNaming h
+ 	if (std::shared_ptr<RgfxMemoryShadow> shadow = rgfxShadowOf(obj)) {
+ 		const bool writes = ![obj isKindOfClass:[RgfxTexture class]] ||
+ 		                    ([(RgfxTexture *)obj usage] & MTLTextureUsageShaderWrite) != 0;
+-		enc->noteShadowUse(shadow, writes);
++        traceShadowBinding(enc,obj,*shadow,writes,true);
++        enc->noteShadowUse(shadow,writes);
+ 	}
+ }
+ 
+diff --git a/guest/bundle/src/RgfxEncoder.hpp b/guest/bundle/src/RgfxEncoder.hpp
+index 6943e27f30f41902f08611e6b3ae8b4f7c93ecde..d077690dfa150e6c69e1a1532ecdc518dfe5ae7c 100644
+--- a/guest/bundle/src/RgfxEncoder.hpp
++++ b/guest/bundle/src/RgfxEncoder.hpp
+@@ -778,7 +778,8 @@ public:
+ 	/// Records that the command buffer uses the copy of app memory `shadow` (a no-copy
+ 	/// buffer's; RgfxMemoryShadow.hpp), which its commit syncs in, and, where `writes`, its
+ 	/// completion writes back. Held until taken.
+-	void noteShadowUse(const std::shared_ptr<RgfxMemoryShadow> &shadow, bool writes)
++	uint64_t traceCB() const {return m_head.cb_obj_id;}
++    void noteShadowUse(const std::shared_ptr<RgfxMemoryShadow> &shadow, bool writes)
+ 	{
+ 		if (!m_shadowUses.empty() && m_shadowUses.back().shadow == shadow) {
+ 			m_shadowUses.back().writes = m_shadowUses.back().writes || writes;
+diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
+index 72bc98236bc2cd742c6c24039f9c09cc672211e7..87d629b544645064ea34d185f1358b260b2d8749 100644
+--- a/guest/bundle/src/RgfxIOSurface.mm
++++ b/guest/bundle/src/RgfxIOSurface.mm
+@@ -2405,8 +2405,10 @@ static bool rgfxUsageMayWrite(id texture)
+ 	Resident &r = m_resident[i];
+ 	rgfxIOSurfaceNoteWrite(enc, r.resource);
+ 	if (enc != nullptr && RgfxMemoryShadow::anyLive()) {
+-		if (std::shared_ptr<RgfxMemoryShadow> shadow = rgfxShadowOf(r.resource))
+-			enc->noteShadowUse(shadow, true);
++		if (std::shared_ptr<RgfxMemoryShadow> shadow = rgfxShadowOf(r.resource)) {
++            s12::emit(17,enc->traceCB(),shadow->traceNumber(),shadow->length());
++            enc->noteShadowUse(shadow, true);
++        }
+ 	}
+ 	r.noted = true;
+ }
+diff --git a/guest/bundle/src/RgfxMemoryShadow.hpp b/guest/bundle/src/RgfxMemoryShadow.hpp
+index 6353d5ad693e8e5f5593d98334bee374ebeab115..63f8b472329fcc3503a28075ac59fe7fe926d05b 100644
+--- a/guest/bundle/src/RgfxMemoryShadow.hpp
++++ b/guest/bundle/src/RgfxMemoryShadow.hpp
+@@ -103,6 +103,7 @@ public:
+ 
+ 	bool ok() const { return !m_writable || m_agreed != nullptr; }
+ 	size_t length() const { return m_length; }
++    uint64_t traceNumber() const {return detailId;}
+ 	bool writable() const { return m_writable; }
+ 
+ 	/// Memory -> block: the bytes the CPU wrote since the last sync; the whole of read-only

@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 02:05:55 +0800
+Subject: [PATCH] Correlate requested IOSurface cache fills with issued
+ transfers and GPU intervals
+
+Upstream-Status: Inappropriate [local instrumentation]
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../src/graphics/decode/surface_cache.rs      | 58 ++++++++++++++++++-
+ guest/bundle/src/RgfxIOSurface.mm             |  4 ++
+ 2 files changed, 61 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+index a70b5a1ddefad5a08777044e241e4f545e393a81..09c0f1e69646f823890c4a5d785522d780697739 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache.rs
+@@ -6027,6 +6027,10 @@ impl<P: Platform> SurfaceCaches<P> {
+         pages: &mut Vec<u64>,
+     ) -> (Option<Count>, RaiseResult<(bool, Option<u64>)>) {
+         let block = u.block_offset;
++        let trace = reims_vgpu_vulkan::s12::on();
++        let at = if trace { reims_vgpu_vulkan::s12::now() } else { 0 };
++        let who = self.asker.as_ref().map_or((0, 0), |a| (a.queue, a.seqno));
++        let mut action = 0;
+         if let Some(planes) = decoded {
+             self.take_decoded(block, u.cpu_gen, planes);
+         }
+@@ -6034,7 +6038,8 @@ impl<P: Platform> SurfaceCaches<P> {
+             return (None, Ok((false, None)));
+         };
+         let older = held.is_none_or(|held| u.cpu_gen > held);
+-        let host_wrote = self.watched.writes(block) > host;
++        let host_now = self.watched.writes(block);
++        let host_wrote = host_now > host;
+         self.settle(block, u);
+         let refill = self.refill(u);
+         if refill == Refill::Kept {
+@@ -6055,8 +6060,10 @@ impl<P: Platform> SurfaceCaches<P> {
+             // The CPU wrote the surface last: its encodes read the pages, and the cache owes its
+             // fill still, for the next use that reads it (the module doc, "Encodes from the
+             // pages").
++            action = 1;
+             pages.push(block);
+         } else if older || host_wrote || refill == Refill::Fill {
++            action = 2;
+             if !older && host_wrote {
+                 self.counts.host_writes += 1;
+             } else if !older {
+@@ -6071,6 +6078,7 @@ impl<P: Platform> SurfaceCaches<P> {
+                 filled = self.fill(device, block, u.cpu_gen).map(|_| ());
+             }
+         } else if self.fills_shapes(u, video, decoded, encoded) || takes_pages {
++            action = 3;
+             self.counts.buffer_refills_named += u64::from(takes_pages);
+             if waits {
+                 self.defer_shapes_fill(device, block);
+@@ -6086,6 +6094,18 @@ impl<P: Platform> SurfaceCaches<P> {
+         let follows = filled
+             .and_then(|()| self.follow(cb, count, decodes))
+             .and_then(|follows| self.home_in(cb, block).map(|()| follows));
++        if trace {
++            let reasons = u64::from(older) | (u64::from(host_wrote) << 1)
++                | (u64::from(refill == Refill::Fill) << 2)
++                | (u64::from(refill == Refill::Kept) << 3)
++                | (u64::from(waits) << 4) | (u64::from(takes_pages) << 5)
++                | (u64::from(follows.is_err()) << 6);
++            let followed = follows.as_ref().ok().and_then(|(_, v)| *v).unwrap_or(0);
++            reims_vgpu_vulkan::s12::event(40, [
++                who.0, who.1, block, u.cpu_gen, held.unwrap_or(u64::MAX),
++                host, host_now, u.flags as u64, reasons, action, followed, at,
++            ]);
++        }
+         (Some(count), follows)
+     }
+ 
+@@ -8431,6 +8451,10 @@ impl<P: Platform> SurfaceCaches<P> {
+         generation: u64,
+     ) -> RaiseResult<Option<u64>> {
+         let asker = self.asker.take();
++        let trace = reims_vgpu_vulkan::s12::on();
++        let trace_start = if trace { reims_vgpu_vulkan::s12::now() } else { 0 };
++        let who = asker.as_ref().map_or((0, 0), |a| (a.queue, a.seqno));
++        let shape_before = self.counts.shapes.filled_bytes;
+         self.touch_shapes(block);
+         // A deferred block's pages, not named yet, hold nothing the cache does not but those it
+         // carried: the CPU has not locked the surface for writing.
+@@ -8539,6 +8563,7 @@ impl<P: Platform> SurfaceCaches<P> {
+         let gpu = at.is_none().then(|| Arc::clone(&self.copy_gpu));
+         // Told as the platform sees the fill done, with no handler thread woken between: the
+         // presents and decodes waiting for it go on then.
++        let first_in_batch = at.is_none();
+         cb.add_completion_seen_handler(
+             ON,
+             Box::new(move |info: CompletedInfo| {
+@@ -8546,6 +8571,12 @@ impl<P: Platform> SurfaceCaches<P> {
+                     CopyGpu::add(&gpu.fills, info.gpu_times_ns);
+                 }
+                 fills.ended(value, &info, Some(lost));
++                if trace {
++                    let (start, end) = info.gpu_times_ns.unwrap_or_default();
++                    reims_vgpu_vulkan::s12::event(43, [
++                        who.0, who.1, block, value, start, end, u64::from(first_in_batch),
++                    ]);
++                }
+             }),
+         )?;
+         let at = at.unwrap_or_else(|| {
+@@ -8589,6 +8620,13 @@ impl<P: Platform> SurfaceCaches<P> {
+         self.owes_none(block);
+         self.counts.fills += 1;
+         self.counts.filled_bytes += length;
++        if trace {
++            reims_vgpu_vulkan::s12::event(41, [
++                who.0, who.1, block, value, generation, length,
++                self.counts.shapes.filled_bytes - shape_before, u64::from(straight),
++                u64::from(first_in_batch), trace_start,
++            ]);
++        }
+         Ok(Some(value))
+     }
+ 
+@@ -8620,6 +8658,10 @@ impl<P: Platform> SurfaceCaches<P> {
+     /// it fails (the module doc, "Refused copies").
+     fn fill_shapes(&mut self, device: &P::Device, block: u64) -> RaiseResult<Option<u64>> {
+         let asker = self.asker.take();
++        let trace = reims_vgpu_vulkan::s12::on();
++        let trace_start = if trace { reims_vgpu_vulkan::s12::now() } else { 0 };
++        let who = asker.as_ref().map_or((0, 0), |a| (a.queue, a.seqno));
++        let shape_before = self.counts.shapes.filled_bytes;
+         self.touch_shapes(block);
+         if self.take_zeros(block) || !self.by_block.contains_key(&block) {
+             return Ok(None);
+@@ -8732,11 +8774,18 @@ impl<P: Platform> SurfaceCaches<P> {
+             whole: false,
+         };
+         let gpu = Arc::clone(&self.copy_gpu);
++        let first_in_batch = true;
+         cb.add_completion_seen_handler(
+             ON,
+             Box::new(move |info: CompletedInfo| {
+                 CopyGpu::add(&gpu.fills, info.gpu_times_ns);
+                 fills.ended(value, &info, Some(lost));
++                if trace {
++                    let (start, end) = info.gpu_times_ns.unwrap_or_default();
++                    reims_vgpu_vulkan::s12::event(43, [
++                        who.0, who.1, block, value, start, end, u64::from(first_in_batch),
++                    ]);
++                }
+             }),
+         )?;
+         let at = self.owed_commits.len();
+@@ -8757,6 +8806,13 @@ impl<P: Platform> SurfaceCaches<P> {
+             copy_refused(Some(block), format_args!("a fill of its shapes"));
+         }
+         self.counts.shapes.fills_made += 1;
++        if trace {
++            reims_vgpu_vulkan::s12::event(42, [
++                who.0, who.1, block, value, u64::MAX, 0,
++                self.counts.shapes.filled_bytes - shape_before, u64::from(straight),
++                u64::from(first_in_batch), trace_start,
++            ]);
++        }
+         Ok(Some(value))
+     }
+ 
+diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
+index c7073d768d5b19783b2890eea105f64fbdec2e9a..464fabaecf4b700ebf9c2a5f5158a5cd04efe375 100644
+--- a/guest/bundle/src/RgfxIOSurface.mm
++++ b/guest/bundle/src/RgfxIOSurface.mm
+@@ -2314,6 +2314,10 @@ std::vector<std::shared_ptr<void>> rgfxIOSurfaceNameUses(
+ 		// record settled: the host fills the cache again (refillAt).
+ 		if (gRefill.load(std::memory_order_relaxed) && s->refillAt(op.cpu_gen))
+ 			op.flags |= RGFX_SURFACE_USE_REFILL;
++		// Pair cache declarations with the host by CB and block, never by size.
++		if (s12::active())
++			s12::emit(18, enc->traceCB(), s->surfaceId, op.block_offset, op.cpu_gen,
++			          s->planeBytes());
+ 		ops.push_back(op);
+ 	};
+ 	for (const auto &w : writes)

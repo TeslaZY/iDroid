@@ -1,0 +1,460 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Sun, 27 Dec 2026 23:06:48 +0800
+Subject: [PATCH] Trace uploaded ranges in the local S12 paired bundle only
+
+Record shared slab source tags in the paired diagnostic guest and host.
+Split scanned pages, changed bytes and elapsed time at copy-in and
+merge-back. This uses test-only protocol bits and a local scratch page.
+Do not deploy either half alone or include it in the daily series.
+
+Upstream-Status: Inappropriate [local instrumentation]
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/reims-vgpu-vulkan/src/lib.rs           |  1 +
+ .../src/rt_platform/buffer.rs                 |  9 +++
+ .../src/rt_platform/copied.rs                 | 61 +++++++++++++++++++
+ crates/reims-vgpu-vulkan/src/s12.rs           | 42 +++++++++++++
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |  6 +-
+ guest/bundle/src/RgfxMemoryShadow.hpp         |  2 +
+ guest/bundle/src/RgfxSerializer.cpp           |  5 +-
+ guest/bundle/src/RgfxUploads.h                |  5 +-
+ guest/bundle/src/RgfxUploads.mm               |  3 +
+ guest/bundle/src/S12Counts.hpp                | 38 ++++++++++++
+ 10 files changed, 167 insertions(+), 5 deletions(-)
+ create mode 100644 crates/reims-vgpu-vulkan/src/s12.rs
+ create mode 100644 guest/bundle/src/S12Counts.hpp
+
+diff --git a/crates/reims-vgpu-vulkan/src/lib.rs b/crates/reims-vgpu-vulkan/src/lib.rs
+index 2785b73338f55970ab6422a286e313e8217168e2..fcee6052ee72a5a89390b8f4b82e8ca9b44efdf5 100644
+--- a/crates/reims-vgpu-vulkan/src/lib.rs
++++ b/crates/reims-vgpu-vulkan/src/lib.rs
+@@ -25,6 +25,7 @@
+ #![recursion_limit = "256"]
+ 
+ pub mod answer;
++pub mod s12;
+ pub mod core;
+ pub mod device_choice;
+ pub mod exit_gate;
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index ce6efdb82bda03e10128da18fc9e7184b0738a86..57622d3cda6799be9449322af17cfdba35a119ef 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -601,6 +601,7 @@ const MANAGED: u64 = 1;
+ 
+ /// `id<MTLBuffer>` on metal2vulkan-runtime: rt's buffer and what the platform answers of it.
+ pub struct RtBuffer {
++    origin: u32,
+     /// rt's buffer: a deferred one's from its first use (the module's docs, "Deferred memory").
+     rt: OnceLock<rt::Buffer>,
+     /// A deferred buffer's make, `None` for any other.
+@@ -887,6 +888,9 @@ impl Drop for RtBuffer {
+     /// records its range's release in its device's history where a table named it and rt made it
+     /// (`super::fault`), then runs a no-copy buffer's deallocator.
+     fn drop(&mut self) {
++        if self.origin!=0 && let (Some(c),Some(rt))=(&self.copied,self.rt.get()) {
++            c.tag(rt.offset(),rt.length(),self.origin,false);
++        }
+         let length = || self.rt.get().map_or(0, |made| made.length());
+         super::handler_times::released("buffer", length);
+         let id = self.named.id();
+@@ -1355,6 +1359,7 @@ fn deferred_as(
+     crate::answer::count_made(DEFERRED);
+     crate::answer::count_made(DEFERRED_UNMADE);
+     Some(RtObj::new(RtBuffer {
++        origin: 0,
+         named: super::fault::Named::default(),
+         rt: OnceLock::new(),
+         deferred: Some(deferred),
+@@ -1491,6 +1496,8 @@ pub(super) fn buffer_of(
+     ),
+     deallocator: Option<Slot>,
+ ) -> RtObj<RtBuffer> {
++    let origin = crate::s12::source();
++    if origin!=0 && let Some(ref c)=copied { c.tag(rt.offset(),rt.length(),origin,true); }
+     let pending = (copied.as_ref())
+         .filter(|_| apart(device, options))
+         .map(|copied| {
+@@ -1501,6 +1508,7 @@ pub(super) fn buffer_of(
+             ))
+         });
+     RtObj::new(RtBuffer {
++        origin,
+         named: super::fault::Named::default(),
+         rt: OnceLock::from(rt),
+         deferred: None,
+@@ -1532,6 +1540,7 @@ pub(super) fn with_export(
+     exported: super::export::Exported,
+ ) -> RtObj<RtBuffer> {
+     RtObj::new(RtBuffer {
++        origin: 0,
+         named: super::fault::Named::default(),
+         rt: OnceLock::from(rt),
+         deferred: None,
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index a06a33cfe845b1d672b85f5d0f74a1153a75e99f..5576b42293cbdc0be68323f2496948a5cc961e56 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -1607,6 +1607,7 @@ fn sync_in_part(copies: &[CopyUse], commit: bool, part_synced: Option<&PartSynce
+             u.copied
+                 .copy_in_use(u.reads.chunks(&u.writes, u.copied.len), writes)
+         };
++        if crate::s12::on(){crate::s12::add(16,copied_in.0);crate::s12::add(17,copied_in.1);}
+         tally.note(&u.copied, copied_in, (&clock, at));
+     }
+     tally.count(commit);
+@@ -1841,6 +1842,7 @@ fn merge_back(copies: &[CopyUse], reset: bool) {
+             Kind::Drops => continue,
+             Kind::Unchanging { .. } => (u.copied.copy_whole(), u.copied.len.to_u64()),
+         };
++        if crate::s12::on(){crate::s12::add(18,bytes.0);crate::s12::add(19,bytes.1);}
+         tally.note(&u.copied, bytes, (&clock, at));
+     }
+     tally.count(false);
+@@ -1971,6 +1973,7 @@ use base::Base;
+ 
+ /// A copy of pages and its base (the module's docs).
+ pub struct Copied {
++    tags: Mutex<Vec<(usize,usize,u32)>>,
+     /// The pages' first byte.
+     home: NonNull<u8>,
+     /// The copy's first byte.
+@@ -2033,6 +2036,26 @@ impl Drop for Copied {
+ }
+ 
+ impl Copied {
++    pub(super) fn tag(&self, off:u64, len:u64, kind:u32, born:bool){
++        let item=(off as usize,off.saturating_add(len) as usize,kind);
++        let mut tags=self.tags.lock();
++        if born {
++            tags.push(item);
++            crate::s12::add(10+kind as usize,1);
++        } else if let Some(i)=tags.iter().position(|t|*t==item){
++            tags.swap_remove(i);
++        }
++    }
++    fn classify(&self,at:usize)->usize{
++        let tags=self.tags.lock();
++        for &(lo,hi,kind) in tags.iter(){
++            if lo<at+CHUNK && hi>at{
++                return if lo<=at && at+CHUNK<=hi {kind as usize} else {3}
++            }
++        }
++        0
++    }
++
+     /// The block of rt's that holds the copy; `None` in the tests, whose memory is their own.
+     pub(super) fn block(&self) -> Option<&rt::Block> {
+         self.block.as_ref()
+@@ -2076,6 +2099,7 @@ impl Copied {
+             copy.as_ptr().add(len).write_bytes(0, cap - len);
+         }
+         Some(Copied {
++            tags: Mutex::new(Vec::new()),
+             home,
+             copy,
+             base: Mutex::new(base),
+@@ -2115,9 +2139,21 @@ impl Copied {
+         let mut now = [0_u64; WORDS];
+         let (mut written, mut scanned, mut made) = (0_u64, 0_u64, 0_usize);
+         let mut runs = Runs::default();
++        let measure=crate::s12::on();
++        let mut counts=[[0u64;3];4];
+         for chunk in chunks.flatten() {
+             scanned += CHUNK.to_u64();
+             let at = chunk * CHUNK;
++            let slot=if measure {self.classify(at)} else {0};
++            let started=measure.then(std::time::Instant::now);
++            let entry=written;
++            let mut account=|n:u64|{
++                if let Some(t)=started{
++                    counts[slot][2]+=t.elapsed().as_nanos() as u64;
++                    counts[slot][0]+=CHUNK as u64;
++                    counts[slot][1]+=n-entry;
++                }
++            };
+             // An unchanged chunk still needs its first writable snapshot (or a CPU-cached baseline
+             // when `self.shadow_reads` is set because `self.copy` is uncached/WC). Give it
+             // exactly the bytes this compare reads, even if the guest writes again.
+@@ -2135,6 +2171,7 @@ impl Copied {
+             // SAFETY: both ranges hold CHUNK readable bytes. The baseline lock spans the
+             // comparison and a first writable use always takes its snapshot below.
+             if !give && unsafe { chunk_matches(home, baseline) } {
++                account(written);
+                 continue;
+             }
+             // Re-read changed chunks and retain the exact snapshot used for first writes.
+@@ -2184,6 +2221,12 @@ impl Copied {
+             if written != before {
+                 runs.add(chunk);
+             }
++            account(written);
++        }
++        if measure {
++            for (i,row) in counts.iter().enumerate(){
++                for (j,n) in row.iter().enumerate(){crate::s12::add(32+4*i+j,*n);}
++            }
+         }
+         if made > 0 && self.block.is_some() {
+             gauge_rose(&BASE_BYTES, BASE_MOST_KIB_CODE, (made * CHUNK).to_u64());
+@@ -2262,12 +2305,24 @@ impl Copied {
+         let mut base = self.base.lock();
+         let mut written = 0;
+         let mut scanned = 0;
++        let measure=crate::s12::on();
++        let mut counts=[[0u64;3];4];
+         for chunk in chunks.flatten() {
+             let Some(was) = base.of(chunk) else {
+                 continue;
+             };
+             scanned += CHUNK.to_u64();
+             let at = chunk * CHUNK;
++            let slot=if measure {self.classify(at)} else {0};
++            let started=measure.then(std::time::Instant::now);
++            let entry=written;
++            let mut account=|n:u64|{
++                if let Some(t)=started{
++                    counts[slot][2]+=t.elapsed().as_nanos() as u64;
++                    counts[slot][0]+=CHUNK as u64;
++                    counts[slot][1]+=n-entry;
++                }
++            };
+             // Fast path: scan `copy` against `was` in 4-word (32-byte) branchless blocks so
+             // unchanged chunks skip `home` entirely with zero 4 KiB stack copies.
+             // SAFETY: `at` lies in `self.copy`, 8-byte aligned and readable (`new`'s contract).
+@@ -2298,6 +2353,12 @@ impl Copied {
+                     }
+                 }
+             }
++            account(written);
++        }
++        if measure {
++            for (i,row) in counts.iter().enumerate(){
++                for (j,n) in row.iter().enumerate(){crate::s12::add(48+4*i+j,*n);}
++            }
+         }
+         (written, scanned)
+     }
+diff --git a/crates/reims-vgpu-vulkan/src/s12.rs b/crates/reims-vgpu-vulkan/src/s12.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1ddc33136b315a1e02e263d65c9ee6f13d5c2d2
+--- /dev/null
++++ b/crates/reims-vgpu-vulkan/src/s12.rs
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Local paired-bundle instrumentation. No GPU-facing flags or change to buffer lifetime.
++use std::sync::{OnceLock,atomic::{AtomicU64,Ordering}};
++thread_local! { static SOURCE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
++pub struct Scope(u32);
++impl Scope {
++    pub fn take(options:&mut u32)->Self {
++        let id = (*options >> 29) & 3;
++        *options &= !0x60000000;
++        if id>0 {add(6+id as usize,1);}
++        Self(SOURCE.with(|s| s.replace(id)))
++    }
++}
++impl Drop for Scope {
++    fn drop(&mut self){SOURCE.with(|s| s.set(self.0));}
++}
++pub fn source()->u32 { SOURCE.with(|s|s.get()) }
++fn page()->usize {
++    static M:OnceLock<usize> = OnceLock::new();
++    *M.get_or_init(|| {
++        use std::os::fd::AsRawFd;
++        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
++        let Ok(f)=std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOFOLLOW)
++            .open("/data/user/0/local.xring.o3.idroid/files/mac/root/private/var/tmp/idroid-s12-upload.bin") else {return 0};
++        if !f.metadata().is_ok_and(|m|m.is_file()&&m.len()==16384&&m.permissions().mode()&0o077==0){return 0}
++        // SAFETY: fixed size, app-private file stays mapped until host exit.
++        let p=unsafe{libc::mmap(std::ptr::null_mut(),16384,libc::PROT_READ|libc::PROT_WRITE,libc::MAP_SHARED,f.as_raw_fd(),0)};
++        if p==libc::MAP_FAILED {0} else {p as usize}
++    })
++}
++pub fn on()->bool{
++    let p=page();
++    // SAFETY: the first aligned word is the capture switch.
++    p!=0 && unsafe{(&*(p as *const AtomicU64)).load(Ordering::Relaxed)}==1
++}
++pub fn add(i:usize,n:u64){
++    let p=page();
++    if p!=0 && i<2048 && n!=0 {
++        // SAFETY: bounds checked; counters use disjoint, aligned atomic words.
++        unsafe{(&*(p as *const AtomicU64).add(i)).fetch_add(n,Ordering::Relaxed);}
++    }
++}
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 8aad94ac3794b47085768d4b15ca057cb24a1da6..f2c63a7c98290e49740ff7bd774951c5d22c0016 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -5904,9 +5904,10 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 }
+             }
+             RGFX_CMD_BUFFER_OVER_HOST_MEMORY => {
+-                let Some(m) = read::<RgfxBufferOverHostMemory>(message) else {
++                let Some(mut m) = read::<RgfxBufferOverHostMemory>(message) else {
+                     return Ok(Err(DecodeError::Malformed));
+                 };
++                let _origin = reims_vgpu_vulkan::s12::Scope::take(&mut m.options);
+                 // A Shared buffer placed over the guest's own memory in the
+                 // device's region, `length` bytes at `region_offset`: the same
+                 // zero-copy import the scanout uses, so a blit reads and writes the
+@@ -6204,9 +6205,10 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 }
+             }
+             RGFX_CMD_BUFFER_AT_OFFSET => {
+-                let Some(m) = read::<RgfxBufferAtOffset>(message) else {
++                let Some(mut m) = read::<RgfxBufferAtOffset>(message) else {
+                     return Ok(Err(DecodeError::Malformed));
+                 };
++                let _origin = reims_vgpu_vulkan::s12::Scope::take(&mut m.options);
+                 // A buffer at an offset in an existing heap; a heap the host does
+                 // not hold is a guest protocol error.
+                 let made = {
+diff --git a/guest/bundle/src/RgfxMemoryShadow.hpp b/guest/bundle/src/RgfxMemoryShadow.hpp
+index ba8f279ca128e5765832f43b97607bc8d1e2aea1..b93150c869ff3625883dedf44a4237ee9c65bbb2 100644
+--- a/guest/bundle/src/RgfxMemoryShadow.hpp
++++ b/guest/bundle/src/RgfxMemoryShadow.hpp
+@@ -50,6 +50,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include "S12Counts.hpp"
+ #include <cstring>
+ #include <memory>
+ #include <mutex>
+@@ -169,6 +170,7 @@ private:
+ 	/// only those, so the bytes the other side moved stay as they are.
+ 	static void merge(const uint8_t *from, uint8_t *to, uint8_t *agreed, size_t length)
+ 	{
++		s12::count(4,length); s12::count(5,1);
+ 		constexpr size_t kChunk = 4096;
+ 		for (size_t base = 0; base < length; base += kChunk) {
+ 			const size_t n = std::min(kChunk, length - base);
+diff --git a/guest/bundle/src/RgfxSerializer.cpp b/guest/bundle/src/RgfxSerializer.cpp
+index ba7659e447323489b6b49f49c157bdb323d3e482..12ffe02b68c00c724d3f498b44f66d134b9e238b 100644
+--- a/guest/bundle/src/RgfxSerializer.cpp
++++ b/guest/bundle/src/RgfxSerializer.cpp
+@@ -3,6 +3,7 @@
+  * the control ring (RgfxSerializer.hpp).
+  */
+ 
++#include "S12Counts.hpp"
+ #include "RgfxSerializer.hpp"
+ #include "RgfxCaps.hpp"
+ #include "RgfxLog.hpp"
+@@ -503,7 +504,7 @@ RgfxCreated RgfxSerializer::createBufferOverHostMemory(uint64_t length, uint32_t
+ 	msg.gpu_address = out.gpu_address;
+ 	msg.region_offset = region_offset;
+ 	msg.length = length;
+-	msg.options = RgfxHostResourceOptions(options);
++	msg.options = RgfxHostResourceOptions(options) | s12::tag();
+ 	out.posted =
+ 	    m_control.tryPost(RGFX_CMD_BUFFER_OVER_HOST_MEMORY, &msg, sizeof(msg), &out.seqno);
+ 	return out;
+@@ -712,7 +713,7 @@ RgfxCreated RgfxSerializer::createBufferAtOffset(RgfxObjId heap, uint64_t offset
+ 	msg.heap_obj_id = heap;
+ 	msg.offset = offset;
+ 	msg.length = length;
+-	msg.options = RgfxHostResourceOptions(options);
++	msg.options = RgfxHostResourceOptions(options) | s12::tag();
+ 	out.posted = postUnwaited(RGFX_CMD_BUFFER_AT_OFFSET, &msg, sizeof(msg), &out.seqno);
+ 	return out;
+ }
+diff --git a/guest/bundle/src/RgfxUploads.h b/guest/bundle/src/RgfxUploads.h
+index b5e54a848b91bd25209dba4b3655c9a0824c5862..eaf0cf732c9f8e437312859ca5d4a892542fc7c1 100644
+--- a/guest/bundle/src/RgfxUploads.h
++++ b/guest/bundle/src/RgfxUploads.h
+@@ -59,6 +59,7 @@
+ 
+ #import <Metal/Metal.h>
+ 
++#include "S12Counts.hpp"
+ #include <atomic>
+ #include <cstdint>
+ #include <cstring>
+@@ -204,8 +205,10 @@ public:
+ 		                         length <= cursor.size - at &&
+ 		                         cursor.generation == m_generation.load(std::memory_order_relaxed),
+ 		                     1)) {
+-			if (length > 0 && bytes != nullptr)
++			if (length > 0 && bytes != nullptr) {
+ 				std::memcpy(cursor.bytes + at, bytes, static_cast<size_t>(length));
++				s12::count(1,length); s12::count(2,1);
++			}
+ 			cursor.at = at + length;
+ 			*buffer = cursor.buffer;
+ 			*offset = at;
+diff --git a/guest/bundle/src/RgfxUploads.mm b/guest/bundle/src/RgfxUploads.mm
+index 73a3b6e7f60a4f77bf6481895fb5e0e23caf0d56..1c4e4b8a5311e3fdef9e39e6afc303750e9d18a2 100644
+--- a/guest/bundle/src/RgfxUploads.mm
++++ b/guest/bundle/src/RgfxUploads.mm
+@@ -47,6 +47,7 @@ uint64_t alignUp(uint64_t v, uint64_t a)
+ 	if (m_serializer == nullptr) {
+ 		return false;
+ 	}
++	s12::Tag scope;
+ 	uint64_t bytes = alignUp(size > RgfxUploadArena::kUploadChunkSize
+ 	                             ? size
+ 	                             : RgfxUploadArena::kUploadChunkSize,
+@@ -280,6 +281,7 @@ uint64_t alignUp(uint64_t v, uint64_t a)
+ 	os_unfair_lock_unlock(&m_lock);
+ 	if (length > 0 && bytes != nullptr) {
+ 		std::memcpy(cursor.bytes + at, bytes, static_cast<size_t>(length));
++			s12::count(1,length); s12::count(2,1);
+ 	}
+ 	cursor.at = at + length;
+ 	*buffer = cursor.buffer;
+@@ -316,6 +318,7 @@ uint64_t alignUp(uint64_t v, uint64_t a)
+ 
+ void RgfxUploadArena::tellWritten(std::vector<RgfxUploadWritten> *stream)
+ {
++	s12::count(3,1);
+ 	if (m_pool == nullptr || !m_pool->managed())
+ 		return;
+ 	// Each chunk's extent is noted as its runs end (release, refill): its encoders have ended.
+diff --git a/guest/bundle/src/S12Counts.hpp b/guest/bundle/src/S12Counts.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..cecf2af36458dd5e5a7b1b7a9f8660ae330a6c02
+--- /dev/null
++++ b/guest/bundle/src/S12Counts.hpp
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++#pragma once
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++namespace s12 {
++inline uint64_t *page() {
++  static uint64_t *const p=[]()->uint64_t* {
++    const char *name=getprogname();
++    if (!name || strcmp(name, "WindowServer")) return nullptr;
++    const int fd=open("/private/var/tmp/idroid-s12-upload.bin",O_RDWR|O_NOFOLLOW|O_CLOEXEC);
++    if(fd<0) return nullptr;
++    struct stat s{};
++    void *ptr = (!fstat(fd,&s) && S_ISREG(s.st_mode) && s.st_size == 16384 && !(s.st_mode & 0077))
++        ? mmap(nullptr,16384,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0) : MAP_FAILED;
++    close(fd);
++    return ptr==MAP_FAILED?nullptr:static_cast<uint64_t*>(ptr);
++  }();
++  return p;
++}
++inline void count(unsigned slot, uint64_t n) {
++  auto *p=page();
++  if (p && __atomic_load_n(p,__ATOMIC_RELAXED)==1)
++    __atomic_fetch_add(p+slot,n,__ATOMIC_RELAXED);
++}
++inline thread_local unsigned nesting=0;
++struct Tag {
++  Tag(){ ++nesting; }
++  ~Tag(){ --nesting; }
++};
++inline uint32_t tag() {
++  return nesting ? (page() ? 0x40000000u : 0x20000000u) : 0u;
++}
++}

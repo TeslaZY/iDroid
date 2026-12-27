@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 02:16:04 +0800
+Subject: [PATCH] Exercise a shared A8 backing through strided views and wider
+ buffer uses
+
+Upstream-Status: Inappropriate [local regression fixture]
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../src/rt_platform/copied.rs                 | 55 +++++++++++++++++++
+ 1 file changed, 55 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 02b40106cc0ddfdbbede3e00b51d84142aab5f2c..ed6265f08c0fda584a5b78d4928757abfa7a247c 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -2698,6 +2698,61 @@ mod tests {
+     }
+ 
+ 
++    /// Historical row-pitch times height only. Addresses and writes are synthetic.
++    /// A buffer slot and an expired texture parent have different scope on a slab.
++    #[test]
++    fn s12_shared_a8_block_and_slot_have_different_bounds() {
++        let sizes: [usize; 48] = [
++            768, 1408, 1536, 1536, 1536, 1536, 1536, 1536, 1664, 1664,
++            1664, 1792, 1920, 1920, 1920, 1920, 1920, 1920, 1920, 2048,
++            2048, 2176, 2176, 2176, 2176, 2176, 2304, 2304, 2432, 2432,
++            2432, 2432, 2432, 2432, 2432, 2432, 2432, 2432, 2432, 2432,
++            2688, 2688, 2688, 3840, 3840, 3840, 4352, 4608,
++        ];
++        assert_eq!(sizes.iter().sum::<usize>(), 108_928);
++        const LEN: usize = 2 * 1024 * 1024;
++        const LOGICAL: usize = 256 * 1024;
++        let mut pages = chunks(LEN / CHUNK);
++        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).unwrap();
++        // SAFETY: pages outlive every use of the copy.
++        let copy = Arc::new(unsafe { copy_of(home, LEN, Kind::Merges) }.unwrap());
++        let measure = |used: Used| {
++            let uses = used.take();
++            assert_eq!(uses.len(), 1, "one physical copy");
++            copy.copy_in_use(uses[0].reads.chunks(&uses[0].writes, LEN), None)
++        };
++        let bind = |pitch: usize, parent: bool| {
++            let used = Used::default();
++            let mut pos = 0;
++            for n in sizes {
++                let bytes = (pos as u64)..((pos+n) as u64);
++                let over = parent.then_some((0, LOGICAL as u64, &bytes));
++                used.add_span(&copy, false, texture_span(over, false));
++                pos += (n + pitch - 1) / pitch * pitch;
++            }
++            assert!(pos <= LOGICAL);
++            used
++        };
++        // The tiny changes are in the view, outside it but in its parent, and
++        // outside both, respectively. No writes in flight.
++        // SAFETY: the offsets are distinct bytes within the allocated pages.
++        unsafe {
++            for offset in [31, LOGICAL-1, LEN-1] {
++                home.as_ptr().add(offset).write(7);
++            }
++        }
++        assert_eq!(measure(bind(64, true)), (1, 27*CHUNK as u64));
++        assert_eq!(measure(bind(CHUNK, true)), (0, 50*CHUNK as u64));
++        let slot = bind(64, true);
++        slot.add_span(&copy, false, Some((0, 0..LOGICAL as u64)));
++        assert_eq!(measure(slot), (1, LOGICAL as u64));
++        assert_eq!(measure(bind(64, false)), (1, LEN as u64));
++        let used = bind(64, true);
++        used.add(Some(&copy), false);
++        assert_eq!(measure(used), (0, LEN as u64));
++        assert_eq!(bytes(copy.copy, LEN), bytes(home, LEN));
++    }
++
+     // S12: measure the actual comparison counter, not just the size of a range list.
+     #[test]
+     fn s12_ranges_stop_at_chunk_and_copy_boundaries() {

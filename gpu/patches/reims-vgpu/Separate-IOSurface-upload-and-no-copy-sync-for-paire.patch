@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 00:08:40 +0800
+Subject: [PATCH] Separate IOSurface upload and no-copy sync for paired commit
+ samples
+
+Upstream-Status: Inappropriate [local instrumentation]
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ guest/bundle/src/RgfxCommandObjects.mm | 30 +++++++++++++++++++++++---
+ guest/bundle/src/RgfxIOSurface.mm      | 14 ++++++++++--
+ 2 files changed, 39 insertions(+), 5 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 7aa7d7929e1c144362cbf10ea9155cd0fb475999..e6e592bdcf0d4876e5547e762d53769835c9cd9c 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -349,6 +349,21 @@ void rgfxNoteShadowAs(RgfxEncoder *enc, __unsafe_unretained id obj, RgfxNaming h
+ 	}
+ 	__unsafe_unretained RgfxResource *r = (RgfxResource *)obj;
+ 	const bool surface = r->_rgfxSurfaceRoot != nil;
++	// Record large declared inputs even when neither copy path is live. Keep the
++	// trace bounded on small repeated glyphs. Never request a CPU mapping.
++	if (how == kRgfxBinds && enc != nullptr && s12::active() &&
++	    [obj isKindOfClass:[RgfxTexture class]]) {
++		__unsafe_unretained RgfxTexture *t = (RgfxTexture *)obj;
++		const uint64_t w = t.width;
++		const uint64_t h = t.height;
++		if (w * h >= 1024u * 1024u) {
++			__unsafe_unretained RgfxTexture *root = r->_rgfxSurfaceRoot;
++			IOSurfaceRef io = root ? root.iosurface : nullptr;
++			s12::emit(9, enc->traceCB(), r->_objId, w, h, t.pixelFormat,
++			          rgfxId(t.buffer), rgfxId(root), io ? IOSurfaceGetID(io) : 0,
++			          t.bufferOffset, t.bufferBytesPerRow);
++		}
++	}
+ 	const bool shadows = RgfxMemoryShadow::anyLive();
+ 	if (how != kRgfxNamed) {
+ 		if (overSurface != nullptr)
+@@ -2670,17 +2685,26 @@ - (void)commit
+ #if RgfxMakesResidencySets
+ 	// The IOSurfaces its residency sets and its queue's hold are among those it uses, with the
+ 	// sets' members as their last commits left them.
+-	[self rgfxNoteResidentSurfaces];
++	{
++		s12::Span trace(14, [self rgfxObjId]);
++		[self rgfxNoteResidentSurfaces];
++	}
+ #endif
+ 	// The IOSurface copies the CPU changed since they last synced take the surfaces'
+ 	// pages before the GPU reads them; the copies this buffer writes go back at its
+ 	// completion.
+-	rgfxIOSurfaceSyncBeforeCommit(_encoder);
++	{
++		s12::Span trace(10, [self rgfxObjId]);
++		rgfxIOSurfaceSyncBeforeCommit(_encoder);
++	}
+ 	_surfaceWrites = _encoder->takeSurfaceWrites();
+ 	// The cached surfaces it uses are named before its first encoder, each with the CPU's
+ 	// generation of it as of this commit, so the host fills each one's device cache first where
+ 	// the CPU wrote it since. The buffers of other queues it runs after are named at its post.
+-	_surfaceUses = rgfxIOSurfaceNameUses(_encoder, _surfaceWrites);
++	{
++		s12::Span trace(11, [self rgfxObjId]);
++		_surfaceUses = rgfxIOSurfaceNameUses(_encoder, _surfaceWrites);
++	}
+ 	// The surfaces it writes are named to the kext once it is posted, and retired at its
+ 	// completion, which may come before the naming: the kext then keeps nothing of them.
+ 	RgfxRegion *writesRegion = rgfxIOSurfaceWritesRegion(_surfaceWrites);
+diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
+index 87d629b544645064ea34d185f1358b260b2d8749..c7073d768d5b19783b2890eea105f64fbdec2e9a 100644
+--- a/guest/bundle/src/RgfxIOSurface.mm
++++ b/guest/bundle/src/RgfxIOSurface.mm
+@@ -1073,6 +1073,7 @@ bool upload(bool always)
+ 		ViewLock g(lock);
+ 		const Change why = always ? Change::Seed : change();
+ 		const bool copies = why != Change::None;
++		const auto measure = s12::owner && s12::active() ? s12::now() : 0;
+ 		// A CPU that holds the surface locked for writing as the copy is made may not have
+ 		// written all of it yet: the copy is synced again at its unlock (changed). One that
+ 		// locks it later moves the seed past `s`.
+@@ -1084,6 +1085,9 @@ bool upload(bool always)
+ 				copyRows(p, copy() + p.offset, p.pitch, src, p.shape.rowBytes);
+ 			}
+ 		}
++		if (measure)
++			s12::emit(13, s12::owner, measure, surfaceId, copies ? planeBytes() : 0,
++			          static_cast<unsigned>(why));
+ 		IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, &s);
+ 		if (copies) {
+ 			setSynced(s, write);
+@@ -2094,8 +2098,14 @@ - (void)replaceRegion:(MTLRegion)region
+ 
+ void rgfxIOSurfaceSyncBeforeCommit(RgfxEncoder *enc)
+ {
+-	for (const std::shared_ptr<void> &p : enc->takeSurfaceSyncs())
+-		static_cast<RgfxSurfaceShadow *>(p.get())->uploadIfChanged();
++	for (const std::shared_ptr<void> &p : enc->takeSurfaceSyncs()) {
++		auto *view = static_cast<RgfxSurfaceShadow *>(p.get());
++		const auto begin = s12::active() ? s12::now() : 0;
++		view->uploadIfChanged();
++		if (begin)
++			s12::emit(12, enc->traceCB(), begin, view->surfaceId, view->planeBytes(),
++			          view->shared, view->inPlace, view->cached);
++	}
+ }
+ 
+ RgfxAskUncachedScope::RgfxAskUncachedScope()

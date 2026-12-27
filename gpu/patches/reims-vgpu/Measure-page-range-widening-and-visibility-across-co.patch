@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Sun, 27 Dec 2026 23:09:15 +0800
+Subject: [PATCH] Measure page-range widening and visibility across commits
+
+Reproduce the scan boundary, deduplication, and read-only part reuse
+with the existing counters. Verify a wait and a fresh commit each
+expose new CPU bytes before permitting any narrowing.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../src/rt_platform/copied.rs                 | 64 +++++++++++++++++++
+ 1 file changed, 64 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 5576b42293cbdc0be68323f2496948a5cc961e56..98027cbcc15881373a4ce3230d1f51cff5f5ce80 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -2610,6 +2610,70 @@ unsafe fn store(to: *mut u8, new: u64, was: u64, other: Option<u64>) -> u64 {
+ mod tests {
+     use super::*;
+ 
++    // S12: measure the actual comparison counter, not just the size of a range list.
++    #[test]
++    fn s12_ranges_stop_at_chunk_and_copy_boundaries() {
++        let n = 256;
++        let mut pages = chunks(n);
++        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).unwrap();
++        // SAFETY: pages outlive every command and the copy below.
++        let c = Arc::new(unsafe { copy_of(home, n * CHUNK, Kind::Merges) }.unwrap());
++        let compared = || counted(BYTES_CODES[kind_at(Kind::Merges)]);
++        let measure = |used: &Used, expected: usize| {
++            let before = compared();
++            copy_in(&used.take());
++            assert_eq!(compared() - before, (expected * CHUNK) as u64);
++        };
++        let used = Used::default();
++        let stride = 2 * CHUNK as u64;
++        for _ in 0..120 {
++            used.add_ranges(&c, false, 0, std::iter::once(0..64));
++        }
++        measure(&used, 1);
++        for nr in [64, 65] {
++            for i in 0..nr {
++                used.add_ranges(&c, false, 0, std::iter::once(i*stride..i*stride+64));
++            }
++            measure(&used, if nr == 64 { 64 } else { n });
++        }
++        // A single 64 KiB slot. One subsequent unknown-span use broadens the union.
++        used.add_ranges(&c, false, 0, std::iter::once(0..65536));
++        measure(&used, 16);
++        used.add_ranges(&c, false, 0, std::iter::once(0..65536));
++        used.add(Some(&c), false);
++        measure(&used, n);
++    }
++
++    #[test]
++    fn s12_parts_and_new_commands_have_different_visibility() {
++        let mut pages = chunks(16);
++        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).unwrap();
++        // SAFETY: the test owns the pages until the end of the test.
++        let c = Arc::new(unsafe { copy_of(home, 16 * CHUNK, Kind::Merges) }.unwrap());
++        let used = Used::default();
++        used.add_ranges(&c, false, 0, std::iter::once(0..65536));
++        let reads = used.take();
++        let measure = |synced: &PartSynced, expected: u64| {
++            let counter = || counted(BYTES_CODES[kind_at(Kind::Merges)]);
++            let before = counter();
++            copy_in_part(&reads, synced, true);
++            assert_eq!(counter() - before, expected);
++        };
++        let parts = PartSynced::default();
++        measure(&parts, 65536);
++        measure(&parts, 0);
++        parts.clear();
++        // SAFETY: simulate CPU publication before the event wait returns.
++        unsafe { home.as_ptr().add(1).write(17) };
++        measure(&parts, 65536);
++        assert_eq!(bytes(c.copy, 2)[1],17);
++        // SAFETY: independent submission, same allocation, new contents.
++        unsafe { home.as_ptr().add(1).write(23) };
++        measure(&PartSynced::default(), 65536);
++        assert_eq!(bytes(c.copy, 2)[1],23);
++    }
++
++
+     /// `n` chunks of the process's own memory, 8-aligned.
+     fn chunks(n: usize) -> Box<[u64]> {
+         vec![0_u64; n * WORDS].into_boxed_slice()

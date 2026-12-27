@@ -56,3 +56,14 @@ guest-reclaim-idle-queue-buffers-on-region-exhaustio.patch
 Android-present-directly-via-AHardwareBuffer-and-SYN.patch
 pool-support-mapping-Shared-pool-pieces-via-exported.patch
 Order-reads-of-private-IOSurface-copies-after-write-.patch
+Trace-uploaded-ranges-in-the-local-S12-paired-bundle.patch
+Measure-page-range-widening-and-visibility-across-co.patch
+Profile-the-effect-of-changed-byte-distribution-in-c.patch
+Trace-changed-spans-binding-expansion-and-completion.patch
+Record-which-no-copy-buffer-shadows-are-used-through.patch
+Separate-IOSurface-upload-and-no-copy-sync-for-paire.patch
+Correlate-requested-IOSurface-cache-fills-with-issue.patch
+Exercise-a-shared-A8-backing-through-strided-views-a.patch
+Distinguish-texture-views-from-new-cache-generations.patch
+Test-Vulkan-surface-visibility-across-CPU-writes-and.patch
+Keep-render-bounds-when-no-draw-consumes-a-scissor-a.patch
