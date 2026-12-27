@@ -3,6 +3,7 @@
 // Host test of the Apple Credential Manager stand-in: SEPControl, verify policy, and a Mac's
 // password check.
 //   scripts/test-host.sh
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -10,6 +11,7 @@
 
 #include "../../kernel/acm.h"
 #include "../../kernel/acm_password.h"
+#include "admin_record.h"
 
 static int failures;
 
@@ -95,31 +97,7 @@ std::vector<uint8_t> acl_request(uint8_t cmd, const std::vector<uint8_t>& constr
 
 // ---- A Mac's password check (kernel/acm_password.h) ----
 
-std::vector<uint8_t> unhex(const char* hex) {
-  std::vector<uint8_t> v(strlen(hex) / 2);
-  for (size_t i = 0; i < v.size(); ++i) {
-    auto digit = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
-    v[i] = static_cast<uint8_t>(digit(hex[2 * i]) << 4 | digit(hex[2 * i + 1]));
-  }
-  return v;
-}
-
 const uint8_t* text(const char* s) { return reinterpret_cast<const uint8_t*>(s); }
-
-// A user whose password is "correct horse" (1000 iterations) and a group of root and user,
-// made with Python's hashlib and plistlib.
-constexpr char kRecord[] =
-    "62706c6973743030d2010203055e536861646f774861736844617461546e616d65a1044f11011362706c6973743030d1"
-    "01025f101453414c5445442d5348413531322d50424b444632d303040506070857656e74726f70795a69746572617469"
-    "6f6e735473616c744f10807b34d72b3aedbb7b91554546e40b31f86213a18bd9b3a03ca7d553f77879ad34b783837461"
-    "d823d5e1e1a127c26a425b67ef3206dad971458f257476ee35b10e225eb342bd492b1716ab5b625efe1f61e3caa1387f"
-    "e38e4ff5a7eb75ee21107ad0159b07eb60d7e72958fd16e242ecbd1fc1ef4993c6e4d106ea948b42c92eeb1103e84f10"
-    "20000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f080b2229313c41c4c7000000000000"
-    "01010000000000000009000000000000000000000000000000eaa10654757365720008000d001c00210023013a013c00"
-    "00000000000201000000000000000700000000000000000000000000000141";
-constexpr char kGroup[] =
-    "62706c6973743030d201020305546e616d65557573657273a1045561646d696ea2060754726f6f745475736572080d12"
-    "181a202328000000000000010100000000000000080000000000000000000000000000002d";
 
 void password_primitives() {
   using namespace idroid::aks::crypto;
@@ -172,15 +150,27 @@ void password_records() {
   // A list cut short or with any byte changed is read within its bounds (run with ASan).
   size_t matched = 0;
   for (size_t n = 0; n < record.size(); ++n) matched += record_matches({record.begin(), record.begin() + n}, "x");
+  // Not the iteration count's bytes (an integer, 0x11, of 1000): they only make it slow.
+  const uint8_t count[] = {0x11, 0x03, 0xe8};
+  const size_t iterations = std::search(record.begin(), record.end(), count, count + 3) - record.begin();
+  check(iterations < record.size(), "the record's iteration count");
   for (size_t n = 0; n < record.size(); ++n) {
+    if (n > iterations && n < iterations + sizeof count) continue;
     auto bad = record;
     bad[n] ^= 0xff;
-    // Not the iteration count's bytes: they only make it slow.
-    Bplist list;
-    Bplist::Object top;
-    if (list.open(bad.data(), bad.size(), top)) matched += group_users(bad).size();
+    matched += record_matches(bad, "x");
   }
   check(matched == 0, "damaged records match nothing");
+  const auto group = unhex(kGroup);
+  size_t most = 0, changed = 0;
+  for (size_t n = 0; n < group.size(); ++n) {
+    auto bad = group;
+    bad[n] ^= 0xff;
+    const auto users = group_users(bad);
+    most = std::max(most, users.size());
+    changed += users != group_users(group);
+  }
+  check(changed && most == 2, "a damaged group names no more users than it lists");
 }
 
 // What coreauthd sends for one sheet: the answers, with "correct horse" the password taken.
@@ -250,6 +240,10 @@ void password_sheet() {
   s.send(0x06, {});
   check(!s.satisfied(), "and removing the credentials");
   check(s.send(0x28, {7, 0, 0, 0, 0xff, 0xff, 0xff, 0xff}) == Answer::kNotMine, "a length past the request is refused");
+  s.give("correct horse");
+  s.contexts.clear();
+  check(!s.satisfied() && s.contexts.size() == 0, "and forgetting them all");
+  s.contexts.add(s.id.data(), seed.data());
   s.give("correct horse");
   s.send(0x02, {});
   check(!s.satisfied() && s.contexts.size() == 0, "a deleted context is gone");

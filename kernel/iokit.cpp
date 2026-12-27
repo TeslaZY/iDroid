@@ -53,6 +53,7 @@
 #include "lock.h"
 #include "log.h"
 #include "object_list.h"
+#include "open_guard.h"
 #include "path.h"
 #include "proc.h"
 #include "scaler.h"
@@ -746,12 +747,20 @@ std::vector<uint8_t> read_guest_file(const std::string& guest) {
   std::vector<uint8_t> data;
   char host[path::kMax];
   if (path::resolve(guest.c_str(), true, host)) return data;
-  const int fd = ::open(host, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return data;
+  // The guest cannot close or replace the descriptor, nor a fork's child keep it (open_guard.h).
+  int fd;
+  {
+    Hold hold(trap::g_open_lock);
+    fd = ::open(host, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return data;
+    trap::g_pending_opens.push_back(fd);
+  }
   constexpr size_t kLimit = 1 << 20;
   uint8_t part[4096];
   ssize_t n;
   while (data.size() < kLimit && (n = ::read(fd, part, sizeof part)) > 0) data.insert(data.end(), part, part + n);
+  Hold hold(trap::g_open_lock);
+  std::erase(trap::g_pending_opens, fd);
   ::close(fd);
   return data;
 }
@@ -770,7 +779,7 @@ bool mac_admin_password(const std::string& password) {
   return false;
 }
 
-// A Mac's credential contexts, in the process that makes them.
+// A Mac's credential contexts, in the process that makes them (forget_credentials).
 struct MacCredentials {
   std::mutex lock;
   acm::Contexts contexts;
@@ -3652,7 +3661,15 @@ void update_cursor_layer(const std::string& inband, uint32_t sid, size_t delta) 
 
 namespace { void reset_hid_after_fork(); }
 
+void forget_credentials() {
+  MacCredentials& mac = mac_credentials();
+  // Held, perhaps, by a thread that is not here, amid a change of the table: that one is left.
+  if (mac.lock.try_lock()) mac.contexts.clear();
+  new (&mac) MacCredentials();
+}
+
 void reset_after_fork() {
+  forget_credentials();
   g_iters.reset_after_fork();
   g_conns.reset_after_fork();
   new (&g_user_device_lock) std::mutex();
@@ -7074,10 +7091,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // Exclude sensitive AppleKeyStore key/plaintext payloads from the raw 120-byte body hex
       // dump so keychain secrets never enter diagnostic logs.
       // A request to the credential manager can carry a credential: its own branch below logs
-      // the command's id, and the body stays out of the log.
+      // the command's id, and the body stays out of the log. So do the sizes, which give away
+      // a password's length.
+      const bool credential = cls == "AppleCredentialManager";
       const bool redact_body = (cls == "AppleKeyStore" &&
                                 (selector == 10 || selector == 11 || selector == 43)) ||
-                               cls == "AppleCredentialManager";
+                               credential;
       if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
         if (!redact_body) {
           char hex[400] = {};
@@ -7085,8 +7104,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
           logf("  io_connect_method body(%u): %s", rq.size, hex);
         }
-        logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)", cls.c_str(), cn.type,
-             selector, inputs.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
+        if (credential)
+          logf("IOConnectCall %s type %u selector %u", cls.c_str(), cn.type, selector);
+        else
+          logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)", cls.c_str(), cn.type,
+               selector, inputs.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
       }
       if (inband_out > 4096) inband_out = 4096;
       scalar_out = std::min(scalar_out, gpulink::kScalars);
@@ -7753,9 +7775,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       } else if (cls == "AppleCredentialManager") {
         // ACMKernelControl's one method: a command ('DRCS' magic, command id at +4, version
         // 2 at +7, payload from +8) in, its answer out.
-        // The command's id only: what follows it can carry a credential.
-        ILOG(kMissing, "ACM command %#x, selector %u: %zu bytes in, %u out",
-             inband.size() > 4 ? static_cast<uint8_t>(inband[4]) : 0, selector, inband.size(), inband_out);
+        // The command's id only: what follows it can carry a credential, whose length its size
+        // gives away.
+        ILOG(kMissing, "ACM command %#x, selector %u",
+             inband.size() > 4 ? static_cast<uint8_t>(inband[4]) : 0, selector);
         const bool command = selector == 0 && inband.size() >= 8 && !memcmp(inband.data(), "DRCS", 4);
         if (command && identity::mac()) {
           // A Mac's contexts can hold a password; what this does not answer is answered below.
