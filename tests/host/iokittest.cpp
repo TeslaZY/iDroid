@@ -51,6 +51,20 @@
 #include "../../kernel/vm.h"
 #include "admin_record.h"
 
+// Objects made and not yet deleted.
+static std::atomic<long> g_live_objects;
+void* operator new(size_t size) {
+  void* p = malloc(size ? size : 1);
+  if (!p) abort();
+  ++g_live_objects;
+  return p;
+}
+void operator delete(void* p) noexcept {
+  if (p) --g_live_objects;
+  free(p);
+}
+void operator delete(void* p, size_t) noexcept { operator delete(p); }
+
 // The rest of the kernel is not part of this unit: the host hooks iokit.cpp links against
 // are stubbed here; the shared arena and its lock are the real ones (kernel/shm.cpp), and
 // so is path resolution (kernel/path.cpp), which finds the registry.
@@ -2544,6 +2558,16 @@ static void test_mac_credential_manager() {
   // As execve and POSIX_SPAWN_SETEXEC do for the image they start.
   iokit::forget_credentials();
   expect("a new image has none", satisfied(), 0);
+  // One image after another in the same process leaves nothing behind.
+  auto next_image = [&] {
+    mig::ReplySpec out;
+    acm_serve(conn, command(0x24), 21, out);
+    iokit::forget_credentials();
+  };
+  next_image();
+  const long live = g_live_objects;
+  for (int i = 0; i < 100; ++i) next_image();
+  expect("nor is anything of theirs kept", g_live_objects - live < 50, 1);
 }
 
 static void test_credential_manager() {

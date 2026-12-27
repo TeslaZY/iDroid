@@ -205,9 +205,10 @@ class Contexts {
 
   size_t size() const { return contexts_.size(); }
 
+  // Gives the storage back too.
   void clear() {
     for (auto& c : contexts_) c.forget();
-    contexts_.clear();
+    std::vector<Context>().swap(contexts_);
   }
 
   // Answers a request (header and all) into out, or leaves it to the common answers.

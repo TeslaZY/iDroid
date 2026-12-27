@@ -3663,9 +3663,13 @@ namespace { void reset_hid_after_fork(); }
 
 void forget_credentials() {
   MacCredentials& mac = mac_credentials();
-  // Held, perhaps, by a thread that is not here, amid a change of the table: that one is left.
-  if (mac.lock.try_lock()) mac.contexts.clear();
-  new (&mac) MacCredentials();
+  if (!mac.lock.try_lock()) {
+    // Held by a thread that is not here, amid a change of the table, perhaps: that one is left.
+    new (&mac) MacCredentials();
+    return;
+  }
+  mac.contexts.clear();
+  mac.lock.unlock();
 }
 
 void reset_after_fork() {
