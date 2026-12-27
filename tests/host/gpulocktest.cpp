@@ -23,8 +23,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../../kernel/gpu.h"
@@ -151,8 +153,13 @@ struct MockHost {
   int region_fd = -1;
   std::string name;
   std::atomic<bool> open_seen{false};
+  std::atomic<bool> advertise_one_way{false};
   std::atomic<bool> registering{false}, complete{false}, drained{false};
   std::atomic<bool> stop{false};
+  std::atomic<uint64_t> next_seqno{41};
+  std::atomic<int> surface_hold_count{1};
+  std::mutex log_lock;
+  std::vector<std::pair<uint32_t, uint32_t>> seen;  // (op, selector)
   std::thread thread;
   std::vector<std::thread> workers;
 
@@ -209,13 +216,45 @@ struct MockHost {
           if (rq.in[0] == 99) rp.scalars_out = 0;
           break;
         case gpulink::kMethod:
-          if (rq.selector == 0x109 && rq.scalars_in == 8 && rq.in[4] == 11) {
+          {
+            std::lock_guard<std::mutex> hold(log_lock);
+            seen.push_back({rq.op, rq.selector});
+          }
+          if (rq.selector == 0x100 && rq.scalars_out >= 5) {
+            rp.scalars_out = rq.scalars_out;
+            rp.out[0] = 7;  // context 7
+            rp.out[1] = 7ull << 40;
+            rp.out[2] = 1ull << 46;
+            rp.out[4] = 4ull << 20;
+          } else if (rq.selector == 0x103 && rq.scalars_out >= 1) {
+            rp.scalars_out = rq.scalars_out;
+            rp.out[0] = 0;  // RGFX_STATUS_OK
+          } else if (rq.selector == 3 && rq.scalars_out == 3) {
+            rp.scalars_out = 3;
+          } else if (rq.selector == 8 && rq.scalars_in == 1) {
+            if (rq.in[0] == 0x1000 && surface_hold_count.fetch_sub(1, std::memory_order_acq_rel) > 0) {
+              rp.result = 0;
+            } else {
+              rp.result = static_cast<int32_t>(0xE00002C2);  // kIOReturnBadArgument
+            }
+          } else if (rq.selector == 0x105 && rq.scalars_out == 1 && rq.struct_in_size == 24) {
+            uint64_t obj_id = 0;
+            memcpy(&obj_id, buf.data() + sizeof(gpulink::Request) + 16, sizeof obj_id);
+            rp.scalars_out = 1;
+            rp.out[0] = (obj_id == ((7ull << 40) | 10ull)) ? 0 : next_seqno.fetch_add(1) + 1;
+          } else if (rq.selector == 0x109 && rq.scalars_in == 8 && rq.in[4] == 11) {
             registering = true;
             const auto deadline = now_ms() + 3000;
             while (!complete && !stop && now_ms() < deadline) usleep(1000);
             drained = true;
           }
           break;
+        case gpulink::kMethodNoReply:
+          {
+            std::lock_guard<std::mutex> hold(log_lock);
+            seen.push_back({rq.op, rq.selector});
+          }
+          continue;
         case gpulink::kSurfaceClientGone:
           rp.scalars_out = 1;
           if (rq.in[0] == 1 && drained) rp.out[0] = 1;
@@ -230,6 +269,10 @@ struct MockHost {
           while (!stop.load() && !release_open.load(std::memory_order_acquire)) usleep(1000);
           rp.client = 1;
           rp.key = 2;
+          if (advertise_one_way.load(std::memory_order_acquire)) {
+            rp.scalars_out = 1;
+            rp.out[0] = gpulink::kOpenOneWay;
+          }
           pass_fd = region_fd;
           break;
         }
@@ -398,6 +441,91 @@ int main() {
   host.thread = std::thread([&] { host.serve(); });
   check(request() == 0, "the first call after the host returns succeeds");
   gpu::close(gpu::kBundleClient);
+
+  // Verify one-way kMethodNoReply FIFO ordering, queue-destroy sync fallback, and pooled drain.
+  host.advertise_one_way.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> hold(host.log_lock);
+    host.seen.clear();
+  }
+  check(gpu::open(gpu::kBundleClient) == 0, "open with kOpenOneWay host");
+  {
+    std::vector<uint64_t> out5(5, 0);
+    std::vector<uint8_t> bytes;
+    check(gpu::method(gpu::kBundleClient, 0x100, {}, "", 0, out5, bytes) == 0 && out5[0] == 7,
+          "OpenContext learns context 7");
+    const uint64_t q_id = (7ull << 40) | 10ull;
+    const uint64_t q_in[] = {q_id, 0, 0, 4096, 4096, 0};
+    std::vector<uint64_t> out1(1, 99);
+    check(gpu::method(gpu::kBundleClient, 0x103, q_in, "", 0, out1, bytes) == 0 && out1[0] == 0,
+          "QueueCreate records tracked queue");
+
+    auto make_destroy = [](uint64_t obj_id) {
+      std::string s(24, '\0');
+      uint32_t words[2] = {513, 24};
+      memcpy(s.data(), words, sizeof words);
+      memcpy(s.data() + 16, &obj_id, sizeof obj_id);
+      return s;
+    };
+    const uint64_t bell_in[] = {1};
+    const uint64_t retire_in[] = {q_id, 42};
+    const uint64_t rel_in[] = {0x1000};
+    std::vector<uint64_t> none;
+    check(gpu::method(gpu::kBundleClient, 0, bell_in, "", 0, none, bytes) == 0, "one-way Doorbell");
+    check(gpu::method(gpu::kBundleClient, 9, retire_in, "", 0, none, bytes) == 0, "one-way SurfaceRetire");
+
+    // SurfaceBlockRelease stays synchronous so duplicate/invalid releases preserve BadArgument.
+    check(gpu::method(gpu::kBundleClient, 8, rel_in, "", 0, none, bytes) == 0,
+          "first SurfaceBlockRelease succeeds synchronously");
+    check(gpu::method(gpu::kBundleClient, 8, rel_in, "", 0, none, bytes) ==
+              static_cast<int32_t>(0xE00002C2),
+          "duplicate SurfaceBlockRelease returns kIOReturnBadArgument");
+
+    // Non-queue single-object Submit stays synchronous and preserves the host's nonzero seqno.
+    out1[0] = 0;
+    check(gpu::method(gpu::kBundleClient, 0x105, {}, make_destroy((7ull << 40) | 99ull), 0, out1, bytes) == 0 &&
+              out1[0] == 42,
+          "synchronous Submit OBJECT_DESTROY for non-queue preserves nonzero seqno");
+
+    std::string batch = make_destroy((7ull << 40) | 100ull) + make_destroy((7ull << 40) | 101ull);
+    out1[0] = 0;
+    check(gpu::method(gpu::kBundleClient, 5, {}, batch, 0, out1, bytes) == 0 && out1[0] == 2,
+          "one-way destroy-only SubmitBatch returns count 2");
+
+    // Tracked queue destroy stays synchronous kMethod and returns 0.
+    out1[0] = 99;
+    check(gpu::method(gpu::kBundleClient, 0x105, {}, make_destroy(q_id), 0, out1, bytes) == 0 && out1[0] == 0,
+          "tracked queue OBJECT_DESTROY stays synchronous and returns 0");
+
+    // Another one-way call followed by TakeAnswers (pooled) must drain g_ordered_fd first.
+    check(gpu::method(gpu::kBundleClient, 0, bell_in, "", 0, none, bytes) == 0,
+          "one-way Doorbell before pooled TakeAnswers");
+    const uint64_t wait_in[] = {0};
+    out1[0] = 0;
+    check(gpu::method(gpu::kBundleClient, 7, wait_in, "", 64, out1, bytes) == 0,
+          "pooled TakeAnswers succeeds after draining ordered socket");
+
+    std::vector<std::pair<uint32_t, uint32_t>> expected_seq = {
+        {gpulink::kMethod, 0x100},
+        {gpulink::kMethod, 0x103},
+        {gpulink::kMethodNoReply, 0},
+        {gpulink::kMethodNoReply, 9},
+        {gpulink::kMethod, 8},
+        {gpulink::kMethod, 8},
+        {gpulink::kMethod, 0x105},
+        {gpulink::kMethodNoReply, 5},
+        {gpulink::kMethod, 0x105},
+        {gpulink::kMethodNoReply, 0},
+        {gpulink::kMethod, 3},  // drain_ordered barrier
+        {gpulink::kMethod, 7},
+    };
+    std::lock_guard<std::mutex> hold(host.log_lock);
+    check(host.seen == expected_seq,
+          "one-way calls arrive in exact FIFO order and drain before pooled TakeAnswers");
+  }
+  gpu::close(gpu::kBundleClient);
+  host.advertise_one_way.store(false, std::memory_order_release);
+
   host.stop = true;
   host.thread.join();
   for (auto& worker : host.workers) worker.join();

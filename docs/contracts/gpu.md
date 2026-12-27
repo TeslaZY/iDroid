@@ -29,10 +29,29 @@ is built and is tested: [gpu/README.md](../../gpu/README.md).
 - **G1. The guest side does not know the translator.** The bundle and `kernel/gpu.cpp`
   are the same whatever carries out the commands. `ikernel` forwards calls by selector and
   does not interpret Metal.
-- **G2. The GPU link is the stage boundary.** One `SOCK_SEQPACKET` connection per call in
-  flight, one request and one reply a packet, magic `IGLK`, operations 1 to 20
+- **G2. The GPU link is the stage boundary.** `SOCK_SEQPACKET` connections carrying
+  requests and replies (or one-way `kMethodNoReply` packets on the client's ordered
+  connection when `kOpen` advertises `kOpenOneWay`), magic `IGLK`, operations 1 to 21
   (`kernel/gpu_link.h`). `gpu_link.h` includes no `ikernel` header, so a host builds
   against it alone.
+
+  When `kOpen` returns `kOpenOneWay` in `out[0]`, the client keeps a dedicated ordered
+  connection and may send `kMethodNoReply` (op 21) without waiting for a reply packet for
+  selectors whose host validation and outputs are completely determined by the request:
+  - `Doorbell` (selector `0`, `in.size() == 1`, `in[0] <= UINT32_MAX`,
+    `in[0] != RGFX_CONTROL_RING_ID`, no outputs);
+  - `SurfaceRetire` (selector `9`, `in.size() == 2`, no outputs);
+  - `SubmitBatch` (selector `5`, non-publishing destroy-only batches of
+    `RGFX_CMD_OBJECT_DESTROY` messages belonging to the open context and excluding tracked
+    queues; deterministic `out[0] = count`).
+
+  All other calls — including `SurfaceBlockRelease` (selector `8`, which validates the
+  caller's hold synchronously while offloading device writeback), single-object `Submit`
+  (selector `0x105`, which returns a nonzero host sequence number for non-queue destroys),
+  and tracked queue destroys — remain synchronous `kMethod` calls. Long-blocking calls
+  (`TakeAnswers`, `kEventExport`, `kEventImport`, and shader/pipeline compilation
+  `Submit`s) use separate pooled connections and drain pending one-way packets on the
+  ordered connection first via a synchronous `Features` (selector `3`) barrier.
 - **G3. The device is described before it is opened.** `kHello` returns a device record
   that the bundle is answered from. `--gpu-record FILE` answers from a stored record with
   no host: a device object, nothing drawn (`gpu/record/`).
