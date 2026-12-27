@@ -490,7 +490,16 @@ class DisplayOut {
     return true;
   }
 
-  void record_sent_frame_locked(uint32_t seq, uint32_t swap, bool awaited, bool sure, uint64_t sent_ns) {
+  enum class Route { kNone, kReader, kAhb };
+
+  void record_sent_frame_locked(uint32_t seq, uint32_t swap, bool awaited, bool sure, uint64_t sent_ns,
+                                Route route) {
+    // Only an accepted frame proves which path reached the app. An offered sink can fall back.
+    if (last_route_ != route) {
+      last_route_ = route;
+      say_("the display: delivered seq=%u swap=%u via %s", seq, swap,
+           route == Route::kAhb ? "direct AHB" : "AImageReader");
+    }
     // The swap is told of once the app says its frame is on the glass, in the frames' order:
     // with the screen's time where the image is its present's for certain, and with none where
     // it is not. Where the app does not say, at once and with no time.
@@ -552,7 +561,7 @@ class DisplayOut {
     }
     AHardwareBuffer_acquire(buffer);
     held_ahb_[seq] = {buffer, release_cb, release_ctx};
-    record_sent_frame_locked(seq, swap, awaited, sure, sent_ns);
+    record_sent_frame_locked(seq, swap, awaited, sure, sent_ns, Route::kAhb);
   }
 
   // The reader's thread: a frame the library presented.
@@ -617,7 +626,7 @@ class DisplayOut {
       return;
     }
     held_[seq] = image;
-    record_sent_frame_locked(seq, swap, awaited, sure, sent_ns);
+    record_sent_frame_locked(seq, swap, awaited, sure, sent_ns, Route::kReader);
   }
 
   void sync_gate_locked() {
@@ -910,6 +919,7 @@ class DisplayOut {
   std::deque<Shown> shown_;
   std::condition_variable shown_changed_;
   double since_ = 0;
+  Route last_route_ = Route::kNone;  // under lock_
   uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, waited_ = 0, failures_ = 0;
   int panvk_polling_ = 0;
 };
