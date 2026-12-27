@@ -114,3 +114,4 @@ Runtime-pair-cached-BGRA-surface-and-snapshot-layout.patch
 Trace-effective-render-areas-and-completed-GPU-inter.patch
 Measure-the-first-indexed-draw-with-retired-occlusio.patch
 Bound-supported-vertex-positions-with-conservative-i.patch
+Analyze-static-vertex-layouts-with-trusted-indexed-i.patch

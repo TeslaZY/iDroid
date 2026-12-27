@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 06:19:45 +0800
+Subject: [PATCH] Report indexed geometry rejection stages on S12 pass tickets
+
+Read indices only through the existing immutable upload contract. Attribute each result to a pipeline and record the previous eligibility mask for the same draw. Preserve the original area on missing inputs.
+
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../src/core/platform/resource.rs             | 17 ++++++-
+ .../src/rt_platform/render_pipeline.rs        | 13 +++--
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 51 ++++++++++++++-----
+ 3 files changed, 63 insertions(+), 18 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index b439ae3594611ef1e95ee615df8b5fe93a0187eb..fa35efed8449b5116d7d19be69b63d9c9e81cf41 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -739,8 +739,21 @@ pub trait RenderPipeline: Handle {
+     fn texture_slot_writes(&self, _function: RenderFunction, _index: u64) -> Option<bool> {
+         None
+     }
+-    /// Conservative clip-space analysis of the active configuration. Unsupported by default.
+-    fn position_bounds(&self, _viewport: [i32;4], _read: &mut dyn FnMut(u32,u32)->Option<u32>) -> Option<[u32;4]> {None}
++    /// Classify the earlier pipeline's gate without attempting any reads.
++    fn previous_geometry_gates(&self) -> u32 {
++        512
++    }
++    /// Pre-draw bounds or (stage, cause, location). Neither callback may supply
++    /// mutable storage or data dependent on completion of GPU work.
++    fn indexed_position_bounds(
++        &self,
++        _viewport: [i32; 4],
++        _count: u32,
++        _index: &mut dyn FnMut(u32) -> Option<u32>,
++        _read: &mut dyn FnMut(u32, u32) -> Option<u32>,
++    ) -> Result<[u32; 4], [u32; 3]> {
++        Err([1, 512, 0])
++    }
+     /// No Metal counterpart: whether draws with this pipeline statically read a colour attachment
+     /// in place (framebuffer fetch / own-pixel colour input).
+     fn uses_own_inputs(&self) -> bool {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index 050bc0702f27ad34b5530f4a95108ab633773907..65f19a65f4392e5ca434750efe70ae0365c390f6 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -860,12 +860,19 @@ impl RenderPipeline for RtObj<RtRenderPipeline> {
+         Some(writes(written, index))
+     }
+ 
+-    fn position_bounds(
++    fn previous_geometry_gates(&self) -> u32 {
++        self.rt.previous_geometry_gates()
++    }
++
++    fn indexed_position_bounds(
+         &self,
+         viewport: [i32; 4],
++        count: u32,
++        index: &mut dyn FnMut(u32) -> Option<u32>,
+         read: &mut dyn FnMut(u32, u32) -> Option<u32>,
+-    ) -> Option<[u32; 4]> {
+-        self.rt.position_bounds(viewport, read)
++    ) -> Result<[u32; 4], [u32; 3]> {
++        self.rt
++            .indexed_position_bounds(viewport, count, index, read)
+     }
+ 
+     fn uses_own_inputs(&self) -> bool {
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index a8178224d96a6d699e212852e6a6e5f9493bcb9f..6fe5198a8dc27afb5acace05f1f06ed5b7a53178 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -4975,7 +4975,8 @@ impl<P: Platform> GraphicsDecoder<P> {
+                         }
+                         *a = k as i32;
+                     }
+-                    if !v.znear.is_finite() || !v.zfar.is_finite() || v.znear != 0. || v.zfar != 1. {
++                    if !v.znear.is_finite() || !v.zfar.is_finite() || v.znear != 0. || v.zfar != 1.
++                    {
+                         return None;
+                     }
+                 }
+@@ -5026,15 +5027,33 @@ impl<P: Platform> GraphicsDecoder<P> {
+                         let pipeline = self.get_render_pipeline(state?).ok()??;
+                         let mut failed = 0;
+                         let mut slot_mask = 0u64;
+-                        let proof = pipeline.position_bounds(viewport, &mut |slot, at| {
+-                            failed = 1;
+-                            let (id, base) = (*bindings.get(slot as usize)?)?;
+-                            slot_mask |= 1 << slot;
+-                            let buf = self.get_buffer(id).ok()??;
+-                            let v = buf.upload_word(base.checked_add(u64::from(at))?)?;
+-                            failed = 0;
+-                            Some(v)
+-                        });
++                        let count = u32::try_from(draw.index_count).ok()?;
++                        // Never use CPU contents of an arbitrary Metal index buffer.
++                        // A missing or incomplete immutable word invalidates the proof.
++                        let mut index = |i: u32| {
++                            let at = draw.index_buffer_offset.checked_add(u64::from(i) * bytes)?;
++                            let value = ib.upload_word(at & !3)?;
++                            match bytes {
++                                2 => Some((value >> ((at & 2) * 8)) & 0xffff),
++                                4 => Some(value),
++                                _ => None,
++                            }
++                        };
++                        let proof = pipeline.indexed_position_bounds(
++                            viewport,
++                            count,
++                            &mut index,
++                            &mut |slot, at| {
++                                failed = 1;
++                                let (id, base) = (*bindings.get(slot as usize)?)?;
++                                slot_mask |= 1u64.checked_shl(slot)?;
++                                let buf = self.get_buffer(id).ok()??;
++                                let word = buf.upload_word(base.checked_add(u64::from(at))?)?;
++                                failed = 0;
++                                Some(word)
++                            },
++                        );
++                        let [stage, cause, location] = proof.err().unwrap_or_default();
+                         if ticket != 0 {
+                             event(
+                                 62,
+@@ -5042,14 +5061,20 @@ impl<P: Platform> GraphicsDecoder<P> {
+                                     ticket,
+                                     u64::from(ndraw),
+                                     slot_mask,
+-                                    u64::from(proof.is_some()),
++                                    u64::from(proof.is_ok()),
+                                     failed,
+                                     draw.index_count,
++                                    u64::from(stage),
++                                    u64::from(cause),
++                                    u64::from(location),
++                                    state?,
++                                    draw.index_type,
++                                    1 | (u64::from(pipeline.previous_geometry_gates()) << 32),
+                                 ],
+                             );
+                         }
+-                        let Some([x, y, width, height]) = proof else {
+-                            add(if failed != 0 { 102 } else { 101 }, 1);
++                        let Ok([x, y, width, height]) = proof else {
++                            add(if stage == 4 { 102 } else { 101 }, 1);
+                             return None;
+                         };
+                         a = a.max(x);
