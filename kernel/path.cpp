@@ -856,9 +856,23 @@ bool is_uuid_suffix(std::string_view s) {
   return true;
 }
 
+// Kimi Work stages a lock as <dst>.publishing-<pid>-<Date.now()>-<uuid>.
+// Match the entire suffix. An arbitrary .publishing-* file may be an ordinary hard link.
+bool publishing_suffix(std::string_view suffix) {
+  constexpr std::string_view marker = ".publishing-";
+  if (!suffix.starts_with(marker)) return false;
+  suffix.remove_prefix(marker.size());
+  const size_t dash = suffix.find('-');
+  if (dash == 0 || dash > 10 || suffix.front() == '0' ||
+      suffix.find_first_not_of("0123456789") != dash) return false;
+  suffix.remove_prefix(dash + 1);
+  return suffix.size() == 13 + 1 + 36 && suffix.front() != '0' && suffix[13] == '-' &&
+         suffix.find_first_not_of("0123456789") == 13 && is_uuid_suffix(suffix.substr(14));
+}
+
 // Matches target-derived sibling temp filenames used for atomic no-clobber publication
 // (`<dst>.tmp`, `<dst>.<suffix>.tmp`, `.<dst>.tmp`, `.<dst>.<suffix>.tmp`, `<dst>.<uuid>`,
-// or `<dst>_partial` -> `<dst>`).
+// `<dst>_partial`, or `<dst>.publishing-<pid>-<ms>-<uuid>` -> `<dst>`).
 bool target_derived_tmp_name(std::string_view src_name, std::string_view dst_name) {
   if (dst_name.empty() || dst_name == "." || dst_name == "..") return false;
   if (!dst_name.ends_with(".tmp") && src_name.ends_with(".tmp")) {
@@ -888,7 +902,7 @@ bool target_derived_tmp_name(std::string_view src_name, std::string_view dst_nam
       src_name.ends_with(kPartial)) {
     return true;
   }
-  return false;
+  return src_name.starts_with(dst_name) && publishing_suffix(src_name.substr(dst_name.size()));
 }
 
 // Matches target-independent hidden sibling temp files used for atomic no-clobber
