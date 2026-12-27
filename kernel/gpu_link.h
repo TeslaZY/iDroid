@@ -18,6 +18,13 @@ inline constexpr uint32_t kMagic = 0x4b4c4749;  // "IGLK"
 inline constexpr uint32_t kScalars = 16;
 inline constexpr uint32_t kStructMax = 64 * 1024;
 
+// RgfxUserClientABI.hpp. A private copy can block on another copy or a producer.
+// The host checks the selector and subcommands against the exported bundle ABI.
+inline constexpr uint32_t kPrivateSurface = 0x10d;
+inline constexpr uint64_t kPrivateRead = 2;
+inline constexpr uint64_t kPrivateWriteBack = 3;
+inline constexpr uint64_t kPrivateRelease = 4;
+
 enum Op : uint32_t {
   // The device, before any client: the reply's bytes are a device record (kernel/gpu.cpp).
   kHello = 1,

@@ -769,8 +769,14 @@ bool is_tracked_queue_locked(uint64_t obj_id) {
 
 void forget_queue_locked(uint64_t obj_id) { std::erase(g_queues, obj_id); }
 
-bool is_long_blocking_call(gpulink::Op op, uint32_t selector, const std::string& struct_in) {
+bool is_long_blocking_call(gpulink::Op op, uint32_t selector, std::span<const uint64_t> in,
+                           const std::string& struct_in) {
   if (op == gpulink::kEventExport || op == gpulink::kEventImport) return true;
+  // An acquire can wait for a copy held by another thread of this client.
+  // Drain earlier calls, then wait on a separate connection so Release and
+  // Retire can still travel on the ordered channel.
+  if (op == gpulink::kMethod && selector == gpulink::kPrivateSurface && in.size() == 4)
+    return in[1] == gpulink::kPrivateRead || in[1] == gpulink::kPrivateWriteBack;
   if (selector == kRgfxSelTakeAnswers || selector == kRgfxSelSurfaceBlock ||
       selector == kRgfxSelPoolTake)
     return true;
@@ -1061,7 +1067,7 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
   for (size_t i = 0; i < in.size(); ++i) rq.in[i] = in[i];
 
   const bool pooled =
-      selector == kRgfxSelWaitCompletions || is_long_blocking_call(op, selector, struct_in);
+      selector == kRgfxSelWaitCompletions || is_long_blocking_call(op, selector, in, struct_in);
   uint32_t generation = 0;
   uint64_t owner = 0;
   gpulink::Reply rp{};
