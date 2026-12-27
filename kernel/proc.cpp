@@ -3724,6 +3724,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     threads::kill_others();
     trap::reset_sync_after_fork();
     gpu::reset_after_fork();
+    iokit::forget_credentials();
     // Collapse any per-thread __pthread_chdir into the process cwd before PSFA_CHDIR runs.
     path::fork_child();
     set_cwd(path::process_cwd());

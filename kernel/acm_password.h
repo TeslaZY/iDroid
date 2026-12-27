@@ -205,6 +205,11 @@ class Contexts {
 
   size_t size() const { return contexts_.size(); }
 
+  void clear() {
+    for (auto& c : contexts_) c.forget();
+    contexts_.clear();
+  }
+
   // Answers a request (header and all) into out, or leaves it to the common answers.
   // is_admin(password) says whether a password is an administrator's.
   template <typename IsAdmin>
