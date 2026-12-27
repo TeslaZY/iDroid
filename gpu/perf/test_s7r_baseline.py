@@ -61,6 +61,23 @@ class BaselineTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cover"):
             baseline.window(rows[70:], self.t)
 
+    def test_dynamic_capture_keeps_original_headers_and_overlap_checks(self):
+        rows = samples(self.t)
+        expected = baseline.window(rows, self.t)
+        rows[0] = "16666667"
+        self.assertEqual(baseline.window(rows, self.t, dynamic=True), expected)
+        self.assertEqual(rows[0], "16666667")
+        with self.assertRaisesRegex(ValueError, "period changed"):
+            baseline.window(rows, self.t)
+        with self.assertRaisesRegex(ValueError, "unexpected display period"):
+            baseline.window(["11111111", *rows[1:]], self.t, dynamic=True)
+        with self.assertRaisesRegex(ValueError, "no 120 Hz"):
+            baseline.window(["16666667" if s == "8333333" else s for s in rows],
+                            self.t, dynamic=True)
+        with self.assertRaisesRegex(ValueError, "non-overlapping"):
+            baseline.window(["16666667", "1 2 1", "8333333", "3 14000000000 3"],
+                            self.t, dynamic=True)
+
     def test_thermal_cache_ignored(self):
         self.assertEqual(baseline.temperatures(TEMPS), [42.] * 5)
         for change in ("Status: 1", "Status: "):
@@ -68,6 +85,36 @@ class BaselineTest(unittest.TestCase):
                 baseline.temperatures(TEMPS.replace("Status: 0", change))
         with self.assertRaises(ValueError):
             baseline.temperatures(TEMPS.replace("42.0", "NaN"))
+
+    def test_routes_require_same_build_and_measured_order(self):
+        with TemporaryDirectory() as temp, patch.object(baseline, "load", return_value={}):
+            root = Path(temp)
+            identity = "a" * 64 + "\n" + "b" * 40 + "\n"
+            t = self.t
+            for name in ("R1", "D1", "D2", "R2"):
+                folder = root / "raw" / name
+                folder.mkdir(parents=True)
+                (folder / "version").write_text(identity)
+                route = "AImageReader" if name[0] == "R" else "direct AHB"
+                log = root / (name + ".log")
+                log.write_text(f"gpu-host: the display: delivered seq=1 swap=1 via {route}\n")
+                for key in baseline.ORDER:
+                    part = folder / ("B-" + key)
+                    part.mkdir()
+                    (part / "local.input").write_text(str(t))
+                    t += 20 * baseline.SECOND
+            self.assertEqual(list(baseline.routes(root)), ["R1", "D1", "D2", "R2"])
+            for file, value, reason in [
+                (log, "", "expected AImageReader"),
+                (log, log.read_text().replace("AImageReader", "direct AHB"), "expected AImageReader"),
+                (folder / "version", identity.replace("a", "c"), "APK changed"),
+                (folder / "B-h1/local.input", str(self.t), "order changed"),
+            ]:
+                old = file.read_text()
+                file.write_text(value)
+                with self.subTest(file=file), self.assertRaisesRegex(ValueError, reason):
+                    baseline.routes(root)
+                file.write_text(old)
 
     def test_reject_incomplete_or_mismatched_runs(self):
         with TemporaryDirectory() as temp, patch.object(baseline, "GOLD", Path(temp) / "gold"):
