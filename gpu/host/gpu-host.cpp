@@ -445,7 +445,7 @@ class Host {
   // Sets how long a present waits for its picture before the frame is left to the caller.
   void set_present_drawn_ms(int ms) { present_drawn_ms_ = ms; }
 
-  bool start(DisplayOut* display, uint64_t surface_ram_bytes) {
+  bool start(DisplayOut* display, uint64_t surface_ram_bytes, bool reader_only) {
     display_out_ = display;
     // Optional, boot-lifetime statistics shared read-only by ikernel.
     const int stats = static_cast<int>(syscall(SYS_memfd_create, "idroid-gpu-times", MFD_CLOEXEC));
@@ -520,7 +520,10 @@ class Host {
       window.mode_height = static_cast<uint16_t>(display->height());
       rvg_android_set_native_window(display->window());
       const RvgAndroidAhbSink ahb_sink = display->ahb_sink();
-      rvg_android_set_ahb_sink(&ahb_sink);
+      // The native window is also the fallback if auto cannot present directly.
+      // Only the sink is optional. The Shared pool and queue selection are independent.
+      rvg_android_set_ahb_sink(reader_only ? nullptr : &ahb_sink);
+      say("display policy: %s", reader_only ? "reader" : "auto");
       config.window = &window;
     }
     if (ram_size_) config.memory_map = &ram_map;
@@ -5292,6 +5295,7 @@ int main(int argc, char** argv) {
   const char* relay = nullptr;
   const char* driver = nullptr;
   bool adapt = false;
+  bool reader_only = false;
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
   int present_wait_ms = 0;
@@ -5300,6 +5304,12 @@ int main(int argc, char** argv) {
       g_verbose = true;
     } else if (!strcmp(argv[arg], "--display") && arg + 1 < argc) {
       relay = argv[++arg];
+    } else if (!strcmp(argv[arg], "--display-route")) {
+      if (++arg == argc || (strcmp(argv[arg], "reader") && strcmp(argv[arg], "auto"))) {
+        fprintf(stderr, "gpu-host: --display-route takes auto or reader\n");
+        return 2;
+      }
+      reader_only = !strcmp(argv[arg], "reader");
     } else if (!strcmp(argv[arg], "--mode") && arg + 1 < argc &&
                sscanf(argv[arg + 1], "%ux%u", &mode_width, &mode_height) == 2) {
       arg++;
@@ -5362,6 +5372,7 @@ int main(int argc, char** argv) {
             "  --trace-frames   display request stages in monotonic ns, including failed copies\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
+            "  --display-route auto|reader  allow direct AHB delivery with fallback (auto, default) or use the image reader only\n"
             "  --no-pool        disable the Shared pool (shared buffers fall back to the region)\n"
             "  --no-frame-hint  no performance hint session of this process's threads, which each frame's\n"
             "                   time from its swap to the window's picture is reported to (frame_hint.hpp)\n"
@@ -5422,7 +5433,7 @@ int main(int argc, char** argv) {
   static DisplayOut display(say);
   host.set_present_drawn_ms(present_wait_ms);
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
-  if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
+  if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20, reader_only)) return 1;
   started.store(true);
   std::thread([dump_set] {
     for (int sig;;)
