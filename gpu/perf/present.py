@@ -18,7 +18,11 @@ def frames(lines):
 
 
 def presentations(lines):
-    """Pair each new presentation with its buffer's ready time, when unambiguous."""
+    """Pair each new presentation with SurfaceFlinger's third column if unambiguous.
+
+    This marker can precede the end of the GPU copy on an asynchronous display link.
+    Use the acquire fence and the matching display feedback to time pixel readiness.
+    """
     ready_at = {}
     period = None
     windows = []

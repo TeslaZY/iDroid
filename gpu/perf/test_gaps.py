@@ -29,7 +29,7 @@ class GapTest(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             report(pairs, 50)
-        self.assertIn("ready to present: 2/4 frames", out.getvalue())
+        self.assertIn("SF marker to present: 2/4 frames", out.getvalue())
         self.assertIn("gaps >= 50 ms: 2/3", out.getvalue())
         self.assertEqual(out.getvalue().count("unknown"), 2)
 
@@ -47,8 +47,8 @@ class GapTest(unittest.TestCase):
         self.assertIn("6/7", lines[1])
         self.assertEqual(len(lines), 7)
         self.assertIn("+350.00 to +450.00 ms: gap 100.00 ms", lines[2])
-        self.assertIn("next buffer ready to present 20.00 ms, presented at 1450000000 ns", lines[2])
-        self.assertIn("gap 90.00 ms, next buffer ready to present 35.00 ms", lines[3])
+        self.assertIn("next SF marker to present 20.00 ms, presented at 1450000000 ns", lines[2])
+        self.assertIn("gap 90.00 ms, next SF marker to present 35.00 ms", lines[3])
         self.assertIn("gap 60.00 ms", lines[-1])
 
     def test_no_wait_samples_or_long_gaps(self):

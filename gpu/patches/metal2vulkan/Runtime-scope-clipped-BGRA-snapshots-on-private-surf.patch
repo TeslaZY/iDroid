@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Sat, 26 Dec 2026 21:22:41 +0800
+Subject: [PATCH] Runtime: scope clipped BGRA snapshots on private surface
+ views
+
+Keep the full viewport when drawing a nonzero render area. Restrict the next accesses of the dedicated image pair and retain producer ordering and the ordinary write tracker. Keep transfer fallback for other views. Opt in with M2V_REGIONAL_SNAPSHOTS=1 on the existing Mali path.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../src/render_encoder.rs                     | 133 ++++++++++++++++--
+ 1 file changed, 122 insertions(+), 11 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 4cc85d0dcfe4228c03e9774251dce50be1553462..6a46f7c44b96d794d53b2b995975b0ce6935f6ae 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2287,7 +2287,7 @@ fn begin(
+             // renders it in, the planes at home, set 2 bound for a load. The reach fits the
+             // image and the barrier orders the writes before the main rendering.
+             unsafe {
+-                record_color_rendering(core, building, command, draw, &[image], y.reach);
++                record_color_rendering(core, building, command, draw, &[image], y.reach, None);
+                 device.cmd_pipeline_barrier2(
+                     command,
+                     &vk::DependencyInfo::default().memory_barriers(&written),
+@@ -2404,7 +2404,47 @@ fn clipped_update_is_relative_to_the_framebuffer() {
+     assert!(!full_snapshot(area, larger));
+ }
+ 
+-/// Renders `attachments` over `[0, extent)`, a clear alone or a fullscreen draw
++// The snapshot shader fetches at the absolute fragment coordinate. Bound
++// both the render area and scissor, without translating the viewport.
++fn snapshot_fits(area: vk::Rect2D, reach: [u32; 2]) -> bool {
++    let fits = |offset: i32, size: u32, end: u32| {
++        offset >= 0 && size > 0 && size <= end && offset as u32 <= end - size
++    };
++    fits(area.offset.x, area.extent.width, reach[0])
++        && fits(area.offset.y, area.extent.height, reach[1])
++}
++
++// Keep this experimental combination opt-in until the device comparison.
++fn regional_snapshots() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var("M2V_REGIONAL_SNAPSHOTS").as_deref() == Ok("1"))
++}
++
++// Only the *next* consumers of the dedicated pair are restricted. Keep
++// ALL_COMMANDS on the source side, including the execution dependency
++// ordering the snapshot read before the original becomes writable again.
++// record_color_rendering still marks the write for the later general barrier.
++fn snapshot_scopes(
++    pre: &mut [vk::ImageMemoryBarrier2<'_>; 2],
++    post: &mut [vk::ImageMemoryBarrier2<'_>; 2],
++) {
++    use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
++    pre[0].dst_stage_mask = S::FRAGMENT_SHADER;
++    pre[0].dst_access_mask = A::SHADER_SAMPLED_READ;
++    pre[1].dst_stage_mask = S::COLOR_ATTACHMENT_OUTPUT;
++    pre[1].dst_access_mask = A::COLOR_ATTACHMENT_WRITE;
++    // The following pass loads, seeds, blends and may read its input.
++    post[0].dst_stage_mask = S::COLOR_ATTACHMENT_OUTPUT | S::FRAGMENT_SHADER;
++    post[0].dst_access_mask = A::COLOR_ATTACHMENT_READ
++        | A::COLOR_ATTACHMENT_WRITE
++        | A::INPUT_ATTACHMENT_READ
++        | A::SHADER_SAMPLED_READ;
++    // Clean shadow regions can also be read through a vertex texture slot.
++    post[1].dst_stage_mask = S::FRAGMENT_SHADER | S::VERTEX_SHADER;
++    post[1].dst_access_mask = A::SHADER_SAMPLED_READ;
++}
++
++/// Renders the clipped portion of `attachments`, a clear alone or a fullscreen draw
+ /// with its parameter block (plane conversion or BGRA snapshot). The draw leaves the
+ /// graphics pipeline bound, so the encoder's next draw binds its own, and its vertex strides
+ /// forgotten.
+@@ -2421,12 +2461,13 @@ unsafe fn record_color_rendering(
+     draw: Option<(vk::Pipeline, u64)>,
+     attachments: &[vk::RenderingAttachmentInfo<'_>],
+     [width, height]: [u32; 2],
++    clip: Option<vk::Rect2D>,
+ ) {
+     let device = &core.device;
+-    let area = vk::Rect2D {
++    let area = clip.unwrap_or(vk::Rect2D {
+         offset: vk::Offset2D { x: 0, y: 0 },
+         extent: vk::Extent2D { width, height },
+-    };
++    });
+     let viewport = vk::Viewport {
+         x: 0.0,
+         y: 0.0,
+@@ -8642,10 +8683,20 @@ impl RenderCommandEncoder {
+         let building = self.building.as_mut().expect("recording an encoder");
+         let block = building.write_ring(&index.to_le_bytes())?;
+         let core = &self.core;
+-        // On this driver a full-surface transfer is slower than sampling the
+-        // same texels into the shadow. Preserve the copy for partial areas
+-        // and for textures that lack either a source slot or a renderable view.
+-        let target = if full_snapshot(area, a.extent) {
++        // Restrict the experiment to a private, unaliased cached surface and
++        // its own identity shadow. Keep the old path for atlases, copied
++        // surfaces, non-renderable shadows and secondary recordings.
++        let regional = regional_snapshots()
++            && !self.secondary
++            && a.extent == pass.reach
++            && a.home == t.layout
++            && tex.descriptor().storage_mode == crate::StorageMode::Private
++            && tex.surface_view()
++            && tex.memory_alone()
++            && tex.shadow_base_extent() == a.extent
++            && a.image != shadow
++            && snapshot_fits(area, a.extent);
++        let target = if regional || full_snapshot(area, a.extent) {
+             tex.shadow_color_view()
+         } else {
+             None
+@@ -8666,14 +8717,17 @@ impl RenderCommandEncoder {
+         };
+         let read = core.home(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+         let range = t.range();
+-        let pre = [
++        let mut pre = [
+             t.barrier(t.layout, src),
+             layout_barrier(shadow, range, read, dst),
+         ];
+-        let post = [
++        let mut post = [
+             t.barrier(src, t.layout),
+             layout_barrier(shadow, range, dst, read),
+         ];
++        if regional && paint.is_some() {
++            snapshot_scopes(&mut pre, &mut post);
++        }
+         let offset = vk::Offset3D {
+             x: area.offset.x,
+             y: area.offset.y,
+@@ -8718,6 +8772,7 @@ impl RenderCommandEncoder {
+                     Some((pipeline, args)),
+                     &[color],
+                     pass.reach,
++                    Some(area),
+                 );
+             } else {
+                 dev.cmd_copy_image(self.command, a.image, src, shadow, dst, &[copy]);
+@@ -9359,6 +9414,7 @@ impl RenderCommandEncoder {
+                         Some((y.stored, y.blocks[1])),
+                         if y.halved { &planes[..1] } else { &planes },
+                         y.reach,
++                        None,
+                     );
+                     if let Some(chroma) = y.chroma_store {
+                         record_color_rendering(
+@@ -9368,6 +9424,7 @@ impl RenderCommandEncoder {
+                             Some((chroma, y.blocks[1])),
+                             &planes[1..],
+                             y.reach.map(|n| n.div_ceil(2)),
++                            None,
+                         );
+                         building.count(Metric::YCbCrStoreDraws);
+                     }
+@@ -10381,7 +10438,61 @@ mod scissor_tests {
+     use super::scissor_cells;
+ 
+     #[test]
+-    fn bgra_snapshot_draw_requires_the_entire_target() {
++    fn snapshot_clip_preserves_absolute_pixels_and_rejects_invalid_areas() {
++        use ash::vk;
++        let bounds = [257, 129];
++        for (x, y, w, h, ok) in [
++            (0, 0, 257, 129, true),
++            (256, 128, 1, 1, true),
++            (64, 32, 193, 97, true),
++            (-1, 0, 1, 1, false),
++            (0, -1, 1, 1, false),
++            (1, 0, 257, 1, false),
++            (0, 1, 1, 129, false),
++            (32, 32, 0, 2, false),
++            (64, 0, u32::MAX, 2, false),
++        ] {
++            let area = vk::Rect2D {
++                offset: vk::Offset2D { x, y },
++                extent: vk::Extent2D {
++                    width: w,
++                    height: h,
++                },
++            };
++            assert_eq!(super::snapshot_fits(area, bounds), ok);
++        }
++    }
++
++    #[test]
++    fn snapshot_scopes_keep_load_input_reads_and_original_producers() {
++        use ash::vk::{self, AccessFlags2 as A, PipelineStageFlags2 as S};
++        let broad = crate::pass::layout_barrier(
++            vk::Image::null(),
++            vk::ImageSubresourceRange::default(),
++            vk::ImageLayout::GENERAL,
++            vk::ImageLayout::GENERAL,
++        );
++        let (mut before, mut after) = ([broad; 2], [broad; 2]);
++        super::snapshot_scopes(&mut before, &mut after);
++        for b in before.iter().chain(&after) {
++            assert!(b.src_stage_mask == S::ALL_COMMANDS);
++            assert!(b.src_access_mask == A::MEMORY_WRITE);
++            assert!(b.old_layout == broad.old_layout);
++            assert!(b.new_layout == broad.new_layout);
++        }
++        assert!(before[0].dst_stage_mask == S::FRAGMENT_SHADER);
++        assert!(before[1].dst_access_mask == A::COLOR_ATTACHMENT_WRITE);
++        assert!(after[0].dst_access_mask.contains(
++            A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE | A::INPUT_ATTACHMENT_READ
++        ));
++        assert!(after[1].dst_access_mask.contains(A::SHADER_SAMPLED_READ));
++        assert!(after[1]
++            .dst_stage_mask
++            .contains(S::VERTEX_SHADER | S::FRAGMENT_SHADER));
++    }
++
++    #[test]
++    fn full_snapshot_requires_the_entire_target() {
+         use ash::vk;
+         let extent = vk::Extent2D {
+             width: 3840,

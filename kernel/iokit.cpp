@@ -3274,6 +3274,43 @@ bool swap_replaces_frame(const Swap& swap) {
   return swap.presentable || Composer::composes(swap);
 }
 
+// Only the worker can own a taken swap. Under g_swaps_lock, remember its
+// excess queue residence, never a surface reference or an assumed GPU fence.
+struct LateSwap {
+  uint32_t surface = 0;
+  uint64_t excess_ns = 0;
+
+  static bool eligible(const Swap& s) {
+    return s.surface && s.presentable && is_eventless_swap(s) && !Composer::composes(s);
+  }
+
+  void took(const Swap& s, uint64_t now, int hz) {
+    *this = {};
+    if (hz <= 60 || !eligible(s) || !s.queued_ns || now <= s.queued_ns) return;
+    const uint64_t period = 1000000000ull / hz;
+    const uint64_t age = now - s.queued_ns;
+    if (age > period) {
+      surface = s.surface;
+      excess_ns = std::min(age - period, period);
+    }
+  }
+
+  uint64_t budget(const Swap& next, int hz) const {
+    if (!surface || hz <= 60 || next.surface == surface || !eligible(next)) return 0;
+    return std::min<uint64_t>(excess_ns, 1000000000ull / hz);
+  }
+};
+
+LateSwap g_late_swap;
+
+bool limit_swap_lead() {
+#ifdef IDROID_TEST_MAC_SWAP_DEBT
+  return true;
+#else
+  return false;
+#endif
+}
+
 void* show_swaps(void*) {
   // Only this dedicated display worker gets render priority. SwapEnd itself
   // can run on a guest worker that will later take unrelated work.
@@ -3288,6 +3325,13 @@ void* show_swaps(void*) {
     bool superseded_evented = false;
     {
       std::unique_lock<std::mutex> hold(g_swaps_lock);
+      if (limit_swap_lead()) {
+        // All exits, including blanking and failed presentation, re-enter here.
+        // Wake a producer even when taking the last pending picture.
+        const bool was_late = g_late_swap.surface != 0;
+        g_late_swap = {};
+        if (was_late) g_swaps_changed.notify_all();
+      }
       while (g_swaps.empty()) {
         if (!settle) {
           g_swaps_changed.wait(hold);
@@ -3303,6 +3347,8 @@ void* show_swaps(void*) {
       }
       swap = std::move(g_swaps.front());
       g_swaps.pop_front();
+      if (limit_swap_lead() && identity::mac() && shown.empty() && g_front_on_host.load())
+        g_late_swap.took(swap, frames_now_ns(), hostlink::g_refresh_hz);
       if (!g_swaps.empty() && identity::mac()) g_swaps_changed.notify_all();
       superseded_evented =
           !g_front_on_host.load() &&
@@ -3449,18 +3495,44 @@ uint64_t swap_event_name(uint32_t port) {
 // Under g_swaps_lock. The caller releases dropped references after unlocking.
 void enqueue_swap(Swap& swap, std::unique_lock<std::mutex>& hold, std::vector<Swap>& dropped) {
   // Replacing a pending picture cannot cancel its GPU work. On macOS give the
-  // display worker at most one refresh to take it before accepting more work.
+  // display worker one refresh by default to take it before accepting more work.
   // Both frames must be eventless: presentable also covers evented layers.
   static uint64_t generation = 0;
   const uint64_t pair = ++generation;
+  if (limit_swap_lead() && g_swaps.empty() && g_late_swap.surface && identity::mac() && g_front_on_host.load()) {
+    // Publish first. Only pace the producer of the *next* composition while
+    // the worker still owns a picture that already missed a whole refresh.
+    // On timeout this swap stays queued. Normal replacement rules still apply.
+    if (uint64_t debt = g_late_swap.budget(swap, hostlink::g_refresh_hz)) {
+      g_swaps.push_back(std::move(swap));
+      g_swaps_changed.notify_all();
+      g_swaps_changed.wait_for(hold, std::chrono::nanoseconds(debt), [pair] {
+        return !g_late_swap.surface || g_swaps.size() != 1 || generation != pair;
+      });
+      return;
+    }
+  }
   if (swap.presentable && is_eventless_swap(swap) && g_swaps.size() == 1 &&
       is_eventless_swap(g_swaps.front()) && identity::mac()) {
+    const int hz = std::max(60, hostlink::g_refresh_hz);
+    int64_t budget_ns = 1000000000 / hz;
+#ifdef IDROID_TEST_MAC_SWAP_GRACE
+    // Experimental. A busy display worker can still be posting the
+    // previous picture when two distinct pages compete for one pending slot.
+    // Only give the older one another turn if it has already queued for a
+    // full period. Keep the producer's wait within the existing 60 Hz bound.
+    const auto& old = g_swaps.front();
+    if (hz > 60 && old.presentable && old.surface && swap.surface && old.surface != swap.surface &&
+        !Composer::composes(old) && !Composer::composes(swap) && old.queued_ns &&
+        swap.queued_ns >= old.queued_ns && swap.queued_ns - old.queued_ns >= uint64_t(budget_ns)) {
+      budget_ns = std::min<int64_t>(2 * budget_ns, 1000000000 / 60);
+    }
+#endif
     g_swaps.push_back(std::move(swap));
     g_swaps_changed.notify_all();
-    const int hz = std::max(60, hostlink::g_refresh_hz);
     // A take or blank changes the length. Another enqueue can restore it,
     // even with the same two IOSurface IDs, so check the generation too.
-    if (!g_swaps_changed.wait_for(hold, std::chrono::nanoseconds(1000000000 / hz), [pair] {
+    if (!g_swaps_changed.wait_for(hold, std::chrono::nanoseconds(budget_ns), [pair] {
           return g_swaps.size() != 2 || generation != pair;
         })) {
       dropped.push_back(std::move(g_swaps.front()));
@@ -3497,6 +3569,7 @@ void swap_end(Swap swap) {
       if (uint32_t shown = g_composer.shown(swap)) present(swap.id, shown);
       return;
     }
+    g_late_swap = {};
     g_swaps.clear();
     pthread_t thread;
     if (create_host_thread(&thread, nullptr, show_swaps, nullptr) != 0) {
@@ -3635,6 +3708,7 @@ void reset_after_fork() {
   g_interest.clear();
   new (&g_swaps_changed) std::condition_variable();
   // (Left, not cleared: the references their layers hold are the parent's to give back.)
+  g_late_swap = {};
   new (&g_swaps) std::deque<Swap>();
   g_swaps_pid = 0;
   new (&g_cursor_image) CursorImage();

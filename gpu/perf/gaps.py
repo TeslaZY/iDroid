@@ -12,7 +12,7 @@ from present import presentations
 
 def report(pairs, min_ms):
     waits = sorted(shown - ready for shown, ready in pairs if ready is not None)
-    print(f"ready to present: {len(waits)}/{len(pairs)} frames", end="")
+    print(f"SF marker to present: {len(waits)}/{len(pairs)} frames", end="")
     if waits:
         p95 = waits[math.ceil(0.95 * len(waits)) - 1]
         print(f", median {statistics.median(waits) / 1e6:.2f} ms, p95 {p95 / 1e6:.2f} ms", end="")
@@ -24,7 +24,7 @@ def report(pairs, min_ms):
     for gap, start, end, ready in sorted(gaps, key=lambda row: -row[0])[:5]:
         wait = "unknown" if ready is None else f"{(end - ready) / 1e6:.2f} ms"
         print(f"  +{(start - origin) / 1e6:.2f} to +{(end - origin) / 1e6:.2f} ms: "
-              f"gap {gap / 1e6:.2f} ms, next buffer ready to present {wait}, presented at {end} ns")
+              f"gap {gap / 1e6:.2f} ms, next SF marker to present {wait}, presented at {end} ns")
 
 
 def main():
