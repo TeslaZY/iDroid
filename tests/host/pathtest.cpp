@@ -823,7 +823,7 @@ int main() {
     at("/private", jb1); rmdir(jb1);
   }
 
-  // Same-directory target-derived `.tmp` staged publication fallback vs ordinary hard links.
+  // Same-directory staged publication fallback vs ordinary hard links.
   {
     std::string stage_dir = std::string(root) + "/dir/stage";
     mkdir(stage_dir.c_str(), 0755);
@@ -962,6 +962,49 @@ int main() {
                          stage_dir + "/.codex-profile") &&
                check_pub(stage_dir + "/state.json.0141A7CB-DB86-459C-8C8F-C36D9E8B43E4",
                          stage_dir + "/state.json");
+
+    // Kimi Work publishes a lock with link(staging, lock) then removes staging.
+    // A second publisher cannot replace the winner, even with a different PID.
+    {
+      const std::string lock = stage_dir + "/state-root.lock";
+      const std::string uuid = "8e5cd263-594b-4f71-9ac1-0de26bcb851c";
+      const std::string a = lock + ".publishing-673-1798404004000-" + uuid;
+      const std::string b = lock + ".publishing-742-1798404004001-" + uuid;
+      std::string got;
+      bool ok = write_file_str(a, "first", 5) && write_file_str(b, "other", 5) &&
+                path::link_fallback(a.c_str(), lock.c_str(), EROFS) == EROFS &&
+                path::link_fallback(a.c_str(), lock.c_str(), EACCES) == 0 &&
+                unlink(a.c_str()) == 0 &&
+                path::link_fallback(b.c_str(), lock.c_str(), EPERM) == EEXIST &&
+                read_file_str(lock, got) && got == "first" &&
+                read_file_str(b, got) && got == "other";
+      unlink(a.c_str());
+      unlink(b.c_str());
+      unlink(lock.c_str());
+
+      auto refused = [&](const std::string& source) {
+        if (!write_file_str(source, "x", 1)) return false;
+        int rc = path::link_fallback(source.c_str(), lock.c_str(), EACCES);
+        unlink(source.c_str());
+        return rc == EACCES && access(lock.c_str(), F_OK) != 0 && errno == ENOENT;
+      };
+      ok = ok && refused(lock + ".publishing--1798404004000-" + uuid) &&
+           refused(lock + ".publishing-0-1798404004000-" + uuid) &&
+           refused(lock + ".publishing-12345678901-1798404004000-" + uuid) &&
+           refused(lock + ".publishing-12x-1798404004000-" + uuid) &&
+           refused(lock + ".publishing-123-179840400400x-" + uuid) &&
+           refused(lock + ".publishing-123-12-" + uuid) &&
+           refused(lock + ".publishing-123-1798404004000-bad") &&
+           refused(a + ".extra") &&
+           refused(lock + ".other.publishing-123-1798404004000-" + uuid) &&
+           refused(std::string(root) + "/other/state-root.lock.publishing-123-1798404004000-" + uuid);
+      if (!ok) {
+        fprintf(stderr, "FAIL staged .publishing lock checks\n");
+        ++failures;
+      } else {
+        printf("ok staged .publishing lock checks\n");
+      }
+    }
 
     // 3. Ordinary, non-matching `.tmp`, cross-dir, malformed, symlink, dir, out-of-root, WebKit,
     //    and multi-linked sources must NOT silently copy.
