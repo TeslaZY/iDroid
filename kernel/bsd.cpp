@@ -4979,7 +4979,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       if (strcmp(policy, "Sandbox") == 0 && (call == 0 || call == 1 || call == 0x1e)) {
         // sandbox_apply_bytecode, sandbox_init_with_parameters, sandbox_init_from_pid: the
-        // process enters a sandbox.
+        // process enters a sandbox. Its profile is not read from the call (compiled, Apple's
+        // format); sandbox-exec's text (sandbox::exec_profile) gives the file-write rules that
+        // are enforced of it.
+        sandbox::apply_profile();
         proc::set_sandboxed();
         return Sys::ok();
       }

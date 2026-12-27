@@ -31,6 +31,7 @@
 #include "path.h"
 #include "proc.h"
 #include "trap.h"
+#include "udif.h"
 
 namespace idroid { extern char g_exe_path[1024]; }
 
@@ -640,7 +641,7 @@ char** answer(const std::string& out, const std::string& err, int code, const ch
 
 // hdiutil info: the images attached, as hdiutil lists them (text, or -plist).
 std::string info(bool plist) {
-  std::vector<trap::AttachedVolume> vols(kMaxListed);  // not on the signal stack: 1.3 KB each
+  std::vector<trap::AttachedVolume> vols(kMaxListed);  // not on the signal stack: 1.6 KB each
   int n = trap::list_volumes(vols.data(), kMaxListed);
   std::string out;
   if (plist) {
@@ -682,6 +683,139 @@ std::string info(bool plist) {
   return out;
 }
 
+// The attached volume `target` names (its mount point, or diskN, diskNs1 with or without
+// /dev/: what attach printed), its mount point into `on` and its own name into `name`; false
+// for anything else.
+static bool attached_volume(const char* target, char* on, size_t cap, std::string* name = nullptr) {
+  on[0] = 0;
+  bool device = strncmp(target, "disk", 4) == 0 || strncmp(target, "/dev/", 5) == 0;
+  int dn = device ? disk_id(target) : -1;
+  if (device && dn < 0) return false;
+  if (!device) {
+    char host[path::kMax], guest[path::kMax];
+    if (path::resolve(target, false, host, guest) != 0) return false;
+    snprintf(on, cap, "%s", guest);
+  }
+  std::vector<trap::AttachedVolume> vols(kMaxListed);
+  int count = trap::list_volumes(vols.data(), kMaxListed);
+  for (int i = 0; i < count; ++i) {
+    bool match = device ? 4 + (vols[i].fsid - 0x1000010) == dn : strcmp(vols[i].on, on) == 0;
+    if (!match) continue;
+    snprintf(on, cap, "%s", vols[i].on);
+    if (name) *name = vols[i].name[0] ? vols[i].name : strrchr(vols[i].on, '/') + 1;
+    return trap::is_volume(on);
+  }
+  return false;
+}
+
+// hdiutil imageinfo -format: the format of the disk image at guest path `image`, as hdiutil
+// names it, or "" for a file that is not one. From the image (Apple's published UDIF layout,
+// TN1150 and the "koly" trailer; no code of Apple's): a sparse bundle (UDSB) or sparse image
+// (its "sprs" header: UDSP); a UDIF image by its 512-byte "koly" trailer, whose XML property
+// list's blkx entries ("mish" block tables, from offset 0xCC 40-byte chunks, their type first)
+// say how its data is compressed: ADC UDCO, zlib UDZO, bzip2 UDBZ, LZFSE ULFO, LZMA ULMO,
+// none UDRO. One whose property list or block tables cannot be read is not recognized.
+static std::string image_format(const char* image) {
+  char host[path::kMax], guest[path::kMax];
+  if (path::resolve(image, true, host, guest) != 0) return "";
+  struct stat st;
+  if (stat(host, &st) != 0) return "";
+  if (S_ISDIR(st.st_mode)) return ends_with(guest, ".sparsebundle") ? "UDSB" : "";
+  if (!S_ISREG(st.st_mode) || st.st_size < 512) return "";
+  int fd = open(host, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return "";
+  unsigned char head[4], koly[512];
+  bool sparse = pread(fd, head, 4, 0) == 4 && memcmp(head, "sprs", 4) == 0;
+  bool udif = pread(fd, koly, 512, st.st_size - 512) == 512 && memcmp(koly, "koly", 4) == 0;
+  std::string xml;
+  if (udif) {
+    uint64_t off = be64(koly + 0xD8), len = be64(koly + 0xE0);
+    if (len > 0 && len <= (64u << 20) && off + len <= uint64_t(st.st_size)) {
+      xml.resize(len);
+      if (pread(fd, xml.data(), len, off) != static_cast<ssize_t>(len)) xml.clear();
+    }
+  }
+  close(fd);
+  if (sparse) return "UDSP";
+  if (!udif) return "";
+  return udif_format(xml);
+}
+
+// diskutil info [-plist], eject, unmount [force] and unmountDisk [force] of an attached volume
+// (attached_volume): answered here (run_diskutil). Anything else is diskutil's own.
+static bool plan_diskutil(const char* const* argv, ExecRequest& request) {
+  if (!argv[0] || !argv[1]) return false;
+  std::string verb = argv[1];
+  bool info = verb == "info" || verb == "information";
+  if (!info && verb != "eject" && verb != "unmount" && verb != "umount" && verb != "unmountDisk" && verb != "umountDisk")
+    return false;
+  bool plist = false, force = false;
+  const char* target = nullptr;
+  for (int i = 2; argv[i]; ++i) {
+    if (strcmp(argv[i], "-plist") == 0) plist = true;
+    else if (strcmp(argv[i], "force") == 0) force = true;
+    else if (argv[i][0] == '-') return false;  // an option diskutil's own answer may need
+    else if (target) return false;
+    else target = argv[i];
+  }
+  char on[path::kMax];
+  if (!target || !attached_volume(target, on, sizeof on)) return false;
+  request = {};
+  request.verb = argv[1];
+  request.target = target;
+  request.plist = plist;
+  request.force = force;
+  request.diskutil = true;
+  return true;
+}
+
+static char** run_diskutil(const ExecRequest& request) {
+  char on[path::kMax];
+  std::string name;
+  if (!attached_volume(request.target, on, sizeof on, &name))
+    return answer("", std::string("Could not find disk: ") + request.target + "\n", 1, nullptr);
+  int n = disk_number(on);
+  std::string id = "disk" + std::to_string(n) + "s1";
+  if (strcmp(request.verb, "info") == 0 || strcmp(request.verb, "information") == 0) {
+    if (request.plist)
+      return answer("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                    "<plist version=\"1.0\">\n<dict>\n"
+                    "\t<key>DeviceIdentifier</key>\n\t<string>" + id + "</string>\n"
+                    "\t<key>DeviceNode</key>\n\t<string>/dev/" + id + "</string>\n"
+                    "\t<key>Ejectable</key>\n\t<true/>\n"
+                    "\t<key>FilesystemType</key>\n\t<string>apfs</string>\n"
+                    "\t<key>MountPoint</key>\n\t<string>" + xml_escape(on) + "</string>\n"
+                    "\t<key>ParentWholeDisk</key>\n\t<string>disk" + std::to_string(n) + "</string>\n"
+                    "\t<key>RemovableMedia</key>\n\t<true/>\n"
+                    "\t<key>VolumeName</key>\n\t<string>" + xml_escape(name) + "</string>\n"
+                    "\t<key>Writable</key>\n\t<false/>\n"
+                    "</dict>\n</plist>\n", "", 0, nullptr);
+    return answer("   Device Identifier:         " + id + "\n"
+                  "   Device Node:               /dev/" + id + "\n"
+                  "   Part of Whole:             disk" + std::to_string(n) + "\n\n"
+                  "   Volume Name:               " + name + "\n"
+                  "   Mounted:                   Yes\n"
+                  "   Mount Point:               " + on + "\n\n"
+                  "   File System Personality:   APFS\n"
+                  "   Read-Only Volume:          Yes\n"
+                  "   Ejectable:                 Yes\n", "", 0, nullptr);
+  }
+  // eject, unmount, unmountDisk: as hdiutil detach (a busy volume refused unless forced).
+  bool eject = strcmp(request.verb, "eject") == 0;
+  bool whole = strncmp(request.verb, "unmountDisk", 11) == 0 || strncmp(request.verb, "umountDisk", 10) == 0;
+  if (int e = detach(on, request.force)) {
+    std::string why = e == d::EBUSY_ ? "at least one volume could not be unmounted" : "failed";
+    return answer("", std::string(eject ? "Disk " : "Volume ") + on + " " + (eject ? "failed to eject" : "failed to unmount") +
+                  ": " + why + "\n", 1, nullptr);
+  }
+  std::string out = eject ? "Disk " + std::string(on) + " ejected\n"
+                    : whole ? "Unmount of all volumes on disk" + std::to_string(n) + " was successful\n"
+                            : "Volume " + name + " on " + id + " " + (request.force ? "force " : "") + "unmounted\n";
+  return answer(out, "", 0, "com.apple.system.kernel.unmount");
+}
+
 // diskarbitrationd's probes of the internal disk's APFS volumes, which no tool here can read
 // (there is no /dev/rdisk): "apfs.util -p disk0s1s1 removable readonly" (the volume's name,
 // FSUR_RECOGNIZED), "apfs.util -k disk0s1s1" (its UUID, FSUR_IO_SUCCESS) and "fsck_apfs -q
@@ -706,9 +840,24 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
     request.target = dev;
     return true;
   }
+  if (strcmp(exe, "/usr/sbin/diskutil") == 0) return plan_diskutil(argv, request);
   if (strcmp(exe, "/usr/bin/hdiutil") != 0) return false;
   if (!argv[0] || !argv[1]) return false;
   std::string verb = argv[1];
+  if (verb == "imageinfo") {
+    // Only -format (Homebrew's question): the full report is hdiutil's own, which fails here.
+    bool format = false;
+    const char* image = nullptr;
+    for (int i = 2; argv[i]; ++i) {
+      if (strcmp(argv[i], "-format") == 0) format = true;
+      else if (argv[i][0] != '-') image = argv[i];
+    }
+    if (!format || !image) return false;
+    request = {};
+    request.verb = argv[1];
+    request.target = image;
+    return true;
+  }
   bool attaching = verb == "attach" || verb == "mount";
   bool detaching = verb == "detach" || verb == "eject" || verb == "unmount";
   if (verb == "info") {
@@ -720,7 +869,7 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
   }
   if (!attaching && !detaching) return false;
 
-  bool plist = false, quiet = false, browse = true, force = false;
+  bool plist = false, quiet = false, browse = true, force = false, random = false;
   const char* mount_point = nullptr;
   const char* mount_root = nullptr;
   const char* target = nullptr;
@@ -734,6 +883,10 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
       else if (a == "nobrowse") browse = false;
       else if (a == "mountpoint" && argv[i + 1]) mount_point = argv[++i];
       else if (a == "mountroot" && argv[i + 1]) mount_root = argv[++i];
+      else if (a == "mountrandom" && argv[i + 1]) {
+        mount_root = argv[++i];
+        random = true;
+      }
       else if ((a == "shadow" || a == "drivekey" || a == "section" || a == "owners" || a == "imagekey" ||
                 a == "recover" || a == "cacert" || a == "encryption" || a == "certificate" || a == "pubkey") &&
                argv[i + 1] && argv[i + 1][0] != '-')
@@ -745,12 +898,19 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
   if (!target) return false;
 
   request = {argv[1], target, mount_point, mount_root, attaching, plist, quiet, browse, force};
+  request.mount_random = random;
   return true;
 }
 
 [[gnu::noinline]] char** run_exec(const ExecRequest& request) {
-  auto [verb, target, mount_point, mount_root, attaching, plist, quiet, browse, force] = request;
+  auto [verb, target, mount_point, mount_root, attaching, plist, quiet, browse, force, diskutil, mount_random] = request;
+  if (diskutil) return run_diskutil(request);
   if (strcmp(verb, "info") == 0) return answer(info(plist), "", 0, nullptr);
+  if (strcmp(verb, "imageinfo") == 0) {
+    std::string format = image_format(target);
+    if (format.empty()) return answer("", "hdiutil: imageinfo failed - image not recognized\n", 1, nullptr);
+    return answer(format + "\n", "", 0, nullptr);
+  }
   if (verb[0] == '-') {  // apfs_probe
     std::string name, uuid;
     iokit::apfs_volume(target, &name, &uuid);
@@ -764,7 +924,17 @@ const char* apfs_probe(const char* exe, const char* const* argv) {
   if (attaching) {
     char on[path::kMax], msg[1024];
     std::string mp;
-    if (!mount_point && mount_root) {
+    if (!mount_point && mount_root && mount_random) {
+      // -mountrandom DIR: a new folder of a random name in DIR. Volumes are in /Volumes only
+      // (attach): DIR elsewhere (Homebrew's is a temporary folder) leaves the place
+      // /Volumes/NAME, which -plist names as the mount point, as hdiutil names the one it made.
+      char host[path::kMax], guest[path::kMax], token[2 * kTokenBytes + 1];
+      if (path::resolve(mount_root, false, host, guest) == 0 && strcmp(guest, "/Volumes") == 0 &&
+          make_token(token, sizeof token)) {
+        mp = std::string("/Volumes/dmg.") + std::string(token, 6);
+        mount_point = mp.c_str();
+      }
+    } else if (!mount_point && mount_root) {
       // NAME under the root: the volume's name is not known yet; the image's is near it.
       std::string base = target;
       size_t s = base.rfind('/');

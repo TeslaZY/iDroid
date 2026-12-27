@@ -32,7 +32,15 @@
 // Who asks for it: hdiutil attach/detach (its exec is answered here: plan_exec) and
 // DiskImageMounter (a double-click on an image in Finder, `open X.dmg`): its open of the
 // image attaches it, and then it becomes a shell that announces the volume and opens it.
-// hdiutil info lists the images attached. Encrypted images are refused with a message.
+// hdiutil info lists the images attached, and hdiutil imageinfo -format names an image's format
+// (read here from the image: UDIF's trailer and block table, a sparse image's header). Encrypted
+// images are refused with a message.
+//
+// Homebrew's casks (unpack_strategy/dmg.rb) ask hdiutil imageinfo -format whether a download is
+// a disk image, attach it with -plist -nobrowse -readonly -mountrandom DIR, and eject it with
+// diskutil info -plist and diskutil eject (diskutil unmount force on the last try). diskutil
+// knows no disk here (there are no block devices), so its info, eject, unmount and unmountDisk
+// of an attached volume are answered here too; any other diskutil runs as it is.
 #pragma once
 #include <cstddef>
 #include <cstring>
@@ -135,6 +143,9 @@ int detach(const char* on, bool force);
 struct ExecRequest {
   const char *verb = nullptr, *target = nullptr, *mount_point = nullptr, *mount_root = nullptr;
   bool attaching = false, plist = false, quiet = false, browse = true, force = false;
+  // diskutil's info, eject or unmount of an attached volume (target: its mount point), not
+  // hdiutil's; mount_random: hdiutil attach -mountrandom (mount_root its folder).
+  bool diskutil = false, mount_random = false;
 };
 bool plan_exec(const char* path, const char* const* argv, ExecRequest& request);
 char** run_exec(const ExecRequest& request);  // argv for /bin/sh to print the result
