@@ -105,3 +105,4 @@ Runtime-allow-default-layout-for-indexed-4096x2176-B.patch
 Runtime-match-heap-image-queries-to-color-layout-at-.patch
 Runtime-prefer-ordered-color-reads-on-the-verified-M.patch
 Runtime-pair-cached-BGRA-surface-and-snapshot-layout.patch
+Runtime-use-a-second-Vulkan-queue-for-presenting-on-.patch
