@@ -15,7 +15,8 @@
 #include <unistd.h>
 
 static CFFileDescriptorRef client;
-enum { kPendingLimit = 3 };  // One each for input source, clipboard and menu queries.
+extern char mac_browser_state(void);
+enum { kPendingLimit = 4 };  // Input source, clipboard, menu and gesture queries.
 static unsigned pending;
 static TISInputSourceRef original, hex;
 static bool enabled_here, active;
@@ -240,6 +241,10 @@ static void request(CFFileDescriptorRef ref, CFOptionFlags flags, void *info) {
       if (begin()) confirm_layout(NULL, NULL);
       else finish();
       return;
+    }
+    if (byte == 'B') {
+      char state = mac_browser_state();
+      (void)write(fd, &state, 1);
     }
     if (byte == 'M') menu_bar(fd);
     if (byte == 'G' || byte == 'P') clipboard(fd, byte == 'G');

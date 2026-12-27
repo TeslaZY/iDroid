@@ -107,6 +107,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final boolean homeView;
     private final boolean watch;
     private final boolean mac;
+    PadFocus absolutePad;
     /** What the pen means here: an Apple Pencil on an iPad, a mouse on an iPhone or a Mac (PenState). */
     private final PenState pen;
     /** pen.mouse() and pen.pencil(), read on every sample. */
@@ -2984,6 +2985,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     @Override public boolean onCapturedPointerEvent(MotionEvent e) {
+        if (mac && absolutePad != null && absolutePad.event(e)) return true;
         if (watch || mac) return false;
         if (e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && link.gamepad.touch(e)) return true;
         return Mouse.motion(e) && mouseEvent(e, true);
@@ -3007,6 +3009,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private void updateMouseCapture() {
+        // Mac absolute pad capture is owned by PadFocus, not the iOS mouse slots.
+        if (mac) return;
         if (!mice.shouldCapture()) {
             if (hasPointerCapture()) releasePointerCapture();
         } else if (!hasPointerCapture() && hasWindowFocus()) {

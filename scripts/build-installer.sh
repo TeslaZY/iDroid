@@ -79,7 +79,7 @@ codesign -f -s - "$O/idroid-status-bar.dylib"
 # User-session input source for the Mac key bar.
 xcrun -sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -Os -Wall \
   -framework Carbon -framework CoreFoundation -framework ApplicationServices -framework CoreGraphics \
-  guest/panel/mac-input.c -o "$O/idroid-mac-input"
+  -framework AppKit guest/panel/mac-input.c guest/panel/mac-browser.m -o "$O/idroid-mac-input"
 codesign -f -s - "$O/idroid-mac-input"
 
 # Stage both stopwatch libraries with the other app adapters for the APK job.

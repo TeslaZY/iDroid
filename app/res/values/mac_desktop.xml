@@ -1,5 +1,9 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
+    <string name="mac_pad_capture">Capture pad</string>
+    <string name="mac_pad_release">Release input</string>
+    <string name="mac_pad_resume">Recapture</string>
+    <string name="mac_pad_restored">Original input mode restored.</string>
     <string name="settings_mac_mouse">Touch as mouse</string>
     <string name="settings_mac_mouse_detail">In Touch as mouse, tap to click or slide to drag. Tap with two fingers to right-click or slide them to scroll. Hold the pointer button on the key bar to choose a mode.</string>
     <string name="settings_mac_shift_input_source">Tap Shift to switch input sources</string>

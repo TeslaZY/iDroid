@@ -209,6 +209,7 @@ public class MainActivity extends Activity {
     private android.widget.FrameLayout macRoot;
     private int lastDensityDpi;
     private MacControls macControls;
+    private PadFocus padFocus;
     private KeyboardCapture keyCapture;  // macOS: the whole keyboard while in front
     private TvControls tvControls;
     private ExternalDisplay external;
@@ -262,6 +263,7 @@ public class MainActivity extends Activity {
             @Override
             public void onExternalDisplayChanged(boolean available, boolean active, String label) {
                 if (macControls != null) macControls.setExternalDisplay(available, active, label);
+                if (padFocus != null) padFocus.update(resumed, active);
                 syncDisplayRefreshRate();
                 if (!active && keepingMacPresentation) {
                     // Let the display callback finish dismissing its window first.
@@ -293,8 +295,11 @@ public class MainActivity extends Activity {
         macControls = newMacControls();
         all.addView(macControls);
         keyCapture = new KeyboardCapture(this, (code, down) -> {
+            if (padFocus != null && padFocus.ctrl(code, down)) return;
             if (macControls != null) macControls.handleRawKey(code, down);
         });
+        if (Build.VERSION.SDK_INT >= 37)
+            panel.absolutePad = padFocus = new PadFocus(this, all, panel, () -> link, this::syncKeyCapture);
         return all;
     }
 
@@ -767,6 +772,7 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
+        if (padFocus != null && padFocus.ctrl(e)) return true;
         if (tv) {
             int code = e.getKeyCode();
             // Apple TV outputs fixed-level HDMI; let Android handle volume/mute keys from both
@@ -845,8 +851,14 @@ public class MainActivity extends Activity {
         }
     }
 
+    @Override public void onPointerCaptureChanged(boolean captured) {
+        super.onPointerCaptureChanged(captured);
+        if (padFocus != null) padFocus.capture(captured);
+    }
+
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        if (padFocus != null && padFocus.event(e)) return true;
         if (!watch && !mac && e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e)) return true;
         boolean wakeAfter = macControls != null && macControls.onPhoneTouchBeforeDispatch(e);
         boolean handled = super.dispatchTouchEvent(e);
@@ -856,6 +868,7 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
+        if (padFocus != null && padFocus.event(e)) return true;
         int action = e.getActionMasked();
         if (macControls != null && (action == MotionEvent.ACTION_SCROLL
                 || action == MotionEvent.ACTION_BUTTON_PRESS || action == MotionEvent.ACTION_BUTTON_RELEASE))
@@ -893,8 +906,11 @@ public class MainActivity extends Activity {
 
     /** The keyboard is macOS's while either of its windows, here or external, has the focus. */
     private void syncKeyCapture() {
+        if (padFocus != null)
+            padFocus.update(resumed, external != null && external.activeDisplay() != null);
         if (keyCapture != null)
-            keyCapture.focus(resumed && panelHasFocus() && !isInPictureInPictureMode());
+            keyCapture.focus(resumed && panelHasFocus() && !isInPictureInPictureMode()
+                    && (padFocus == null || !padFocus.releaseKeys()));
     }
 
     private void inputFocus(boolean focused) {
@@ -2130,6 +2146,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (padFocus != null) padFocus.dispose();
         releaseMacPresentation();
         // A replacement activity owns the guest now: a settling lock or deferred
         // link stop from this one must not lock its guest or retire its link.
