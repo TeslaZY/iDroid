@@ -16,7 +16,7 @@ Signed-off-by: TeslaZY <TeslaZY@outlook.com>
  4 files changed, 42 insertions(+), 3 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 3f57526218cf9faf04207757eb80e5f77202c5c7..4046123c848748588bcc4dffe3d5bca959ffd297 100644
+index e7492db170cac5abb89a75666c83ef21a46b9a93..358f13b94faa834a94b2aea977909bdb3fa7fbdb 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -8524,7 +8524,7 @@ impl RenderCommandEncoder {

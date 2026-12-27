@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Existing pending-write and target-wakeup fixtures, without GPU or firmware."""
+"""Surface write ordering and target wakeup without GPU or firmware."""
 from pathlib import Path
 import os
 import subprocess
@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 class SurfaceWritesTest(unittest.TestCase):
     def test_existing_surface_and_queue_waiter_fixtures(self):
         with tempfile.TemporaryDirectory() as temporary:
-            for name in ('surfacewritestest', 'queuewaiterstest'):
+            for name in ('surfacewritestest', 'queuewaiterstest', 'privatesurfacewritestest'):
                 with self.subTest(name=name):
                     output = str(Path(temporary) / name)
                     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O1', '-UNDEBUG',

@@ -30,6 +30,8 @@ drivers). For build instructions, architecture overview, and test commands, see
   covers the stock driver fault, recovery steps, and on-device tests in Chinese.
 - [4K snapshots and window dragging on Xring O3](xring-o3-stage-preload.md)
   covers GPU timestamps, the isolated seed pass and on-device presentation measurements in Chinese.
+- [IOSurface release stalls and inverted app icons on Xring O3](xring-o3-surface-release-and-preload.md)
+  covers reply processing, dynamic viewport restoration and on-device comparisons in Chinese.
 - [GPU device loss recovery guide (Chinese)](xring-o3-device-loss-recovery.md) — recovery steps,
   the first fault record, and the evidence to capture if the desktop freezes again.
 - [ARM Mali through Mesa's PanVK](mali-panvk.md) — the bundled PanVK driver built from

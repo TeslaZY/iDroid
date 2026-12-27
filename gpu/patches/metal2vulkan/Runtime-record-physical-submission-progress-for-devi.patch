@@ -1,0 +1,315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Fri, 25 Dec 2026 14:39:09 +0800
+Subject: [PATCH] Runtime: record physical submission progress for device
+ faults
+
+Keep a bounded opt-in history of the guest segments and progress signals passed to Vulkan. Print it before querying device fault information, including the status of a submit that failed or had not returned.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs    |   4 +-
+ crates/metal2vulkan-runtime/src/fault.rs      | 180 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/submit.rs     |  14 ++
+ .../src/tests/one_path.rs                     |   5 +
+ 4 files changed, 201 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 89937cd5c7a2206a830d3d4496878a338ee02ee5..ddaaba41065178e16ea89bd8a2978012c2d25c8e 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -868,6 +868,7 @@ pub(crate) struct Handlers {
+ 
+ /// A committed command buffer on its way through the submit thread.
+ pub(crate) struct Pending {
++    pub(crate) tag: u64,
+     /// Its place in the device's commit order.
+     pub(crate) seq: u64,
+     /// The first segment not yet submitted.
+@@ -1533,7 +1534,9 @@ impl CommandBuffer {
+         // it keeps (`crate::memory::Wait`).
+         core.pool
+             .committed(seq, gpu.unbound.is_some(), state.times.kernel_start);
++        let tag = self.inner.tag.load(Relaxed);
+         let pending = Pending {
++            tag,
+             seq,
+             next: 0,
+             value: 0,
+@@ -1548,7 +1551,6 @@ impl CommandBuffer {
+         // One that runs: written into its queue's record for the fault report, under the work
+         // lock the report reads under.
+         if !work.lost() && ended.is_none() {
+-            let tag = self.inner.tag.load(Relaxed);
+             let at = state.times.kernel_start;
+             state.recent = (self.inner.queue.recent).committed(tag, at, &self.inner.binds);
+         }
+diff --git a/crates/metal2vulkan-runtime/src/fault.rs b/crates/metal2vulkan-runtime/src/fault.rs
+index 6a33aee639ed339d60d02de861ff12f5f5460760..fcb1d0cf001e248f089244ef82a2f275e4987eda 100644
+--- a/crates/metal2vulkan-runtime/src/fault.rs
++++ b/crates/metal2vulkan-runtime/src/fault.rs
+@@ -16,7 +16,182 @@ use std::collections::{HashMap, VecDeque};
+ use std::fmt;
+ use std::sync::atomic::AtomicU64;
+ use std::sync::atomic::Ordering::Relaxed;
+-use std::sync::Mutex;
++use std::sync::{Mutex, OnceLock};
++
++pub(crate) fn submission_trace_enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var_os("M2V_TRACE_FAULT_SUBMITS").is_some())
++}
++
++const SUBMITS_KEPT: usize = 64;
++const COMMANDS_KEPT: usize = 64;
++
++#[derive(Default)]
++pub(crate) struct Submissions(VecDeque<Submission>);
++
++struct Submission {
++    at: u64,
++    commands: usize,
++    segments: Vec<SubmittedSegment>,
++    progress: Option<u64>,
++    result: Option<Result<(), vk::Result>>,
++}
++
++#[derive(Debug, PartialEq, Eq)]
++struct SubmittedSegment {
++    tag: u64,
++    seq: u64,
++    segment: usize,
++    /// The first progress signal at or after this command in this call.
++    /// Commands in the same submit info share its signal.
++    progress: Option<u64>,
++}
++
++impl Submissions {
++    pub(crate) fn record(
++        &mut self,
++        at: u64,
++        part: &[crate::submit::Staged],
++        timeline: vk::Semaphore,
++    ) {
++        let signal = |stage: &crate::submit::Staged| {
++            stage
++                .signals
++                .iter()
++                .find(|signal| signal.semaphore == timeline)
++                .map(|signal| signal.value)
++        };
++        let commands = part.iter().filter(|stage| stage.command.is_some()).count();
++        let mut segments = Vec::new();
++        let mut remaining = part
++            .iter()
++            .filter(|stage| stage.command.is_some() && stage.segment.is_some())
++            .count();
++        let mut progress = None;
++        let mut completion = None;
++        let mut found_tail = false;
++        // Stages merged into the same submit info share its completion signal. An
++        // earlier stage is covered by the next progress signal, even if it ends a
++        // separate info. Stages after the final signal have no matching progress.
++        for stage in part.iter().rev() {
++            if let Some(value) = signal(stage) {
++                progress = Some(value);
++            }
++            if stage.command.is_some() && !found_tail {
++                completion = progress;
++                found_tail = true;
++            }
++            if let (Some(_), Some((seq, segment))) = (stage.command, stage.segment) {
++                remaining -= 1;
++                if remaining < COMMANDS_KEPT {
++                    segments.push(SubmittedSegment {
++                        tag: stage.tag,
++                        seq,
++                        segment,
++                        progress,
++                    });
++                }
++            }
++        }
++        segments.reverse();
++        if self.0.len() == SUBMITS_KEPT {
++            self.0.pop_front();
++        }
++        self.0.push_back(Submission {
++            at,
++            commands,
++            segments,
++            progress: completion,
++            result: None,
++        });
++    }
++
++    pub(crate) fn returned(&mut self, result: Result<(), vk::Result>) {
++        // Calls are serialized by the Vulkan queue lock. Fault reporting only reads.
++        if let Some(last) = self.0.back_mut() {
++            last.result = Some(result);
++        }
++    }
++
++    fn log(&self, completed: u64) {
++        for submit in &self.0 {
++            if matches!(submit.result, Some(Ok(())))
++                && submit.progress.is_some_and(|value| value <= completed)
++            {
++                continue;
++            }
++            eprintln!(
++                "metal2vulkan: fault submit at {} ns: result={:?}, progress={:?}, commands={}, guest_segments={:?}",
++                submit.at, submit.result, submit.progress, submit.commands, submit.segments,
++            );
++        }
++    }
++}
++
++#[test]
++fn fault_submissions_follow_physical_progress() {
++    use crate::submit::Staged;
++    use ash::vk::Handle;
++
++    let timeline = vk::Semaphore::from_raw(9);
++    let signal = |value| {
++        vk::SemaphoreSubmitInfo::default()
++            .semaphore(timeline)
++            .value(value)
++    };
++    let make = |segment, progress: Option<u64>| Staged {
++        command: Some(vk::CommandBufferSubmitInfo::default()),
++        tag: 77,
++        segment: Some((12, segment)),
++        signals: progress.map_or_else(Vec::new, |value| vec![signal(value)]),
++        ..Staged::default()
++    };
++    let runtime = Staged {
++        command: Some(vk::CommandBufferSubmitInfo::default()),
++        signals: vec![signal(11)],
++        ..Staged::default()
++    };
++    let withdrawn = Staged {
++        signals: vec![signal(12)],
++        ..Staged::default()
++    };
++    let part = [
++        make(0, None::<u64>),
++        runtime,
++        withdrawn,
++        make(1, Some(13)),
++        make(2, None),
++    ];
++    let mut trace = Submissions::default();
++    trace.record(123, &part, timeline);
++    let head = trace.0.back().unwrap();
++    assert_eq!(head.commands, 4);
++    assert_eq!(head.progress, None);
++    assert_eq!(head.result, None);
++    assert_eq!(
++        head.segments
++            .iter()
++            .map(|s| (s.tag, s.seq, s.segment, s.progress))
++            .collect::<Vec<_>>(),
++        [
++            (77, 12, 0, Some(11)),
++            (77, 12, 1, Some(13)),
++            (77, 12, 2, None)
++        ],
++    );
++    trace.returned(Err(vk::Result::ERROR_DEVICE_LOST));
++    assert_eq!(
++        trace.0.back().unwrap().result,
++        Some(Err(vk::Result::ERROR_DEVICE_LOST))
++    );
++    for at in 0..SUBMITS_KEPT {
++        trace.record(at as u64, &part[..4], timeline);
++        trace.returned(Ok(()));
++    }
++    assert_eq!(trace.0.len(), SUBMITS_KEPT);
++    assert_eq!(trace.0.front().unwrap().at, 0);
++    assert_eq!(trace.0.back().unwrap().progress, Some(13));
++}
+ 
+ /// The freed ranges a device keeps for its fault report ([`Spans`]), the oldest dropped first.
+ pub(crate) const FREED: usize = 1024;
+@@ -787,6 +962,9 @@ pub(crate) fn report(core: &Core, mut loss: DeviceLoss) -> DeviceLoss {
+             core.fault.is_some() && loss.result == vk::Result::ERROR_DEVICE_LOST,
+         );
+     }
++    if first && submission_trace_enabled() {
++        lock(&core.work.fault_submissions).log(core.done.completed());
++    }
+     loss.fault = (first && loss.result == vk::Result::ERROR_DEVICE_LOST)
+         .then(|| read(core))
+         .flatten()
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index beff058759ebbb829d3ad3285e028b93a807b502..2fa76164cf3f0fc02a2bc69feabfed461e48827f 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -202,6 +202,7 @@ pub(crate) mod waits {
+ 
+ /// The submit side: the FIFOs and the upload, and the submit thread's wake-up.
+ pub(crate) struct Work {
++    pub(crate) fault_submissions: Mutex<fault::Submissions>,
+     /// The work lock. Lock order: the work lock, then the staging lock ([`Work::staging`]); no
+     /// call takes the work lock while it holds the staging lock.
+     state: Mutex<WorkState>,
+@@ -972,6 +973,8 @@ pub(crate) struct Staged {
+     /// Originating guest `(seq, segment_index)`, cleared on OOM withdrawal before any replacement
+     /// runtime layout-transition upload command is attached.
+     pub(crate) segment: Option<(u64, usize)>,
++    /// Consumer tag captured at commit, valid when `segment` holds a guest segment.
++    pub(crate) tag: u64,
+     pub(crate) counted: Vec<(Arc<EventInner>, u64)>,
+     pub(crate) moves: Vec<vk::ImageMemoryBarrier2<'static>>,
+     /// Command buffer and its
+@@ -1137,6 +1140,7 @@ impl Work {
+                 region_waiters: 0,
+             }),
+             spans: Condvar::new(),
++            fault_submissions: Mutex::default(),
+             wake_at: AtomicU64::new(u64::MAX),
+             released: AtomicU64::new(0),
+             owed: Mutex::new(Vec::new()),
+@@ -2985,6 +2989,7 @@ impl WorkState {
+         // texture made while the segment waited (`crate::either`).
+         either::settle(counters, &segment.either);
+         let mut staged = stage(segment, at, &mut group.watch);
++        staged.tag = pending.tag;
+         if !segment.binary_waits.is_empty() {
+             let waits = segment.binary_waits.iter().map(|&(wait, _)| wait).collect();
+             staged.binary_waits = Some((Arc::clone(&entry.cb), waits));
+@@ -4541,7 +4546,16 @@ fn call(
+     // consumer drawable acquire binary semaphore (`CommandBuffer::acquire_drawable`), and every
+     // signal raises its semaphore; the queue is held. Only the last part takes an unsignaled
+     // fence with no outstanding submission.
++    let trace = fault::submission_trace_enabled();
++    if trace {
++        // Publish before entering the driver. The completion thread can observe a loss
++        // while the call is still in flight.
++        lock(&core.work.fault_submissions).record(began, part, core.done.progress);
++    }
+     let result = unsafe { queue_submit2(core, *queue, &infos, fence) };
++    if trace {
++        lock(&core.work.fault_submissions).returned(result);
++    }
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     std::thread::sleep(std::time::Duration::from_millis(
+         core.late_submits.load(Ordering::Relaxed),
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 5214cd5c5d1a8d6f44e25e0cc0b96e4e82407529..19b8f22ba76497eb5f0aaf03b8eb01bffe3ee1dc 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -94,6 +94,11 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/pass_trace.rs",
+         "std::env::var(\"M2V_TRACE_PASSES\")",
+     ),
++    // Diagnostics only: record who was submitted before the driver reports a fault.
++    (
++        "metal2vulkan-runtime/src/fault.rs",
++        "*ENABLED.get_or_init(|| std::env::var_os(\"M2V_TRACE_FAULT_SUBMITS\").is_some())",
++    ),
+     // Unified memory, decided by Vulkan's device type alone (rule 2).
+     (
+         "metal2vulkan-runtime/src/device.rs",

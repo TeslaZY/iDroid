@@ -89,7 +89,7 @@ final class WifiLink {
     private byte[] lastScans;
     private boolean fresh;
     private boolean freshScans;
-    private boolean refreshScanCache;
+    private boolean refreshFromAndroid;
     private int reportSeq, scanSeq;
     private LocalSocket socket;
     private boolean started = true;
@@ -156,13 +156,13 @@ final class WifiLink {
         if (cur != null) cur.publish();
     }
 
-    /** Re-read the scan cache when foreground location access is available again. */
-    static void refreshScansInForeground() {
+    /** Re-read the connection and scan cache when foreground location access is available again. */
+    static void refreshInForeground() {
         WifiLink cur = instance;
         if (cur == null) return;
         synchronized (cur.lock) {
             if (!cur.started) return;
-            cur.refreshScanCache = true;
+            cur.refreshFromAndroid = true;
             cur.lock.notifyAll();
         }
     }
@@ -846,9 +846,9 @@ final class WifiLink {
             byte[] packet = null;
             LocalSocket s;
             int seenPoke;
-            boolean readScanCache;
+            boolean refreshState;
             synchronized (lock) {
-                while (started && !fresh && !freshScans && !refreshScanCache) {
+                while (started && !fresh && !freshScans && !refreshFromAndroid) {
                     try {
                         lock.wait();
                     } catch (InterruptedException e) {
@@ -857,18 +857,22 @@ final class WifiLink {
                 }
                 if (!started) return;
                 seenPoke = pokeGen;
-                readScanCache = refreshScanCache;
-                refreshScanCache = false;
-                if (fresh && last != null) {
+                refreshState = refreshFromAndroid;
+                refreshFromAndroid = false;
+                if (!refreshState && fresh && last != null) {
                     packet = last;
                     fresh = false;
-                } else if (!readScanCache && freshScans && lastScans != null) {
+                } else if (!refreshState && freshScans && lastScans != null) {
                     packet = lastScans;
                     freshScans = false;
                 }
                 s = socket;
             }
-            if (readScanCache) publishScans();
+            if (refreshState) {
+                publish();
+                publishScans();
+                continue;
+            }
             if (packet == null) continue;
             try {
                 if (s == null) s = connect();

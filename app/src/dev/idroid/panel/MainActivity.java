@@ -209,6 +209,7 @@ public class MainActivity extends Activity {
     private KeyboardCapture keyCapture;  // macOS: the whole keyboard while in front
     private TvControls tvControls;
     private ExternalDisplay external;
+    private boolean keepingMacPresentation;
     private final ReturnKey returnKey = new ReturnKey();
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
     private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
@@ -251,6 +252,10 @@ public class MainActivity extends Activity {
             public void onExternalDisplayChanged(boolean available, boolean active, String label) {
                 if (macControls != null) macControls.setExternalDisplay(available, active, label);
                 syncDisplayRefreshRate();
+                if (!active && keepingMacPresentation) {
+                    // Let the display callback finish dismissing its window first.
+                    volumeHandler.post(MainActivity.this::releaseMacPresentation);
+                }
             }
 
             @Override
@@ -1390,7 +1395,7 @@ public class MainActivity extends Activity {
         }
         resumed = true;
         if (mac && external != null) external.resumed(true);
-        WifiLink.refreshScansInForeground();
+        WifiLink.refreshInForeground();
         refreshPowerState();
         bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
         syncGuestDisplay();
@@ -1511,6 +1516,8 @@ public class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         started = true;
+        boolean returningToPresentation = keepingMacPresentation;
+        keepingMacPresentation = false;
         startGeneration++;
         volumeHandler.removeCallbacks(stopLinkWhenLockSettles);  // back: the link stays
         linkRetiring = false;
@@ -1523,8 +1530,10 @@ public class MainActivity extends Activity {
         android.content.IntentFilter powerSaveFilter = new android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
         powerSaveFilter.addAction(android.content.Intent.ACTION_SCREEN_OFF);
         powerSaveFilter.addAction(android.content.Intent.ACTION_USER_PRESENT);
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerSaveMode, powerSaveFilter, android.content.Context.RECEIVER_NOT_EXPORTED);
-        else registerReceiver(powerSaveMode, powerSaveFilter);
+        if (!returningToPresentation) {
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerSaveMode, powerSaveFilter, android.content.Context.RECEIVER_NOT_EXPORTED);
+            else registerReceiver(powerSaveMode, powerSaveFilter);
+        }
         registerLockReceiver();
         refreshPowerState();
         if (orientationLock != null) orientationLock.start();
@@ -1539,7 +1548,7 @@ public class MainActivity extends Activity {
         // PanelLink's connect handshake never sends its default (ring=true) ahead
         // of the actual Android ringer mode (#1103).
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
-        AudioLink held = BackgroundService.takeAudio();  // it played on while the panel was away
+        AudioLink held = returningToPresentation ? sound : BackgroundService.takeAudio();
         final AudioLink startSound = held != null ? held : new AudioLink();
         sound = startSound;
         syncGuestDisplay();
@@ -1690,6 +1699,7 @@ public class MainActivity extends Activity {
         public void onReceive(android.content.Context context, android.content.Intent intent) {
             if (android.content.Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
                 if (mic != null) mic.focus(false);
+                releaseMacPresentation();
                 return;
             }
             if (android.content.Intent.ACTION_USER_PRESENT.equals(intent.getAction())) {
@@ -1848,8 +1858,7 @@ public class MainActivity extends Activity {
             if (Device.current(this).ios())
                 LocationLink.start(this);
             else if (Device.current(this) == Device.MAC) {
-                WifiLink.refresh();
-                WifiLink.refreshScansInForeground();
+                WifiLink.refreshInForeground();
             }
         } else if (request == BluetoothPower.PERMISSION)
             bluetooth.permissionResult(results.length > 0);
@@ -1980,10 +1989,23 @@ public class MainActivity extends Activity {
         panel.setLink(link);
     }
 
+    private void releaseMacPresentation() {
+        if (!keepingMacPresentation) return;
+        keepingMacPresentation = false;
+        unregisterReceiver(powerSaveMode);
+        external.stop();
+        stopLink();
+        if (sound != null) sound.stop();
+    }
+
     @Override
     protected void onStop() {
         if (timerWake != null) { timerWake.stop(); timerWake = null; }
         started = false;
+        // Some physical displays allow Presentation windows but cannot host tasks.
+        // Keep their live panel and audio when Android takes over the built-in screen.
+        keepingMacPresentation = external != null && !isFinishing() && !isChangingConfigurations()
+                && powerManager != null && powerManager.isInteractive() && external.keepMacPresentation();
         lockEntryPending = true;  // coming back from here is an entry
         if (panel != null) {
             // Leaving for another app locks iOS, where its Lock Screen is asked for.
@@ -2014,12 +2036,21 @@ public class MainActivity extends Activity {
         panel.sampleFrames();
         audio.unregisterAudioDeviceCallback(deviceCallback);
         unregisterReceiver(ringerMode);
-        unregisterReceiver(powerSaveMode);
+        if (!keepingMacPresentation) unregisterReceiver(powerSaveMode);
         if (!watch) {
             getSystemService(android.hardware.input.InputManager.class).unregisterInputDeviceListener(inputDevices);
             inputFocus(false);
         }
         if (volume != null) volume.stop();
+        if (!keepingMacPresentation) retirePanel();
+        if (homeReady != null) homeReady.stop();
+        hasSyncedRefresh = false;
+        powerSave = false;
+        thermalStatus = 0;
+        super.onStop();
+    }
+
+    private void retirePanel() {
         if (sound != null && !(visible == self && BackgroundService.keepAudio(sound))) sound.stop();
         if (panel != null && panel.guestLockPending()) {
             // A lock asked for above is still settling (a quick wake-and-leave): the
@@ -2032,16 +2063,12 @@ public class MainActivity extends Activity {
         } else {
             stopLink();
         }
-        if (homeReady != null) homeReady.stop();
         if (external != null) external.stop();
-        hasSyncedRefresh = false;
-        powerSave = false;
-        thermalStatus = 0;
-        super.onStop();
     }
 
     @Override
     protected void onDestroy() {
+        releaseMacPresentation();
         // A replacement activity owns the guest now: a settling lock or deferred
         // link stop from this one must not lock its guest or retire its link.
         volumeHandler.removeCallbacks(stopLinkWhenLockSettles);

@@ -105,3 +105,6 @@ Runtime-allow-default-layout-for-guarded-4K-BGRA-cac.patch
 Runtime-reduce-wide-stride-reads-from-private-BGRA-s.patch
 Runtime-allow-default-layout-for-indexed-4096x2176-B.patch
 Runtime-select-guarded-BGRA-layouts-by-access-instea.patch
+Runtime-push-BGRA-helper-image-indices-directly.patch
+Runtime-record-physical-submission-progress-for-devi.patch
+Runtime-prefer-ordered-color-reads-on-the-verified-M.patch

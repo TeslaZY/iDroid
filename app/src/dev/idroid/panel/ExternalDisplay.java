@@ -111,6 +111,12 @@ final class ExternalDisplay implements DisplayManager.DisplayListener {
         return presentation != null && presentation.isShowing() && presentation.windowFocused;
     }
 
+    boolean keepMacPresentation() {
+        return mac && activeDisplay() != null && MacDesktop.ExternalRoute.allowed(
+                MacDesktopPrefs.load(activity),
+                activity.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(INDEPENDENT, true));
+    }
+
     /** The external display currently presenting the panel, or null when using the phone screen. */
     Display activeDisplay() {
         return presentation != null && presentation.isShowing() ? presentation.getDisplay() : null;

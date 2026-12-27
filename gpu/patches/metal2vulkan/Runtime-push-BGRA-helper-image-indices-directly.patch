@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Fri, 25 Dec 2026 13:11:49 +0800
+Subject: [PATCH] Runtime: push BGRA helper image indices directly
+
+The snapshot and preload draws need one sampled-image index each. Put that index in the existing 64-bit push word, avoiding a ring allocation and a dependent shader read per draw. Keep the plane conversion parameter blocks, tile preservation and image barriers intact.
+
+Check the generated modules for a single fetch and no buffer pointer conversion on the BGRA path. Keep testing indirect addressing for the multi-plane helpers.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../src/render_encoder.rs                     | 28 +++++++++----------
+ crates/metal2vulkan/src/pipeline/own.rs       | 12 ++++++++
+ .../metal2vulkan/src/pipeline/own/samples.rs  | 11 ++++++--
+ 3 files changed, 33 insertions(+), 18 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 9db4332f342ece4772c19d253608c96a3ebabe7b..baccedddb07ef9e16946b00935e0ecc13dab245f 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2405,14 +2405,14 @@ fn clipped_update_is_relative_to_the_framebuffer() {
+ }
+ 
+ /// Renders `attachments` over `[0, extent)`, a clear alone or a fullscreen draw
+-/// with its parameter block (plane conversion or BGRA snapshot). The draw leaves the
++/// with a plane parameter address or a BGRA image index. The draw leaves the
+ /// graphics pipeline bound, so the encoder's next draw binds its own, and its vertex strides
+ /// forgotten.
+ ///
+ /// # Safety
+ ///
+ /// `command` records outside any rendering; each attachment is in the layout it names; the
+-/// elements the block names hold their images in the layouts their views were written with; set
++/// elements the draw names hold their images in the layouts their views were written with; set
+ /// 2 is bound where `pipeline` reads it.
+ unsafe fn record_color_rendering(
+     core: &Core,
+@@ -2439,7 +2439,7 @@ unsafe fn record_color_rendering(
+         .render_area(area)
+         .layer_count(1)
+         .color_attachments(attachments);
+-    let Some((pipeline, block)) = draw else {
++    let Some((pipeline, argument)) = draw else {
+         // SAFETY: as the caller states. The attachment's load clears it.
+         unsafe {
+             device.cmd_begin_rendering(command, &info);
+@@ -2448,7 +2448,7 @@ unsafe fn record_color_rendering(
+         building.wrote_memory();
+         return;
+     };
+-    let push = block.to_le_bytes();
++    let push = argument.to_le_bytes();
+     // Its pipeline holds its strides and the attachment feedback loop's enable static.
+     let (bind, first) = building.bind_graphics(core, pipeline, (false, false));
+     // SAFETY: the caller's contract; the pipeline is of the device's layout (set 2's where it
+@@ -8498,7 +8498,7 @@ impl RenderCommandEncoder {
+     fn begin_rendering(
+         &mut self,
+         final_store: bool,
+-        preload: Option<(vk::Pipeline, vk::Rect2D, u64)>,
++        preload: Option<(vk::Pipeline, vk::Rect2D, u32)>,
+     ) {
+         if self.begun {
+             return;
+@@ -8531,8 +8531,8 @@ impl RenderCommandEncoder {
+             // until it retires. The first barrier or a move to the feedback layout placed
+             // each attachment and stand-in in the layout the pass names.
+             unsafe { self.pass.begin(&self.core.device, self.command, false) };
+-            if let Some((p, a, block)) = preload {
+-                self.draw_preload(p, a, block);
++            if let Some((p, a, index)) = preload {
++                self.draw_preload(p, a, index);
+             }
+         }
+         // A clear writes its attachment as a colour attachment (vkspec 1.4.366, 8.5, Render Pass
+@@ -8554,7 +8554,7 @@ impl RenderCommandEncoder {
+     /// A LOAD on an affected BGRA colour attachment can lose the untouched
+     /// part of a tile. Snapshot the exact current region into its existing
+     /// shadow before beginning the pass. No earlier frame is consulted.
+-    fn stage_preload(&mut self) -> Result<Option<(vk::Pipeline, vk::Rect2D, u64)>, Error> {
++    fn stage_preload(&mut self) -> Result<Option<(vk::Pipeline, vk::Rect2D, u32)>, Error> {
+         let pass = &self.pass;
+         if !self.core.separate_bgra_load
+             || self.visibility.is_some()
+@@ -8630,7 +8630,6 @@ impl RenderCommandEncoder {
+             .expect("own inputs have a render pass");
+         let (p, area) = objects.bgra_load(pass)?;
+         let building = self.building.as_mut().expect("recording an encoder");
+-        let block = building.write_ring(&index.to_le_bytes())?;
+         let core = &self.core;
+         // On this driver a full-surface transfer is slower than sampling the
+         // same texels into the shadow. Preserve the copy for partial areas
+@@ -8642,8 +8641,7 @@ impl RenderCommandEncoder {
+         };
+         let paint = if let Some((view, element)) = target {
+             let pipeline = core.own.bgra_snapshot(core)?;
+-            let args = building.write_ring(&element.to_le_bytes())?;
+-            Some((view, pipeline, args))
++            Some((view, pipeline, u64::from(element)))
+         } else {
+             None
+         };
+@@ -8718,11 +8716,11 @@ impl RenderCommandEncoder {
+                 &vk::DependencyInfo::default().image_memory_barriers(&post),
+             );
+         }
+-        Ok(Some((p, area, block)))
++        Ok(Some((p, area, index)))
+     }
+ 
+     /// Seed the whole aligned area, even where the first real draw is clipped.
+-    fn draw_preload(&mut self, p: vk::Pipeline, a: vk::Rect2D, block: u64) {
++    fn draw_preload(&mut self, p: vk::Pipeline, a: vk::Rect2D, index: u32) {
+         let core = &self.core;
+         let dev = &core.device;
+         let cmd = self.command;
+@@ -8736,9 +8734,9 @@ impl RenderCommandEncoder {
+             min_depth: 0.,
+             max_depth: 1.,
+         };
+-        let push = block.to_le_bytes();
++        let push = u64::from(index).to_le_bytes();
+         // SAFETY: the current compatible pass has one BGRA8 colour. Set 1
+-        // contains the shadow, the push word names its ring block, and the
++        // contains the shadow at the index in the push word, and the
+         // viewport and scissor are confined to the copied area.
+         unsafe {
+             if first {
+diff --git a/crates/metal2vulkan/src/pipeline/own.rs b/crates/metal2vulkan/src/pipeline/own.rs
+index 7c3f3f278d4fe087d4b48d6036c85d79bf0438ca..9806d5ce7c6a519263c6471c34cf83c05a10c371 100644
+--- a/crates/metal2vulkan/src/pipeline/own.rs
++++ b/crates/metal2vulkan/src/pipeline/own.rs
+@@ -341,6 +341,10 @@ mod tests {
+         let frag = samples::color_fragment(None).expect("the load fragment");
+         for (stem, profile) in &profiles {
+             let modules = super::own_color_load(profile).unwrap_or_else(|e| panic!("{stem}: {e}"));
++            // Both BGRA helpers sample once, without dereferencing a parameter buffer.
++            let count = |op| crate::pipeline::testing::count_op(&modules.fragment, op);
++            assert_eq!(count(crate::spv::Op::ImageFetch), 1, "{stem}");
++            assert_eq!(count(crate::spv::Op::ConvertUToPtr), 0, "{stem}");
+             crate::spirv::testing::check_words_valid(
+                 &modules.fragment,
+                 crate::spirv::testing::requirements(&frag),
+@@ -368,6 +372,14 @@ mod tests {
+                 let frag = samples::ycbcr_fragment(draw).expect("the fragment module");
+                 let modules = own_ycbcr_draw(draw, profile)
+                     .unwrap_or_else(|e| panic!("{stem} ({draw:?}): {e}"));
++                // Plane conversion still receives a block address in the same push field.
++                assert!(
++                    crate::pipeline::testing::count_op(
++                        &modules.fragment,
++                        crate::spv::Op::ConvertUToPtr
++                    ) > 0,
++                    "{stem} ({draw:?})"
++                );
+                 for (stage, words, m) in [
+                     ("vertex", &modules.vertex, &vert),
+                     ("fragment", &modules.fragment, &frag),
+diff --git a/crates/metal2vulkan/src/pipeline/own/samples.rs b/crates/metal2vulkan/src/pipeline/own/samples.rs
+index f80e5643058faa7c3a21c750f661dabb02e5bc16..1a33e9f736f9b98b69fdfb5dbf20f3f63d434620 100644
+--- a/crates/metal2vulkan/src/pipeline/own/samples.rs
++++ b/crates/metal2vulkan/src/pipeline/own/samples.rs
+@@ -276,8 +276,8 @@ pub fn own_ycbcr_draw(draw: YCbCrDraw, profile: &DeviceProfile) -> Result<OwnDra
+     })
+ }
+ 
+-/// Full-screen load of one sampled BGRA colour image. The argument block holds
+-/// its set 1 sampled-image index, as for the single-image plane stores.
++/// Full-screen load of one sampled BGRA colour image. Push its set 1 image
++/// index, zero-extended to the layout’s 64-bit argument word.
+ pub fn own_color_load(profile: &DeviceProfile) -> Result<OwnDrawModules, Error> {
+     Ok(OwnDrawModules {
+         vertex: verified(triangle()?, profile)?,
+@@ -382,7 +382,12 @@ pub(super) fn color_fragment(draw: Option<YCbCrDraw>) -> BResult<TypedModule> {
+     };
+     let zero_f = f32_value(&mut fb, t.f32_, 0.0)?;
+     let one_f = f32_value(&mut fb, t.f32_, 1.0)?;
+-    let idx = word(&mut fb, &t, block, 0)?;
++    // Only the plane helpers take a block address. For an ordinary colour
++    // the push word already holds the entire sampled-image index.
++    let idx = match draw {
++        None => fb.convert(ConvOp::UConvert, block, t.u32_)?,
++        Some(_) => word(&mut fb, &t, block, 0)?,
++    };
+     let heap = fb.module().global_value(heap)?;
+     let elem0 = fb.access_chain(heap, &[idx])?;
+     let img0 = fb.load(elem0, MemAccess::default())?;

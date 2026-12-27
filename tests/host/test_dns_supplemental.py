@@ -12,6 +12,10 @@ class SupplementalDnsTest(unittest.TestCase):
     def test_registered_and_unregistered_services(self):
         root = Path(__file__).resolve().parents[2]
         source = (root / "guest/dns/idroid-dns.c").read_text()
+        route_types = source[source.index("enum {\n  kNetRtDump"):
+                             source.index("struct DnsServers {")]
+        router = source[source.index("static struct in_addr default_router("):
+                        source.index("// 1 for a complete lease")]
         publication = source[source.index("static CFArrayRef one_address("):
                              source.index("#if !defined(IDROID_DNS_MAC)")]
         verification = source[source.index("static int still_published("):
@@ -26,7 +30,7 @@ struct TestStore { bool setup; bool supplemental; CFDictionaryRef state; };
 typedef struct TestStore* SCDynamicStoreRef;
 #define SERVICE_KEY "State:/Network/Service/dev.idroid.en0/"
 #define SERVICE_SETUP_KEY "Setup:/Network/Service/dev.idroid.en0/Interface"
-struct Lease { struct in_addr addr, mask, router; };
+""" + route_types + router + r"""
 struct DnsServers { size_t count; struct in_addr addrs[2]; };
 
 static CFPropertyListRef store_copy(SCDynamicStoreRef store, CFStringRef key) {
@@ -67,7 +71,38 @@ static Boolean store_set(SCDynamicStoreRef store, CFDictionaryRef payload,
 static int sc_error(void) { return 0; }
 static const char* sc_error_string(int error) { (void)error; return ""; }
 """ + publication + verification + r"""
+static void check_default_router(void) {
+    struct Lease lease = {{inet_addr("192.0.2.2")}, {inet_addr("255.255.255.0")}, {0}};
+    struct {
+        struct RouteMessage msg;
+        struct sockaddr_in dest, gateway, mask;
+    } packet = {
+        .msg = {.msglen = sizeof packet, .index = 4, .flags = kRtfUp | kRtfGateway, .addrs = 7},
+        .dest = {.sin_len = sizeof(struct sockaddr_in), .sin_family = AF_INET},
+        .gateway = {.sin_len = sizeof(struct sockaddr_in), .sin_family = AF_INET,
+                    .sin_addr = {inet_addr("192.0.2.1")}},
+        .mask = {.sin_len = sizeof(struct sockaddr_in), .sin_family = AF_INET},
+    };
+    const char* table = (const char*)&packet;
+    assert(default_router(table, sizeof packet, 4, &lease).s_addr == inet_addr("192.0.2.1"));
+    packet.msg.flags = kRtfUp;
+    packet.gateway.sin_family = AF_LINK;
+#ifdef IDROID_DNS_MAC
+    assert(default_router(table, sizeof packet, 4, &lease).s_addr == lease.addr.s_addr);
+#else
+    assert(default_router(table, sizeof packet, 4, &lease).s_addr == 0);
+#endif
+    assert(default_router(table, sizeof packet, 2, &lease).s_addr == 0);
+    assert(default_router(table, sizeof packet - 1, 4, &lease).s_addr == 0);
+    packet.mask.sin_addr.s_addr = inet_addr("128.0.0.0");
+    assert(default_router(table, sizeof packet, 4, &lease).s_addr == 0);
+    packet.mask.sin_addr.s_addr = 0;
+    lease.mask.s_addr = INADDR_BROADCAST;
+    assert(default_router(table, sizeof packet, 4, &lease).s_addr == 0);
+}
+
 int main(void) {
+    check_default_router();
     struct Lease lease = {{inet_addr("192.0.2.2")}, {inet_addr("255.255.255.0")}, {0}};
     struct DnsServers dns = {1, {{inet_addr("192.0.2.53")}}};
     struct TestStore store = {0};

@@ -288,6 +288,22 @@ D07 部分完成。在 M367FC 上先使用 Android 无线调试连接 Mac，拔�
 
 181 版在 4K 外屏已连接时冷启动，客体画布为 `3840x2160@224`。「显示器」将 1920×1080 标为默认档，实测选中后仍以 3840×2160 出画，Android SurfaceFlinger 的源区域与 4K 目标区域尺寸一致。外屏登录、Finder 和显示设置均有画面。旧会话若恢复已选过的尺寸，可在「显示器」选回默认。此次验收覆盖 4K 外屏冷启动和默认档，其他外屏缩放档位的字形清晰度与长时间负载待测。[外屏自动画布配置](../app/src/dev/idroid/panel/MacDesktop.java)
 
+### 230 归档版恢复外屏输出
+
+M367FC 通过 USB‑C 直连 4K 外屏，ADB 走无线。旧包在 macOS 运行中接屏时将 3408×2272 的内屏画布缩放到外屏，两侧留黑。恢复外屏独立运行设置后，保留数据和原有 GPU 库，接屏冷启动自动选择 `3840x2160@224`。外屏登录页和桌面铺满屏幕，SurfaceFlinger 记录 3840×2160 的源区域和目标区域，外屏模式为 60 Hz。当前客体画布在启动时确定，运行中插拔可以改变画面去向，但未实现自动重选客体分辨率。[外屏路由](../app/src/dev/idroid/panel/ExternalDisplay.java) · [客体画布配置](../app/src/dev/idroid/panel/Device.java)
+
+这台 HyperOS 4 平板为外屏报告 `canHostTasks=false`，应用的 Android 任务留在内屏。使用原有的 Android `Presentation` 回退路径，内屏按 Home 会触发 `MainActivity.onStop()`，旧代码随即关闭外屏窗口。修复在启用独立运行且 macOS 仍在外屏时保留该窗口和面板连接，并在断屏、关屏或结束任务时清理。[应用生命周期](../app/src/dev/idroid/panel/MainActivity.java)
+
+`0.12.0-lab.230-external2` 原位安装后，内屏可打开 Android 设置和其他应用，外屏继续显示可操作的 macOS。切换前后 GPU 宿主进程相同，SurfaceFlinger 的 iDroid 图层在外屏上仍是 3840×2160 源像素对应 3840×2160 的输出区域，外屏为 60 Hz。随后查看 macOS「显示器」，当前选中 2560×1440；列表另有 1920×1080（默认）和 1920×1080（低分辨率）。181 版已用原生像素对照验证过 1920×1080 默认档的 2× HiDPI，本轮仅核对档位，未切换。
+
+实体鼠标跨屏未通过。HyperOS 的输入拓扑仅包含内屏 0，外屏 2 有显示视口，但两者没有鼠标可跨越的相邻边。尝试切换系统的内屏镜像偏好后，读回仍处于镜像模式，输入拓扑保持原样。跨屏鼠标需要系统提供外屏扩展输入路由。[Android 外接显示说明](https://developer.android.com/develop/adaptive-apps/guides/support-connected-displays)
+
+HyperOS `OS4.0.21.0.XBMCNXM` 的三个 Android 桌面模式资源 `config_isDesktopModeSupported`、`config_isDesktopModeDevOptionSupported`、`config_canInternalDisplayHostDesktops` 均为 `false`。通过系统「平板专区 → 工作台」开启厂商窗口模式后，外屏仍是 `canHostTasks=false`，鼠标拓扑仍只有内屏 0。已恢复工作台原来的关闭状态，内屏返回安卓桌面，外屏继续由同一个 GPU 宿主进程输出 3840×2160。[AOSP 显示拓扑与鼠标移动](https://source.android.google.cn/docs/core/display/multi_display/recommended-practices?hl=en#display-topology-and-pointer-movement)
+
+同一会话将 macOS「显示器」从 2560×1440 切到 1280×720，WindowServer 的系统和用户配置均记录 1280×720、`Scale=2`、`Hz=120`。2× 绘制尺寸为 2560×1440；Android 侧 iDroid 输出图层仍为 3840×2160，接入这台外屏时 HyperOS 只枚举出 3840×2160、60 Hz 一个物理模式。界面放大后画面继续正常显示，内屏留在安卓桌面。这一轮未测量持续帧率。
+
+随后恢复 1920×1080（默认），WindowServer 确认 `Scale=2`。用户报告快速拖动 QQ 音乐唱片窗口时会出现小黑闪。一次约 10 秒的无声外屏录制包含 563 帧，记录到窗口移动，未检出明确的瞬时黑块或整屏黑帧。同期日志未见设备丢失。该结果仅覆盖这次拖窗采样，故障仍待捕获。
+
 ### 181 版外屏颜色描述文件
 
 M367FC 在 1920×1080 HiDPI 档经 HDMI 输出 3840×2160。用户在 macOS 选择 Display P3 后未观察到明显差异。真机 `dumpsys SurfaceFlinger` 显示 本地测试版 面板图层为 `V0_SRGB`，外屏仅向 Android 提供 `NATIVE (0)` 色彩模式，平板内屏另有 `SRGB` 和 `DISPLAY_P3`。`dumpsys SurfaceFlinger --display-id` 报外屏识别数据为空，Android 的 `deviceProductInfo` 也为空。这里记录的是宿主看到的连接能力，显示器面板本身的色域尚未测量。

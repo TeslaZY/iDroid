@@ -9,6 +9,7 @@
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -19,6 +20,7 @@
 
 #include "darwin.h"
 #include "device_id.h"
+#include "identity.h"
 #include "path.h"
 #include "network_route.h"
 #include "proc.h"
@@ -32,12 +34,30 @@ namespace d = idroid::darwin;
 struct NetIfInfo {
   uint32_t addr = 0, mask = 0, gateway = 0;  // network byte order
   bool has_default = false;
+  bool point_to_point = false;
 };
 
 int en0_flags(const NetIfInfo& info) {
   bool up = info.addr != 0;
   if (!up && wifi::enabled()) up = wifi::powered();
-  return up ? 0x8863 : 0x8822;
+  int flags = up ? 0x8863 : 0x8822;
+  if (info.point_to_point) {
+    // Darwin bsd/net/if.h: a point-to-point IP tunnel has no IPv4 broadcast.
+    flags = (flags & ~0x2) | 0x10;
+  }
+  return flags;
+}
+
+// Check the interface backing the exact Android source selected by the socket.
+// A direct default route alone does not distinguish a TUN link from Ethernet.
+bool is_point_to_point(unsigned index) {
+  ifreq req{};
+  if (!index || !if_indextoname(index, req.ifr_name)) return false;
+  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
+  bool result = ioctl(fd, SIOCGIFFLAGS, &req) == 0 && (req.ifr_flags & IFF_POINTOPOINT);
+  close(fd);
+  return result;
 }
 
 // Without a panel (shell and local targets), ask Linux for this route. A direct
@@ -100,7 +120,15 @@ uint32_t ipv4_source(uint32_t destination) {
 
 NetIfInfo net_if_info() {
   const auto route = network_route();
-  if (!route.addr || route.published) return {route.addr, route.mask, route.gateway, (route.flags & 1) != 0};
+  if (!route.addr) return {};
+  if (route.published) {
+    const bool has_default = (route.flags & 1) != 0;
+    // macOS IPConfiguration uses the point-to-point path for a routed tunnel.
+    // The associated Android Wi-Fi radio remains a separate control-plane view.
+    const bool point_to_point = has_default && !route.gateway && identity::mac() &&
+                                is_point_to_point(route.flags >> 8);
+    return {route.addr, route.mask, route.gateway, has_default, point_to_point};
+  }
   NetIfInfo info{route.addr};
   const uint32_t dest = htonl(0xc0000201);
 
@@ -386,7 +414,7 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
   append_if(1, "lo0", 0x18 /* IFT_LOOP */, 0x8049, 16384, nullptr, 0, true,
             htonl(0x7f000001u), htonl(0xff000000u), false);
   append_if(4, "en0", 0x06 /* IFT_ETHER */, en0_flags(info), 1500, en0_mac, 6,
-            info.addr != 0, info.addr, info.mask, info.mask != UINT32_MAX);
+            info.addr != 0, info.addr, info.mask, !info.point_to_point && info.mask != UINT32_MAX);
 
   return read_blob(out.data(), out.size(), oldp, oldlenp);
 }
@@ -715,7 +743,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
         info.addr = link.local;
         info.mask = link.mask;
       }
-      if (!info.addr || (lo && cmd == 0xc0206923u)) {
+      if (!info.addr || ((lo || info.point_to_point) && cmd == 0xc0206923u)) {
         *out = Sys::fail(d::EADDRNOTAVAIL_);
         return true;
       }

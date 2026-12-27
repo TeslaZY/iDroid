@@ -232,6 +232,46 @@ func TestJobCmdAddsAdminGroupToPreparedRoot(t *testing.T) {
 	if b, err := os.ReadFile(setuidStamp); err != nil || string(b) != "1\n" {
 		t.Fatalf("setuid-modes.version = %q (%v), want 1", b, err)
 	}
+
+	// Copying a prepared root can strip the mode without changing either stamp.
+	if err := os.Chmod(sudoPath, 0o511); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobCmd([]string{"-root", root}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(sudoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode() != os.ModeSetuid|0o511 {
+		t.Fatalf("existing sudo mode = %v, want setuid 0511", info.Mode())
+	}
+}
+
+func TestEnsureMacSetuidModesDoesNotFollowSudoSymlink(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "usr/bin")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "other")
+	if err := os.WriteFile(target, []byte("other"), 0o511); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("other", filepath.Join(dir, "sudo")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureMacSetuidModes(root); err == nil {
+		t.Fatal("accepted a symlink in place of sudo")
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode() != 0o511 {
+		t.Fatalf("symlink target mode changed to %v", info.Mode())
+	}
 }
 
 func TestSealMacSystemFilesPreservesSetuid(t *testing.T) {

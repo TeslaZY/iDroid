@@ -1,0 +1,74 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!doctype html>
+<meta charset="utf-8">
+<title>iDroid backdrop probe</title>
+<style>
+html,body { margin: 0; height: 100%; overflow: hidden; background:#202636; color:white; font:18px system-ui,sans-serif }
+canvas { position: absolute; width:100%; height:100%; inset:0 }
+button { position:relative; z-index:1; margin:20px; padding:12px 24px; font:12px monospace }
+</style>
+<canvas></canvas><button>Start repaint</button>
+<script>
+const canvas = document.querySelector("canvas");
+const ctx = canvas.getContext("2d");
+const button = document.querySelector("button");
+let active = false;
+function paintOne(t) {
+  const w = canvas.width, h = canvas.height;
+  ctx.fillStyle = "#28394b";
+  ctx.fillRect(0,0,w,h);
+  for (let i=0; i<24; ++i) {
+    ctx.fillStyle = i%2 ? "#557cc5" : "#395452";
+    const x = (i*113 + t*.2)%(w+630)-315;
+    const y = (i*77 + t*.13)%(h+420)-210;
+    ctx.fillRect(x,y,315,210);
+  }
+}
+function fit() {
+  canvas.width = innerWidth*devicePixelRatio;
+  canvas.height = innerHeight*devicePixelRatio;
+  if (!active) paintOne(0);
+}
+let timer;
+let started;
+const transitions = [];
+const samples=[];
+let mark=0;
+function finish() {
+ const rows = Array.from({length:4},(_,i)=>[i*10+2,i*10+9]).map(([a,b]) => {
+ const f=samples.filter(x=>x>=a*1000 && x<b*1000);
+ const spans=f.slice(1).map((v,i)=>v-f[i]).sort((x,y)=>x-y);
+ return f.length + " / " + (b-a) + "s = " + (f.length/(b-a)).toFixed(2) + " fps, p95 " + spans[Math.floor(spans.length*.95)]?.toFixed(2) + "ms";
+ });
+ button.style.cssText+=";display:block;white-space:pre;text-align:left;font-size:19px;";
+ button.textContent=rows.join("\n");
+}
+let drawn = 0;
+function switchAt(name, run) {
+  active = run;
+  transitions.push(name + ":" + Date.now() + "/" + drawn);
+  button.textContent = transitions.join(" ");
+  if (active) {
+    function frame(t) {
+      if (!active || timer !== name) return;
+      paintOne(t);
+      ++drawn; samples.push(performance.now()-mark);
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  }
+}
+button.onclick = () => {
+  if (started) return;
+  started = true; mark=performance.now(); setTimeout(finish, 40700);
+  const plan = [[0,'ON',true],[40000,'END',false]];
+  for (const [ms, phase, run] of plan) {
+    setTimeout(() => {
+      timer = phase;
+      switchAt(phase, run);
+    }, ms);
+  }
+};
+addEventListener("resize",fit);
+fit();
+</script>

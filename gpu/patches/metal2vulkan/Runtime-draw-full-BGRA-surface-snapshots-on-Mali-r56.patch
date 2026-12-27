@@ -65,7 +65,7 @@ index 2d356eaaca78cffa41128914ac5679a39ce6c3b1..9e03252395e9ad536c734e88c0a48569
              ColorDraw::Planes(draw) => match draw {
                  YCbCrDraw::StoreRgb84442p => (&blends_store, &formats_store, core.layout),
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 4046123c848748588bcc4dffe3d5bca959ffd297..d59f171fc1a3e77eaa3fde9e677ccce81b34b097 100644
+index 358f13b94faa834a94b2aea977909bdb3fa7fbdb..f0b7683ca8252275cf1df72a11be226c89b3436c 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -2287,7 +2287,7 @@ fn begin(
@@ -177,7 +177,7 @@ index 4046123c848748588bcc4dffe3d5bca959ffd297..d59f171fc1a3e77eaa3fde9e677ccce8
              dev.cmd_pipeline_barrier2(
                  self.command,
                  &vk::DependencyInfo::default().image_memory_barriers(&post),
-@@ -9251,7 +9292,7 @@ impl RenderCommandEncoder {
+@@ -9258,7 +9299,7 @@ impl RenderCommandEncoder {
                          );
                          building.count(Metric::OtherBarriers);
                      }
@@ -186,7 +186,7 @@ index 4046123c848748588bcc4dffe3d5bca959ffd297..d59f171fc1a3e77eaa3fde9e677ccce8
                          core,
                          &mut building,
                          self.command,
-@@ -9260,7 +9301,7 @@ impl RenderCommandEncoder {
+@@ -9267,7 +9308,7 @@ impl RenderCommandEncoder {
                          y.reach,
                      );
                      if let Some(chroma) = y.chroma_store {
@@ -195,7 +195,7 @@ index 4046123c848748588bcc4dffe3d5bca959ffd297..d59f171fc1a3e77eaa3fde9e677ccce8
                              core,
                              &mut building,
                              self.command,
-@@ -10279,6 +10320,29 @@ pub(crate) fn shadow_clear_equivalent(
+@@ -10286,6 +10327,29 @@ pub(crate) fn shadow_clear_equivalent(
  mod scissor_tests {
      use super::scissor_cells;
  

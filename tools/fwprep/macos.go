@@ -1751,30 +1751,46 @@ func ensureMacAdminGroup(root string) error {
 
 // ensureMacSetuidModes restores set-id bits that older fwprep extraction and system
 // sealing dropped. Local group membership alone is not enough for sudo: /usr/bin/sudo
-// must be setuid root, and ikernel emulates that exec transition.
+// must be setuid root, and ikernel emulates that exec transition. Check the
+// file on every boot because copying an existing root can strip the bit while
+// preserving the migration stamp.
 func ensureMacSetuidModes(root string) error {
+	guest, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer guest.Close()
+	const rel = "usr/bin/sudo"
+	info, err := guest.Lstat(rel)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", rel, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", rel)
+	}
+	sudo, err := guest.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", rel, err)
+	}
+	defer sudo.Close()
+	opened, err := sudo.Stat()
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", rel, err)
+	}
+	if !os.SameFile(info, opened) {
+		return fmt.Errorf("%s changed during repair", rel)
+	}
+	if opened.Mode()&os.ModeSetuid == 0 {
+		if err := sudo.Chmod(os.ModeSetuid | 0o511); err != nil {
+			return fmt.Errorf("chmod %s: %w", rel, err)
+		}
+	}
 	stampPath := filepath.Join(root, macSetuidStamp)
 	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macSetuidVersion {
 		return nil
-	}
-	type repair struct {
-		rel  string
-		mode os.FileMode
-	}
-	repairs := []repair{
-		{"usr/bin/sudo", os.ModeSetuid | 0o511},
-	}
-	for _, r := range repairs {
-		path := filepath.Join(root, r.rel)
-		if _, err := os.Stat(path); err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return err
-		}
-		if err := os.Chmod(path, r.mode); err != nil {
-			return fmt.Errorf("chmod %s: %w", r.rel, err)
-		}
 	}
 	if err := os.MkdirAll(filepath.Dir(stampPath), 0o755); err != nil {
 		return err

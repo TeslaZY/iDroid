@@ -312,7 +312,10 @@ extern int necp_client_action(int necp_fd, uint32_t action, uint8_t* client_id,
 #define SERVICE_SETUP_KEY "Setup:/Network/Service/dev.idroid.en0/Interface"
 #define PROXY_KEY "State:/Network/Global/Proxies"
 
-enum { kNetRtFlags = 2, kRtfGateway = 0x2, kRtaxDst = 0, kRtaxGateway = 1, kRtaxMax = 8 };
+enum {
+  kNetRtDump = 1, kRtfUp = 0x1, kRtfGateway = 0x2, kRtfHost = 0x4,
+  kRtaxDst = 0, kRtaxGateway = 1, kRtaxNetmask = 2, kRtaxMax = 8
+};
 struct RouteMessage {
   uint16_t msglen;
   uint8_t version, type;
@@ -345,6 +348,46 @@ static void read_host_dns4(struct DnsServers* out) {
   }
 }
 
+static struct in_addr default_router(const char* table, size_t size, unsigned index,
+                                     const struct Lease* lease) {
+  (void)lease;
+  while (size >= sizeof(struct RouteMessage)) {
+    const struct RouteMessage* rtm = (const struct RouteMessage*)table;
+    const size_t msglen = rtm->msglen;
+    if (msglen < sizeof *rtm || msglen > size) break;
+    const char* sa = table + sizeof *rtm;
+    const char* end = table + msglen;
+    table = end;
+    size -= msglen;
+    if (rtm->index != index || !(rtm->flags & kRtfUp) || (rtm->flags & kRtfHost)) continue;
+
+    const struct sockaddr* found[kRtaxMax] = {0};
+    for (int bit = 0; bit < kRtaxMax && end - sa >= 2; ++bit) {
+      if (!(rtm->addrs & (1 << bit))) continue;
+      size_t sa_len = (uint8_t)sa[0];
+      size_t span = sa_len ? (sa_len + 3) & ~(size_t)3 : 4;
+      if (span > (size_t)(end - sa)) break;
+      found[bit] = (const struct sockaddr*)sa;
+      sa += span;
+    }
+    const struct sockaddr* dst = found[kRtaxDst];
+    const struct sockaddr* gw = found[kRtaxGateway];
+    const struct sockaddr* mask = found[kRtaxNetmask];
+    if (!dst || dst->sa_family != AF_INET || dst->sa_len < 8 ||
+        ((const struct sockaddr_in*)dst)->sin_addr.s_addr || !gw ||
+        !mask || mask->sa_len < 8 || ((const struct sockaddr_in*)mask)->sin_addr.s_addr) continue;
+    if ((rtm->flags & kRtfGateway) && gw->sa_family == AF_INET && gw->sa_len >= 8)
+      return ((const struct sockaddr_in*)gw)->sin_addr;
+#if defined(IDROID_DNS_MAC)
+    // IPMonitor interprets the interface address as an on-link default when
+    // the mask is not /32. Report it only for a published direct default route.
+    if (!(rtm->flags & kRtfGateway) && gw->sa_family == AF_LINK &&
+        lease->mask.s_addr != INADDR_BROADCAST) return lease->addr;
+#endif
+  }
+  return (struct in_addr){0};
+}
+
 // 1 for a complete lease, 0 for no service. A failed snapshot (-1) must not
 // withdraw the working resolver while a link change is still being observed.
 static int read_lease(struct Lease* lease) {
@@ -360,7 +403,7 @@ static int read_lease(struct Lease* lease) {
   freeifaddrs(list);
   if (!lease->addr.s_addr) return 0;
   unsigned index = if_nametoindex("en0");
-  int mib[6] = {CTL_NET, PF_ROUTE, 0, AF_INET, kNetRtFlags, kRtfGateway};
+  int mib[6] = {CTL_NET, PF_ROUTE, 0, AF_INET, kNetRtDump, 0};
   size_t size = 0;
   if (!index || sysctl(mib, 6, NULL, &size, NULL, 0) != 0) return -1;
   if (!size) return 1;
@@ -369,29 +412,7 @@ static int read_lease(struct Lease* lease) {
     free(table);
     return -1;
   }
-  // Each message: its header, then its addresses in RTA_ bit order, each rounded up to 4 bytes.
-  for (char* at = table; at + sizeof(struct RouteMessage) <= table + size;) {
-    struct RouteMessage* rtm = (struct RouteMessage*)at;
-    if (rtm->msglen < sizeof *rtm || at + rtm->msglen > table + size) break;
-    char* end = at + rtm->msglen;
-    struct sockaddr* found[kRtaxMax] = {0};
-    char* sa = (char*)(rtm + 1);
-    for (int bit = 0; bit < kRtaxMax && sa + 2 <= end; ++bit) {
-      if (!(rtm->addrs & (1 << bit))) continue;
-      size_t sa_len = (uint8_t)sa[0];
-      if (sa + (sa_len ? sa_len : 4) > end) break;
-      found[bit] = (struct sockaddr*)sa;
-      sa += sa_len ? ((sa_len + 3) & ~(size_t)3) : 4;
-    }
-    struct sockaddr* dst = found[kRtaxDst];
-    struct sockaddr* gw = found[kRtaxGateway];
-    if (rtm->index == index && dst && dst->sa_family == AF_INET && dst->sa_len >= 8 && gw &&
-        gw->sa_family == AF_INET && gw->sa_len >= 8 && !((struct sockaddr_in*)dst)->sin_addr.s_addr) {
-      lease->router = ((struct sockaddr_in*)gw)->sin_addr;
-      break;
-    }
-    at = end;
-  }
+  lease->router = default_router(table, size, index, lease);
   free(table);
   return 1;
 }

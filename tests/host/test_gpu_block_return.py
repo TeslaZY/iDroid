@@ -44,8 +44,13 @@ struct Host {
   std::condition_variable blocks_changed_, returns_changed_;
   size_t returns_count_ = 0;
   unsigned reclaiming_ = 0;
+  std::atomic<size_t> pending_surface_returns_{0};
   uint64_t posted = 0, answered = 0, cleared = 0;
   bool surfaces_in_place_ = true;
+  bool reuse_surfaces_ = false;
+  std::mutex surface_lock_;
+  std::map<uint32_t, bool> handoffs_;
+  void revoke_surface(uint32_t id) { handoffs_.at(id) = false; }
   int bytes_of(RgfxBlockRelease) { return 0; }
   uint64_t submit_control(int, int) {
     waiters_[++posted] = {};
@@ -157,6 +162,20 @@ void closing_client() {
 }
 
 int main() {
+  {
+    Host h;
+    Host::BlockDeadline deadline;
+    std::unique_lock<std::mutex> blocks(h.blocks_lock_);
+    assert(!h.wait_for_blocks(blocks, deadline));
+    ++h.pending_surface_returns_;
+    h.reuse_surfaces_ = true;
+    h.handoffs_[17] = true;
+    assert(h.wait_for_blocks(blocks, deadline));
+    assert(!h.handoffs_.at(17));
+    // A surface writeback alone must not extend an expired allocation wait.
+    deadline.until = std::chrono::steady_clock::now();
+    assert(!h.wait_for_blocks(blocks, deadline));
+  }
   delayed_coalescing();
   first_fit_order();
   closing_client();

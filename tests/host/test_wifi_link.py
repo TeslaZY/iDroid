@@ -361,15 +361,23 @@ public class WifiReplay {
             if (report(s, true).getLong(80) != 0)
                 throw new AssertionError("cancelled request still on the wire");
 
-            // A scan callback while backgrounded cannot read the cache.
-            // Returning to the guest should republish the cache even without a new broadcast.
+            // The permission can change while the old capabilities remain redacted.
+            // Returning to the guest refreshes both the connection and cached scan results.
             app.wm.scanDenied = true;
             app.receiver.onReceive(app, new Intent());
             scan(s, false);
             app.wm.scanDenied = false;
             app.wm.level = -38;
-            WifiLink.refreshScansInForeground();
+            app.fine = true;
+            WifiInfo foreground = new WifiInfo();
+            foreground.ssid = "foreground-ap";
+            foreground.bssid = "02:11:22:33:44:55";
+            app.wm.connectionInfo = foreground;
+            WifiLink.refreshInForeground();
+            identity(s, "foreground-ap", new byte[]{2, 0x11, 0x22, 0x33, 0x44, 0x55});
             scan(s, true);
+            app.wm.connectionInfo = null;
+            app.fine = false;
             old.onLost(wifi);
             WifiLink.refresh();
             report(s, true);

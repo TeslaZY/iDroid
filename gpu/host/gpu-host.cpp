@@ -80,6 +80,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "reims_graphics_wire.h"
@@ -107,6 +108,7 @@
 #include "gpu_perf.hpp"
 #include "peer_watch.hpp"
 #include "surface_writes.hpp"
+#include "private_surface_writes.hpp"
 #include "queue_waiters.hpp"
 #include "texture_trace.hpp"
 
@@ -345,8 +347,13 @@ struct Queue {
   uint64_t posted_seen = 0;    // The submission ring's producer at the last look.
 };
 
+struct Client;
+
 // A surface's block in place: the region block that names its pages, and who holds it.
 struct SurfaceBlock {
+  uint64_t importer = 0;  // original client, cleared on invalidation
+  bool shared_before = false;  // another client held this generation
+  RgfxSurfacePagesLayout layout{};
   uint32_t surface = 0;  // its IOSurfaceID
   uint64_t offset = 0;   // the block's, in the region
   uint64_t size = 0;     // the bytes its holders use
@@ -358,6 +365,7 @@ struct SurfaceBlock {
   bool releasing = false;               // its BLOCK_RELEASE is not answered yet
   uint64_t cpu_gen = 0;                 // advances on CPU write locks and publications
   bool syncing = false;                 // a CPU lock of it is making its pages current
+  Client* release_after_sync = nullptr; // pinned until the deferred release is answered
   bool written = false;                 // a command buffer wrote it since the pages were last made current
   SurfaceWrites::List writes;  // (queue, seqno) of the buffers that write it, not retired
 };
@@ -543,6 +551,9 @@ class Host {
     perf_.init();
     peers_.start([this](uint64_t watch_id) { on_peer_gone(watch_id); });
     service_ = std::thread([this] { service_loop(); });
+    const char* reuse = getenv("IDROID_SURFACE_REUSE");
+    reuse_surfaces_ = surfaces_in_place_ && reuse && !strcmp(reuse, "1");
+    if (reuse_surfaces_) handoff_worker_ = std::thread([this] { handoff_loop(); });
     if (surfaces_in_place_) block_worker_ = std::thread([this] { release_loop(); });
     if (shared_pipelines_ && (taken_ & RGFX_FEATURE_PIPELINE_ANSWERS))
       seed_shared_pipelines();
@@ -807,6 +818,7 @@ class Host {
           // Export is not another CPU lock. Never wait for a writer or
           // replace a dirty device image with the contents of the pages.
           std::lock_guard<std::mutex> hold(surface_lock_);
+          revoke_surface(static_cast<uint32_t>(rq.in[0]));
           auto it = surfaces_.find(static_cast<uint32_t>(rq.in[0]));
           if (it != surfaces_.end()) {
             SurfaceBlock& b = it->second;
@@ -828,6 +840,7 @@ class Host {
           ++surface_polls_;
           surface_checks_ += rq.scalars_in;
           for (uint32_t i = 0; i < rq.scalars_in; ++i) {
+            revoke_surface(static_cast<uint32_t>(rq.in[i]));
             if (surfaces_.count(static_cast<uint32_t>(rq.in[i]))) ++surface_deferred_;
             else rp.out[0] |= uint64_t{1} << i;
           }
@@ -1692,6 +1705,16 @@ class Host {
         c->wakes_changed.notify_all();
         deferred_changed_.notify_all();
         for (auto& [seqno, waiter] : waiters_) waiter.changed.notify_one();
+        if (reuse_surfaces_) {
+          // The caller still owns its connection. Do not invert the surface/client lock order.
+          hold.unlock();
+          {
+            std::lock_guard<std::mutex> surfaces(surface_lock_);
+            for (const auto& [sid, item] : handoffs_)
+              if (item.owner == c || surfaces_.at(sid).importer == c->id) revoke_surface(sid);
+          }
+          hold.lock();
+        }
         // Its calls in flight leave first: each sees the close at its next look.
         c->wakes_changed.wait(hold, [&] { return c->calls == 0; });
       }
@@ -1709,6 +1732,7 @@ class Host {
   // The context's close, as the kext's at a process's end: its queues no longer watched and
   // destroyed, its CONTEXT_CLOSE answered, then its id chunks and blocks free again.
   void close_context(Client& c) {
+    private_surface_writes_.disconnect(c.id);
     std::vector<Queue> queues;
     std::map<uint64_t, uint64_t> blocks;
     bool had;
@@ -1777,6 +1801,12 @@ class Host {
   struct BlockReturn {
     Client* owner;
     uint64_t seqno, offset, bytes;
+  };
+
+  struct SurfaceReturn {
+    Client* owner;
+    uint32_t surface;
+    uint64_t offset;
   };
 
   static constexpr uint64_t kDeferredBlock = 4 * 1024 * 1024;
@@ -1856,16 +1886,27 @@ class Host {
     pthread_setname_np(pthread_self(), "gpu-blocks");
     std::unique_lock<std::mutex> hold(lock_);
     for (;;) {
-      returns_changed_.wait(hold, [&] { return returns_count_ != 0; });
+      returns_changed_.wait(hold, [&] { return returns_count_ || !surface_returns_.empty(); });
       size_t i;
+      auto surface = surface_returns_.end();
       if (!returns_changed_.wait_for(hold, std::chrono::milliseconds(200), [&] {
             i = ready_return();
-            return i < returns_count_;
+            surface = std::find_if(surface_returns_.begin(), surface_returns_.end(),
+                                   [&](const auto& r) { return waiters_.at(r.first).done; });
+            return i < returns_count_ || surface != surface_returns_.end();
           })) {
-        const uint64_t offset = returns_[0].offset;
+        std::vector<uint64_t> offsets;
+        for (size_t n = 0; n < returns_count_; ++n) offsets.push_back(returns_[n].offset);
+        for (const auto& [seqno, pending] : surface_returns_) offsets.push_back(pending.offset);
         hold.unlock();
-        present_none("a block's release waits", offset);
+        for (uint64_t offset : offsets)
+          if (present_none("a block's release waits", offset)) break;
         hold.lock();
+        continue;
+      }
+      if (surface != surface_returns_.end() &&
+          (i == returns_count_ || surface->first < returns_[i].seqno)) {
+        retire_surface_return(surface, hold);
         continue;
       }
       const BlockReturn block = returns_[i];
@@ -1921,7 +1962,14 @@ class Host {
   bool wait_for_blocks(std::unique_lock<std::mutex>& blocks, BlockDeadline& deadline,
                        const Client* caller = nullptr, uint64_t bytes = 0, uint64_t align = 0) {
     constexpr auto interval = std::chrono::milliseconds(200);
-    if (!returns_count_ && !reclaiming_) return false;
+    // Surface writeback can also free pages. Give it the same bounded wait
+    // as unrelated work: its GPU completion may need the allocating thread.
+    if (!returns_count_ && !reclaiming_ && !pending_surface_returns_) return false;
+    if (reuse_surfaces_ && pending_surface_returns_) {
+      std::unique_lock<std::mutex> surfaces(surface_lock_, std::try_to_lock);
+      if (surfaces)
+        for (auto& item : handoffs_) revoke_surface(item.first);
+    }
     const auto now = std::chrono::steady_clock::now();
     if (deadline.until == std::chrono::steady_clock::time_point{}) {
       deadline.until = now + interval;
@@ -2113,7 +2161,7 @@ class Host {
         // Safari tiles to private copies that the compositor cannot share with WebKit.
         if (surfaces_in_place_) out[0] |= RGFX_FEATURE_SURFACE_CACHE_EVERY;
         out[1] = kRgfxKextFeatureZeroedBlocks | kRgfxKextFeatureContextSpan | batch_features_ |
-                 kRgfxKextFeatureDeferredAnswers |
+                 kRgfxKextFeatureDeferredAnswers | kRgfxKextFeaturePrivateSurfaceSync |
                  (taken_ & RGFX_FEATURE_PIPELINE_KEYS ? uint64_t{kRgfxKextFeatureSharedPipelines} : 0) |
                  (taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES ? uint64_t{kRgfxKextFeatureSharedEvents} : 0);
         out[2] = kRgfxSelectorMap;
@@ -2733,6 +2781,35 @@ class Host {
           surface_writes_.add(it->second.writes, words[0], words[1]);
         }
         return kIOReturnSuccess;
+      }
+      case kRgfxAccelMethodPrivateSurface: {
+        if (n_in != 4 || n_out || rq.struct_in_size || !in[0] || in[0] > UINT32_MAX)
+          return kIOReturnBadArgument;
+        const uint32_t surface = static_cast<uint32_t>(in[0]);
+        switch (in[1]) {
+          case kRgfxPrivateSurfaceNote:
+          case kRgfxPrivateSurfaceRetire:
+            if (!in[3] || (in[2] >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context)
+              return kIOReturnBadArgument;
+            if (in[1] == kRgfxPrivateSurfaceNote)
+              private_surface_writes_.note(surface, c.id, in[2], in[3]);
+            else
+              private_surface_writes_.retire(surface, c.id, in[2], in[3]);
+            return kIOReturnSuccess;
+          case kRgfxPrivateSurfaceRead:
+          case kRgfxPrivateSurfaceWriteBack: {
+            auto result = private_surface_writes_.acquire(
+                surface, c.id, in[1] == kRgfxPrivateSurfaceRead,
+                PrivateSurfaceWrites::Clock::now() + std::chrono::seconds(2), gone);
+            if (result == PrivateSurfaceWrites::Result::Gone) return kIOReturnAborted;
+            if (result == PrivateSurfaceWrites::Result::Timeout) return kIOReturnTimeout;
+            return kIOReturnSuccess;
+          }
+          case kRgfxPrivateSurfaceRelease:
+            private_surface_writes_.release(surface, c.id);
+            return kIOReturnSuccess;
+        }
+        return kIOReturnBadArgument;
       }
       case kRgfxAccelMethodSurfaceRetire: {
         if (n_in != 2) return kIOReturnBadArgument;
@@ -3499,6 +3576,13 @@ class Host {
         continue;
       }
       SurfaceBlock& b = it->second;
+      if (b.releasing && reuse_surfaces_ &&
+          resume_surface(c, b, ram_offset, length, size, struct_in, struct_in_size)) {
+        rp.out[0] = b.offset, rp.out[1] = b.size, rp.out[2] = b.serial, rp.out[3] = 0, rp.out[4] = 1;
+        rp.map_offset = b.offset;
+        rp.map_size = kSurfaceSpan;
+        return kIOReturnSuccess;
+      }
       if (b.making || b.releasing) {
         ++surface_retire_waiters_;
         surface_changed_.wait_for(hold, std::chrono::milliseconds(200));
@@ -3507,6 +3591,9 @@ class Host {
         continue;
       }
       if (b.ram_offset != ram_offset || b.length != length || b.size != size) return kIOReturnBadArgument;
+      if (b.importer && (!struct_in || struct_in_size != sizeof(b.layout) ||
+                         memcmp(&b.layout, struct_in, sizeof(b.layout))))
+        b.importer = 0;
       if (b.holds[c.id]++ == 0) {
         RgfxBlockGrant share = {};
         share.header.type = RGFX_CMD_BLOCK_SHARE;
@@ -3528,6 +3615,12 @@ class Host {
     b.serial = ++surface_serials_;
     b.ram_offset = ram_offset;
     b.length = length;
+    if (reuse_surfaces_ && struct_in_size == sizeof(b.layout)) {
+      memcpy(&b.layout, struct_in, sizeof(b.layout));
+      if (b.layout.plane_count && b.layout.plane_count <= RGFX_SURFACE_PAGES_PLANES &&
+          !b.layout.reserved_04)
+        b.importer = c.id;
+    }
     // The part the holders map and the hold room zeroed (the header's generation and the hold
     // word with them), then the pages' one run.
     memset(const_cast<uint8_t*>(region_) + offset, 0, kSurfaceTaken);
@@ -3589,7 +3682,114 @@ class Host {
     return kIOReturnSuccess;
   }
 
-  // The kext's selector 8: the client lets go of one ask of the block at `offset`.
+  auto oldest_handoff() {
+    return std::min_element(handoffs_.begin(), handoffs_.end(), [](const auto& a, const auto& b) {
+      return a.second.until < b.second.until;
+    });
+  }
+
+  // Only the original importer can take back a dirty block. Keep the last
+  // share live until reacquisition, transfer or ordinary release.
+  // The kernel pins the RAM during registration and polls us before recycling it.
+  bool park_surface(Client& c, SurfaceBlock& b) {
+    const uint64_t budget = std::min<uint64_t>(128ull << 20, ram_size_ / 8);
+    const bool same = b.importer == c.id;
+    if (!reuse_surfaces_ || !b.importer || (same && b.shared_before) || c.closed ||
+        !b.written || !b.writes.empty() || b.syncing || b.cpu_gen || b.length > budget)
+      return false;
+    // Eviction is asynchronous and cannot admit this block. Releasing the
+    // oldest as well would queue a second writeback just before its reuse.
+    // Leave existing holds to their normal invalidation or memory pressure.
+    if (handoffs_.size() >= 64 || b.length > budget - handoff_bytes_) return false;
+    // A private block only bridges adjacent teardown/create calls (under 2 ms
+    // in the trace). Don't tie up its bytes for a cross-client handoff period.
+    const auto grace = same ? std::chrono::milliseconds(2) : std::chrono::seconds(1);
+    const auto until = std::chrono::steady_clock::now() + grace;
+    handoffs_.emplace(b.surface, Handoff{&c, until});
+    handoff_bytes_ += b.length;
+    handoff_changed_.notify_one();
+    return true;
+  }
+
+  void revoke_surface(uint32_t surface) {
+    if (!reuse_surfaces_) return;
+    auto b = surfaces_.find(surface);
+    if (b != surfaces_.end()) b->second.importer = 0;
+    auto it = handoffs_.find(surface);
+    if (it == handoffs_.end()) return;
+    it->second.until = {};
+    handoff_changed_.notify_one();
+  }
+
+  // Called under surface_lock_. The caller then returns the ordinary shared
+  // mapping (fresh=false), retaining the serial and the guest's reader/writer log.
+  bool resume_surface(Client& c, SurfaceBlock& b, uint64_t ram, uint64_t length,
+                      uint64_t size, const uint8_t* layout, uint32_t bytes) {
+    auto it = handoffs_.find(b.surface);
+    if (it == handoffs_.end()) return false;
+    Client& owner = *it->second.owner;
+    if (c.id != b.importer || c.closed || owner.closed || b.ram_offset != ram ||
+        b.length != length || b.size != size || b.syncing || b.cpu_gen || !b.written ||
+        !b.writes.empty() || bytes != sizeof(b.layout) || !layout ||
+        memcmp(&b.layout, layout, sizeof(b.layout)) ||
+        std::chrono::steady_clock::now() >= it->second.until) {
+      revoke_surface(b.surface);
+      return false;
+    }
+    handoffs_.erase(it);
+    handoff_bytes_ -= length;
+    b.releasing = false;
+    // Grants are a set, not reference counted. SHARE followed by UNSHARE
+    // for the same owner would revoke the grant we just handed back.
+    if (&owner != &c) {
+      b.shared_before = true;
+      RgfxBlockGrant grant = {};
+      grant.header.type = RGFX_CMD_BLOCK_SHARE;
+      grant.context = c.context;
+      grant.offset = b.offset;
+      grant.size = b.size;
+      post(bytes_of(grant));
+      grant.header.type = RGFX_CMD_BLOCK_UNSHARE;
+      grant.context = owner.context;
+      post(bytes_of(grant));
+    }
+    b.holds.emplace(c.id, 1);
+    --pending_surface_returns_;
+    {
+      std::lock_guard<std::mutex> clients(lock_);
+      if (--owner.calls == 0 && owner.closed) owner.wakes_changed.notify_all();
+    }
+    surface_changed_.notify_all();
+    blocks_changed_.notify_all();
+    return true;
+  }
+
+  void handoff_loop() {
+    pthread_setname_np(pthread_self(), "gpu-handoff");
+    std::unique_lock<std::mutex> hold(surface_lock_);
+    for (;;) {
+      handoff_changed_.wait(hold, [&] { return !handoffs_.empty(); });
+      auto it = oldest_handoff();
+      const auto until = it->second.until;
+      if (std::chrono::steady_clock::now() < until) {
+        handoff_changed_.wait_until(hold, until);
+        continue;
+      }
+      Client& owner = *it->second.owner;
+      const auto surface = it->first;
+      auto& b = surfaces_.at(surface);
+      const uint64_t offset = b.offset;
+      b.importer = 0;
+      handoff_bytes_ -= b.length;
+      handoffs_.erase(it);  // From now on even an identical ask must wait for the reply.
+      hold.unlock();
+      post_surface_release(owner, surface, offset);
+      hold.lock();
+    }
+  }
+
+  // The client lets go of one ask of the block at `offset`. Its completion
+  // thread can continue reading command-buffer replies while the device releases it.
   int32_t surface_let_go(Client& c, uint64_t offset) {
     std::unique_lock<std::mutex> hold(surface_lock_);
     auto it = surfaces_by_offset_.find(offset);
@@ -3597,15 +3797,17 @@ class Host {
     SurfaceBlock& b = *it->second;
     auto mine = b.holds.find(c.id);
     if (mine == b.holds.end()) return kIOReturnBadArgument;
-    if (--mine->second == 0) surface_drop(c, b, hold);
+    if (--mine->second == 0) surface_drop(c, b, hold, true);
     return kIOReturnSuccess;
   }
 
   // Drop all of this client's asks. Returns with the lock released. The last holder
   // releases the block, the device writing its cached pixels before it answers.
-  void surface_drop(Client& c, SurfaceBlock& b, std::unique_lock<std::mutex>& hold) {
+  void surface_drop(Client& c, SurfaceBlock& b, std::unique_lock<std::mutex>& hold,
+                    bool defer = false) {
     b.holds.erase(c.id);
     if (!b.holds.empty()) {
+      b.shared_before = true;
       RgfxBlockGrant unshare = {};
       unshare.header.type = RGFX_CMD_BLOCK_UNSHARE;
       unshare.context = c.context;
@@ -3616,26 +3818,80 @@ class Host {
       hold.unlock();
       return;
     }
+    if (!defer || b.syncing) b.importer = 0;
     b.releasing = true;
     const uint32_t surface = b.surface;
     const uint64_t offset = b.offset;
+    if (defer) {
+      {
+        std::lock_guard<std::mutex> clients(lock_);
+        ++c.calls;  // Keep the context until writeback and reclamation finish.
+        ++pending_surface_returns_;
+      }
+      if (b.syncing) {
+        b.release_after_sync = &c;
+        hold.unlock();
+        return;
+      }
+      if (park_surface(c, b)) {
+        hold.unlock();
+        return;
+      }
+      b.importer = 0;
+      hold.unlock();
+      post_surface_release(c, surface, offset);
+      return;
+    }
     // Wait for any in-flight CPU lock sync before releasing and reclaiming the block.
     while (b.syncing) surface_changed_.wait(hold);
     hold.unlock();
     surface_release(c, surface, offset);
   }
 
-  // The release of surface `surface`'s block, which nobody holds and which is marked `releasing`.
-  // The device refuses it while an object of any context lies in the block. The block then stays
-  // the surface's, with the device's copy of the pixels: a lock still makes the pages current, a
-  // process may ask for the block again, and both release queries keep the pages from another surface,
-  // since the release asked again writes that copy to them.
-  bool surface_release(Client& c, uint32_t surface, uint64_t offset) {
+  static RgfxBlockRelease surface_release_request(const Client& c, uint64_t offset) {
     RgfxBlockRelease release = {};
     release.header.type = RGFX_CMD_BLOCK_RELEASE;
     release.context = c.context;
     release.offset = offset;
     release.size = kSurfaceTotal;
+    return release;
+  }
+
+  void post_surface_release(Client& c, uint32_t surface, uint64_t offset) {
+    const auto release = surface_release_request(c, offset);
+    uint64_t seqno;
+    {
+      std::lock_guard<std::mutex> posting(post_lock_);
+      seqno = submit_control(bytes_of(release), RGFX_EVT_COMPLETE);
+    }
+    std::lock_guard<std::mutex> hold(lock_);
+    surface_returns_.emplace(seqno, SurfaceReturn{&c, surface, offset});
+    returns_changed_.notify_one();
+  }
+
+  // Only the release worker consumes a ready control reply. Keep the client
+  // alive while dropping lock_ to clear the pages, including across detach.
+  void retire_surface_return(std::map<uint64_t, SurfaceReturn>::iterator it,
+                             std::unique_lock<std::mutex>& hold) {
+    const SurfaceReturn release = it->second;
+    auto waiter = waiters_.find(it->first);
+    const uint32_t status = status_of(waiter->second.reply);
+    waiters_.erase(waiter);
+    surface_returns_.erase(it);
+    hold.unlock();
+    finish_surface_release(release.surface, release.offset, status);
+    {
+      std::lock_guard<std::mutex> blocks(blocks_lock_);
+      --pending_surface_returns_;
+      blocks_changed_.notify_all();  // A refusal also ends an allocator's wait.
+    }
+    hold.lock();
+    Client& owner = *release.owner;
+    if (--owner.calls == 0 && owner.closed) owner.wakes_changed.notify_all();
+  }
+
+  bool surface_release(Client& c, uint32_t surface, uint64_t offset) {
+    const auto release = surface_release_request(c, offset);
     std::vector<uint8_t> reply;
     // As a block's free: the display lets go of the surface it shows where the release waits.
     bool asked = false;
@@ -3643,7 +3899,13 @@ class Host {
       if (!asked) asked = present_none("a surface block's release waits", release.offset);
       return false;
     });
-    const uint32_t status = status_of(reply);
+    return finish_surface_release(surface, offset, status_of(reply));
+  }
+
+  // Until the device answers, CPU locks and new block requests wait, and the
+  // surface page poll keeps the backing RAM alive. A refusal leaves the cached
+  // pixels and block under the same IOSurface for a later request or release.
+  bool finish_surface_release(uint32_t surface, uint64_t offset, uint32_t status) {
     if (status == RGFX_STATUS_OK) {
       {
         std::lock_guard<std::mutex> hold(surface_lock_);
@@ -3674,11 +3936,13 @@ class Host {
     for (auto it = surfaces_.begin(); it != surfaces_.end();) {
       SurfaceBlock& b = it->second;
       const uint32_t surface = it->first;
-      if (b.making || b.releasing || !b.holds.empty()) {
+      if (b.making || !b.holds.empty()) {
         ++it;
         continue;
       }
-      if (b.syncing) {  // (a CPU lock makes the pages current: after it)
+      if (b.syncing || b.releasing) {
+        // Another context's release may have been refused before this context
+        // closed. Wait for its result so we can retry after our close.
         ++surface_retire_waiters_;
         surface_changed_.wait(hold);
         --surface_retire_waiters_;
@@ -3719,6 +3983,7 @@ class Host {
   // surface's CPU generation, which has the device read the pages again at their next use.
   int32_t surface_lock(int fd, uint32_t surface, bool read_only) {
     std::unique_lock<std::mutex> hold(surface_lock_);
+    revoke_surface(surface);
     constexpr auto kSurfacePeerCheck = std::chrono::milliseconds(200);
     auto next_check = std::chrono::steady_clock::now() + kSurfacePeerCheck;
     for (;;) {
@@ -3789,9 +4054,11 @@ class Host {
     }
     hold.lock();
     auto it = surfaces_.find(surface);
+    Client* release = nullptr;
     if (it != surfaces_.end() && it->second.serial == serial) {  // (not another block of the surface's since)
       SurfaceBlock& now = it->second;
       now.syncing = false;
+      release = std::exchange(now.release_after_sync, nullptr);
       if (result == kIOReturnSuccess) {
         if (written) ++surface_downloads_;
         // The writes waited for are done with.
@@ -3801,7 +4068,9 @@ class Host {
         now.written = true;
       }
     }
+    hold.unlock();
     surface_changed_.notify_all();
+    if (release) post_surface_release(*release, surface, offset);
     return result;
   }
 
@@ -3809,6 +4078,7 @@ class Host {
   // it. kIOReturnTimeout where one still does after a while (a holder that has not ended).
   int32_t surface_gone(int fd, uint32_t surface) {
     std::unique_lock<std::mutex> hold(surface_lock_);
+    revoke_surface(surface);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     constexpr auto kGonePeerCheck = std::chrono::milliseconds(100);
     auto next_check = std::chrono::steady_clock::now() + kGonePeerCheck;
@@ -4149,6 +4419,7 @@ class Host {
     if (surface) {
       std::lock_guard<std::mutex> hold(surface_lock_);
       auto it = surfaces_.find(surface);
+      revoke_surface(surface);
       if (it != surfaces_.end() && !it->second.making && !it->second.releasing) {
         cached = true;
         shown_block_ = it->second.offset;
@@ -4258,6 +4529,7 @@ class Host {
   std::mutex blocks_lock_;
   std::condition_variable blocks_changed_;
   uint32_t reclaiming_ = 0;  // detached blocks currently being zeroed off blocks_lock_
+  std::atomic<size_t> pending_surface_returns_{0};  // includes releases waiting on a CPU sync
   std::map<uint64_t, uint64_t> free_;  // region offset -> bytes, no two adjacent
 
   void on_peer_gone(uint64_t watch_id) {
@@ -4279,6 +4551,7 @@ class Host {
   // Changes take blocks_lock_ then lock_. Either lock suffices for reading.
   std::array<BlockReturn, kReturnSlots> returns_{};
   size_t returns_count_ = 0;
+  std::map<uint64_t, SurfaceReturn> surface_returns_;  // control seqno -> block, under lock_
   DeferredAnswers deferred_answers_;
   std::unique_ptr<SharedPipelines> shared_pipelines_;
   // Pipeline creates the device refused, by pipeline_refusal_key below: the reflection reply
@@ -4314,6 +4587,17 @@ class Host {
   uint64_t ram_size_ = 0;  // its bytes, 0 for none
   bool surfaces_in_place_ = false;
   std::mutex surface_lock_;  // all below; before lock_, and held over no wait for the device
+  // A parked release already holds its client's call, but no release has reached the ring.
+  // surface_lock_ serializes reattachment, revocation and the transition to posting.
+  struct Handoff {
+    Client* owner;
+    std::chrono::steady_clock::time_point until;
+  };
+  bool reuse_surfaces_ = false;
+  std::thread handoff_worker_;
+  std::condition_variable handoff_changed_;
+  std::map<uint32_t, Handoff> handoffs_;
+  uint64_t handoff_bytes_ = 0;
   std::condition_variable surface_changed_;
   size_t surface_retire_waiters_ = 0;  // under surface_lock_
   std::map<uint32_t, SurfaceBlock> surfaces_;  // by IOSurfaceID
@@ -4321,6 +4605,7 @@ class Host {
   // through any refused releases, until the device accepts the release.
   std::unordered_map<uint64_t, SurfaceBlock*> surfaces_by_offset_;
   SurfaceWrites surface_writes_;
+  PrivateSurfaceWrites private_surface_writes_;
   uint64_t surface_serials_ = 0;
   uint64_t surface_polls_ = 0, surface_checks_ = 0, surface_deferred_ = 0;
   uint64_t surface_locks_ = 0, surface_downloads_ = 0;
