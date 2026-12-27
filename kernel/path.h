@@ -159,9 +159,11 @@ void fork_child();
 // traversing any symbolic link (ELOOP for intermediate links, and for the last component
 // when follow_last is true), matching XNU's lookup_check_for_resolve_prefix / CN_NOFOLLOW_ANY.
 // no_link_anywhere, when true, applies the same restriction for explicit flags such as
-// FSOPT_NOFOLLOW_ANY.
+// FSOPT_NOFOLLOW_ANY. beneath, when true, keeps the walk inside the starting directory
+// (FSOPT_RESOLVE_BENEATH): ENOTCAPABLE for an absolute path, a link to one, or a ".." from
+// the starting directory itself, as the links met are followed.
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out = nullptr,
-            const char* base_guest = nullptr, bool no_link_anywhere = false);
+            const char* base_guest = nullptr, bool no_link_anywhere = false, bool beneath = false);
 // Like resolve(), and also gives the final component's lstat metadata, where the walk took
 // one that is not a link, so the caller need not stat the same file again. have_st says
 // whether it did.

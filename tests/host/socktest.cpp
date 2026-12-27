@@ -190,7 +190,7 @@ namespace path {
 const char* root() { return test_root.c_str(); }
 const char* shm_dir() { return test_root == "/" ? "/unused" : test_root.c_str(); }
 size_t root_len() { return 1; }
-int resolve(const char* guest, bool, char* host_out, char*, const char*, bool) {
+int resolve(const char* guest, bool, char* host_out, char*, const char*, bool, bool) {
   snprintf(host_out, kMax, "%s", guest);
   return 0;
 }
