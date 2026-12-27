@@ -2,8 +2,8 @@
 
 // A credential context belongs to the program that made it: a fork's child, and an image that
 // execve or POSIX_SPAWN_SETEXEC puts in the program's place, find nothing under its name. Only
-// a Mac's contexts keep anything (their seed: kernel/acm_password.h), so elsewhere this shows
-// no more than that the calls are answered.
+// a Mac's contexts keep anything (their seed: kernel/acm_password.h), and there it has to be
+// readable first; elsewhere this shows no more than that the calls are answered.
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
 #include <spawn.h>
@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -52,6 +53,15 @@ static int has_seed(const uint8_t context[16]) {
   return room == 32;
 }
 
+// Not told by the seeds, which are what is tested. hw.machine is arm64 on a Mac, and the Mac's
+// model to a program made for iOS (kernel/bsd_sysctl.cpp); a phone's is its own.
+static int is_mac(void) {
+  char machine[64] = {0};
+  size_t size = sizeof machine - 1;
+  if (sysctlbyname("hw.machine", machine, &size, NULL, 0)) return -1;
+  return !strcmp(machine, "arm64") || !strncmp(machine, "Mac", 3);
+}
+
 enum { kFork, kExec, kSetexec };
 
 // The exit status of a child that asks for a context made before the step: 0, it is not there.
@@ -62,11 +72,14 @@ static int after(int step, char* self) {
   if (child == 0) {
     if (step == kFork) _exit(has_seed(context) != 0);
     // Its own: the parent's went with the fork.
-    if (!make(context)) _exit(2);
+    if (!make(context) || has_seed(context) != is_mac()) _exit(2);
     char name[33];
     for (int i = 0; i < 16; ++i) snprintf(name + 2 * i, 3, "%02x", context[i]);
     char* args[] = {self, "seed", name, NULL};
-    if (step == kExec) execv(self, args);
+    if (step == kExec) {
+      execv(self, args);
+      _exit(5);
+    }
     posix_spawnattr_t attr;
     if (posix_spawnattr_init(&attr) || posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC)) _exit(3);
     posix_spawn(NULL, self, NULL, &attr, args, environ);
@@ -89,9 +102,10 @@ int main(int argc, char** argv) {
     puts("FAIL no context");
     return 1;
   }
-  const int mac = has_seed(context);
-  printf("contexts keep a seed: %s\n", mac > 0 ? "yes" : "no (not a Mac)");
-  int failed = mac < 0;
+  const int mac = is_mac(), seed = has_seed(context);
+  int failed = mac < 0 || seed != mac;
+  printf("%s, a context's seed: %s%s\n", mac > 0 ? "a Mac" : "not a Mac",
+         seed > 0 ? "readable" : seed ? "no answer" : "none", failed ? " FAIL" : "");
   const char* const names[] = {"fork", "execve", "POSIX_SPAWN_SETEXEC"};
   for (int step = kFork; step <= kSetexec; ++step) {
     const int status = after(step, argv[0]);
