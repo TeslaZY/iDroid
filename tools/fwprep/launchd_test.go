@@ -2201,6 +2201,45 @@ func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 	}
 }
 
+func TestRefreshMacLaunchdRestoresSettingsAgent(t *testing.T) {
+	const name = "com.apple.systemsettingsagent.plist"
+	const key = "/System/Library/LaunchAgents/" + name
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	agents := filepath.Join(root, "System/Library/LaunchAgents")
+	for _, dir := range []string{xpc, agents, agents + ".orig"} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := map[string]any{"Label": "com.apple.systemsettingsagent"}
+	full := maps.Clone(old)
+	full["RunAtLoad"] = true
+	full["LaunchEvents"] = map[string]any{"com.apple.iokit.matching": map[string]any{}}
+	cache := filepath.Join(xpc, "launchd.plist")
+	for suffix, job := range map[string]map[string]any{"": old, ".orig": full} {
+		if err := writePlist(cache+suffix, map[string]any{"LaunchDaemons": map[string]any{key: job}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(filepath.Join(agents+suffix, name), job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(xpc, ".launchd.pruned"), []byte("mac-18-location\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshMacLaunchd(root); err != nil {
+		t.Fatal(err)
+	}
+	jobs, _ := readMacPlist(t, cache)["LaunchDaemons"].(map[string]any)
+	if !reflect.DeepEqual(jobs[key], full) {
+		t.Errorf("settings agent in launchd cache = %v, want %v", jobs[key], full)
+	}
+	if got := readMacPlist(t, filepath.Join(agents, name)); !reflect.DeepEqual(got, full) {
+		t.Errorf("settings agent on disk = %v, want %v", got, full)
+	}
+}
+
 func TestRefreshMacLaunchdRestoresSystemCloudKit(t *testing.T) {
 	const daemon = "/System/Library/LaunchDaemons/com.apple.cloudd.plist"
 	const agent = "/System/Library/LaunchAgents/com.apple.cloudd.plist"
