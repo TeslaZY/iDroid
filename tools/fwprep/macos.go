@@ -844,6 +844,9 @@ var macCoreAgents = map[string]bool{
 	"com.apple.MenuBarAgent":                               true,
 	"com.apple.controlcenter":                              true,
 	"com.apple.controlcenter.PreloginSystemBannerRenderer": true,
+	// System Settings reads the per-host device state published by this agent.
+	// Without its login and device triggers, the Trackpad and Mouse panes stay hidden.
+	"com.apple.systemsettingsagent": true,
 	// Wi-Fi status UI; its KeepAlive PathState fires when airportd creates /private/var/run/wifi.
 	"com.apple.wifi.WiFiAgent":                 true,
 	"com.apple.notificationcenterui":           true,
@@ -975,7 +978,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-18-location\n"
+const macLaunchdPruneVersion = "mac-19-settings-agent\n"
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
