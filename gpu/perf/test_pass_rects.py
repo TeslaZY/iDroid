@@ -5,7 +5,8 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from buffer_detail import Event, PAGE, RECORD
-from pass_rects import capture, classify, frame_index, render_rows, scissor_state, writer_rows
+from pass_rects import (capture, classify, frame_index, full_consumers, inside_wait,
+                        render_rows, scissor_state, writer_rows)
 
 
 def event(kind, *fields):
@@ -41,6 +42,28 @@ def command():
 
 
 class PassRects(unittest.TestCase):
+    def test_only_consumed_full_setters(self):
+        full, local = (0, 0, 3408, 2272), (2330, 1090, 56, 26)
+        sets = [(3, 4101, [full]), (13, 4101, [local]), (20, 4101, [full]),
+                (22, 4101, [local]), (29, 4101, [full])]
+        draws = [(11, 4103, full), (18, 4103, local), (25, 4103, local),
+                 (33, 4103, full), (35, 4103, full)]
+        self.assertEqual(full_consumers(sets, draws, None, full),
+                         [(3, 11, 4103), (29, 33, 4103), (29, 35, 4103)])
+        self.assertEqual(full_consumers(sets, draws, (33, "unbounded-draw"), full),
+                         [(3, 11, 4103)])
+        self.assertEqual(full_consumers([], [(1, 4103, "default")], None, full), [])
+
+    def test_wait_clock_bounds(self):
+        wait = event(7, 50, 30)  # guest [30,99], clock offset in [2,5]
+        self.assertTrue(inside_wait(35, 101, wait, 2, 5))
+        self.assertIsNone(inside_wait(34, 101, wait, 2, 5))
+        self.assertIsNone(inside_wait(35, 102, wait, 2, 5))
+        self.assertFalse(inside_wait(31, 101, wait, 2, 5))
+        self.assertFalse(inside_wait(35, 105, wait, 2, 5))
+        self.assertIsNone(inside_wait(35, 101, None, 2, 5))
+        self.assertIsNone(inside_wait(0, 101, wait, 2, 5))
+
     def test_reorder_and_present(self):
         g = command()
         # Only the third submission is the named writer.
@@ -114,7 +137,8 @@ class PassRects(unittest.TestCase):
                        present_key=81, is_display=True) for r in (a, b)]
         ref = dict(frames[1], frame_first=4, present_key=61)
         self.assertEqual(writer_rows(frames+[ref], 7, 2, 4), [frames[0]])
-        for update in (dict(shown_surface=24), dict(present_key=None), dict(reach=(0,0,1,1))):
+        for update in (dict(shown_surface=24), dict(present_key=None), dict(reach=(0,0,1,1)),
+                       dict(load=2), dict(store=2), dict(samples=2), dict(resolving=1)):
             with self.assertRaises(ValueError):
                 writer_rows(frames+[dict(ref, **update)], 7, 2, 4)
 

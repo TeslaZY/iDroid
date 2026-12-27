@@ -138,6 +138,38 @@ def classify(draws, union, invalid, hint, mapped, prepared, requested, aligned, 
     return "alignment-full" if aligned == full else "partial"
 
 
+def full_consumers(sets, draws, invalid, reach):
+    """Pair each full scissor with draws that used it, never an overwritten setter.
+
+    This is a wire-level upper bound. In particular an indexed draw can cover
+    anything from zero pixels to the entire scissor.
+    """
+    active = None
+    i = 0
+    result = []
+    for pos, code, box in draws:
+        if invalid and pos >= invalid[0]:
+            break
+        while i < len(sets) and sets[i][0] < pos:
+            active = sets[i]
+            i += 1
+        if (active and active[2] == [box] and isinstance(box, tuple)
+                and box[:2] == (0, 0) and box[2] >= reach[2] and box[3] >= reach[3]):
+            result.append((active[0], pos, code))
+    return result
+
+
+def inside_wait(start, stop, wait, lo, hi):
+    """True only when the whole physical part is inside the wait at both clock bounds."""
+    if wait is None or lo > hi or not 0 < start < stop or wait.time < wait.v[1]:
+        return None
+    if wait.v[1] + hi <= start and stop <= wait.time + lo:
+        return True
+    if start < wait.v[1] + lo or stop > wait.time + hi:
+        return False
+    return None
+
+
 def unique(events, key):
     result = {}
     for e in events:
@@ -190,6 +222,7 @@ def detail(wire, tab, linkage):
               if areas else "not-begun")
     return dict(tag=tag, chunk=chunk, ordinal=ordinal, target=target, load=load, store=store,
                 colors=colors, part=part, cb=cb, sets=sets, draws=draws, bounded_union=union,
+                full_consumers=full_consumers(sets, draws, invalid, reach),
                 fallback=invalid, hint=hint, mapped=mapped, reach=reach, prepared=prepared,
                 metal_area=pair(in_rt.v[6]), resolving=in_rt.v[7], samples=in_rt.v[8],
                 requested=requested, aligned=aligned, granularity=grain, begins=areas,
@@ -236,13 +269,16 @@ def render_rows(g, frames=None, errors=None):
                 raise
             errors.append((q, seq, str(exc)))
             continue
-        frame = (frames or {}).get((q, seq), {})
+        frame = dict((frames or {}).get((q, seq), {}))
+        wait_bounds = frame.pop("wait_bounds", (None, 0, 0))
         for i, row in enumerate(passes):
             surface_ids = targets[cb, row["target"]]
             surface = next(iter(surface_ids)) if len(surface_ids) == 1 else None
             shown = frame.get("shown_surface")
             yield dict(queue=q, seq=seq, index=i, surface=surface,
                        is_display=bool(shown == surface) if shown and surface else None,
+                       part_inside_wait=inside_wait(row["part_gpu_start"], row["part_gpu_end"],
+                                                    *wait_bounds),
                        **frame, **row)
 
 
@@ -281,7 +317,8 @@ def writer_rows(records, frame, queue, reference, command=1):
     if a[0]["shown_surface"] != b[0]["shown_surface"] or len(a) <= len(b):
         raise ValueError("different surfaces or no additional prefix")
     def layout(r):
-        return (r["reach"], r["is_display"], r["colors"])
+        return (r["reach"], r["is_display"], r["colors"], r["load"], r["store"],
+                r["samples"], r["resolving"])
     if list(map(layout, a[-len(b):])) != list(map(layout, b)):
         raise ValueError("different suffix")
     return [r for r in a[:-len(b)] if r["is_display"] and r["load"] == r["store"] == 1]
@@ -289,17 +326,36 @@ def writer_rows(records, frame, queue, reference, command=1):
 
 def frame_groups(path, g):
     from buffer_timeline import bound_clock, cycles
+    from command_stages import fixed_rate
     from stall_windows import MS, replay, scheduler, threads, trace_data
     uid = int((path/"uid").read_text())
     start, stop, _ = replay((path/"local.input").read_text().splitlines())
     actors = threads(path/"threads", uid)
-    _, _, edges, off = trace_data(path/"run.pf", uid, 0, 1)
+    _, freq, edges, off = trace_data(path/"run.pf", uid, 0, 1)
     lo, hi = bound_clock(g, edges, off)
     marks, *_ = scheduler(edges, off, actors, start, stop, 8*MS)
     # Independent of the memory-shadow experiment. The latter can have
     # incomplete uses at a sampling boundary even for a complete render.
     timing = defaultdict(list, {k: v for k, v in g.items() if k not in (22, 23, 24, 25)})
-    return frame_index(g, cycles(timing, (lo+hi)//2, actors[0], marks))
+    batches = list(cycles(timing, (lo+hi)//2, actors[0], marks))
+    frames = frame_index(g, batches)
+    posts = unique(g[4], lambda e: e.v[1:3])
+    waits = unique(g[7], lambda e: e.v[0])
+    parts = defaultdict(list)
+    for e in g[21]:
+        parts[e.v[1]].append(e.v[4:6])
+    for b in batches:
+        q, first = b["queue"], b["first"]
+        cb1, cb2 = (posts[q, s].v[0] for s in (first, first+1))
+        wait = waits.get(cb2) if b["count"] == 3 else None
+        spans = parts[cb1] + parts[cb2]
+        rate = None
+        if parts[cb1] and parts[cb2] and all(0 < a < z for a, z in spans):
+            rate = fixed_rate(freq, min(a for a, z in spans), max(z for a, z in spans))
+        for seq in range(first, first + b["count"]):
+            frames[q, seq].update(first_two_hz=rate, cycle_ms=b["cycle"], wait_ms=b.get("wait"),
+                                  wait_bounds=(wait, lo, hi))
+    return frames
 
 
 if __name__ == "__main__":
