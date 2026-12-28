@@ -12,10 +12,10 @@ Signed-off-by: TeslaZY <TeslaZY@outlook.com>
  1 file changed, 50 insertions(+), 35 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 22df7cba55f2da06b77640a92283506c01688e2c..3fc1bc14d8ea1f2b46028431cd79aad987967ad6 100644
+index 208e89b49205c0921688a2cdc6e6f24f9d3fe96d..fdb77590a5bb054259e6d8d3b045a328c772ec38 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -7695,6 +7695,51 @@ fn heap_fit(
+@@ -7741,6 +7741,51 @@ fn heap_fit(
      Ok(heap_size_and_align(core.granularity, core.atom, requirements))
  }
  
@@ -67,7 +67,7 @@ index 22df7cba55f2da06b77640a92283506c01688e2c..3fc1bc14d8ea1f2b46028431cd79aad9
  /// The memory requirements of the device's image of `d`, `shape` and `plan`, and whether the device
  /// requires an allocation of its own for it.
  fn image_requirements(
-@@ -7705,6 +7750,9 @@ fn image_requirements(
+@@ -7751,6 +7796,9 @@ fn image_requirements(
  ) -> (vk::MemoryRequirements, bool) {
      let mut list = plan.format_list();
      let info = image_info(d, shape, plan, &mut list);
@@ -77,7 +77,7 @@ index 22df7cba55f2da06b77640a92283506c01688e2c..3fc1bc14d8ea1f2b46028431cd79aad9
      let mut dedicated = vk::MemoryDedicatedRequirements::default();
      let mut needs = vk::MemoryRequirements2::default().push_next(&mut dedicated);
      let query = vk::DeviceImageMemoryRequirements::default().create_info(&info);
-@@ -7782,41 +7830,8 @@ impl Made {
+@@ -7828,41 +7876,8 @@ impl Made {
          let mut compression =
              vk::ImageCompressionControlEXT::default().flags(vk::ImageCompressionFlagsEXT::DISABLED);
          let mut info = image_info(d, shape, plan, &mut list);

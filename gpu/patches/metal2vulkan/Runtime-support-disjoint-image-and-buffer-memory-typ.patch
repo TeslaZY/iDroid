@@ -111,10 +111,10 @@ index 915bfbc9795b0eb15e0ac984d9deff1acaaf339d..9eb1f2e2da3cc47aa551f168efe6a7aa
              unified_memory,
              rebinds_arrays,
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..cdbfb084acc7df32e07623f890daef98c49e67cc 100644
+index 257913d9d9bb7945b64b54f46d8217dd5e48b85c..ec6086afcdcf87370257e3e824be53a18226c301 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -1475,6 +1475,11 @@ pub(crate) enum Loose {
+@@ -1493,6 +1493,11 @@ pub(crate) enum Loose {
          memory: vk::DeviceMemory,
          bytes: u64,
      },
@@ -126,7 +126,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..cdbfb084acc7df32e07623f890daef98
  }
  
  impl Loose {
-@@ -1485,7 +1490,8 @@ impl Loose {
+@@ -1503,7 +1508,8 @@ impl Loose {
              Loose::Texture { bytes, .. }
              | Loose::SurfaceImport { bytes, .. }
              | Loose::Preprocess { bytes, .. }
@@ -136,7 +136,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..cdbfb084acc7df32e07623f890daef98
              // Its pages are the dma-buf import's, counted there.
              Loose::OverImport { .. } => 0,
          }
-@@ -4443,6 +4449,10 @@ impl Drop for Freeing<'_> {
+@@ -4533,6 +4539,10 @@ impl Pool {
  /// runs with the pool's lock dropped ([`idle_step`]).
  fn free_idle_inline(core: &Core) {
      let _paced = Paced::here(core);
@@ -147,7 +147,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..cdbfb084acc7df32e07623f890daef98
      let mut state = core.pool.lock();
      let mut held = false;
      loop {
-@@ -5695,6 +5705,12 @@ unsafe fn free_loose(core: &Core, loose: Loose) {
+@@ -5786,6 +5796,12 @@ unsafe fn free_loose(core: &Core, loose: Loose) {
              }
              counters.fall(Gauge::Blocks);
          }
@@ -160,7 +160,7 @@ index 16c8ba86e077f474d4f69a4d91d373f3865d41b2..cdbfb084acc7df32e07623f890daef98
      }
  }
  
-@@ -5824,6 +5840,7 @@ pub(crate) fn free_all(core: &mut Core) {
+@@ -5915,6 +5931,7 @@ pub(crate) fn free_all(core: &mut Core) {
          core.counters.fall(Gauge::ReleasesWaiting);
          core.counters.fall_by(Gauge::UnfreedBytes, bytes);
      }
@@ -646,7 +646,7 @@ index 805ac49319a055a0e363c5e8f9aacbc163080308..55a14a94ed105f18ea90dd3711099fdf
  
              // Through a view and back, a colour render target's view at an index.
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index bee930ee11b4e94eeede600127158392f7a6f355..6de6143a4c22a58c839406dee0ec87c3d3ee0333 100644
+index f6c94f03b1ed60852a98a633f1946c3196e11790..cfd232eb645a2427ca4d2f30e4ad8418f7f8a8eb 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -2312,8 +2312,7 @@ impl Device {
@@ -772,7 +772,7 @@ index bee930ee11b4e94eeede600127158392f7a6f355..6de6143a4c22a58c839406dee0ec87c3
          Ok(Source::Heap(block, heap, offset))
      }
  
-@@ -7390,6 +7389,46 @@ fn image_info<'a, 'b: 'a>(
+@@ -7436,6 +7435,46 @@ fn image_info<'a, 'b: 'a>(
      }
  }
  
@@ -819,7 +819,7 @@ index bee930ee11b4e94eeede600127158392f7a6f355..6de6143a4c22a58c839406dee0ec87c3
  /// A heap texture's size and alignment from its image's `requirements`, in a heap of `class`:
  /// rounded to the device's buffer-image granularity, so that no buffer shares a granularity page
  /// with the image, the alignment at least the device's `nonCoherentAtomSize` ([`Core::atom`]).
-@@ -7404,17 +7443,16 @@ fn heap_fit(
+@@ -7450,17 +7489,16 @@ fn heap_fit(
      requirements: &vk::MemoryRequirements,
      dedicated: bool,
  ) -> Result<SizeAndAlign, Error> {
@@ -843,7 +843,7 @@ index bee930ee11b4e94eeede600127158392f7a6f355..6de6143a4c22a58c839406dee0ec87c3
  }
  
  /// The memory requirements of the device's image of `d`, `shape` and `plan`, and whether the device
-@@ -7571,19 +7609,42 @@ impl Made {
+@@ -7617,19 +7655,42 @@ impl Made {
          let requirements = needs.memory_requirements;
          (core.counters).timed(Part::ImageCreate, requirements.size, created, false);
          let bits = requirements.memory_type_bits;
@@ -891,7 +891,7 @@ index bee930ee11b4e94eeede600127158392f7a6f355..6de6143a4c22a58c839406dee0ec87c3
          };
          let (backing, memory, offset) = if let Bind::InPlace {
              explicit: Explicit::DmaBuf(fd),
-@@ -7640,12 +7701,8 @@ impl Made {
+@@ -7686,12 +7747,8 @@ impl Made {
              let fit = heap_fit(core, d, class, &requirements, dedicated)?;
              let at = heap_place(heap, offset, fit, base, block_len)?;
              (Backing::InBlock, memory, at)
@@ -906,7 +906,7 @@ index bee930ee11b4e94eeede600127158392f7a6f355..6de6143a4c22a58c839406dee0ec87c3
          } else {
              let is_transient = matches!(bind, Bind::Transient);
              let (memory_type, allowed) = if is_transient {
-@@ -13579,4 +13636,107 @@ mod explicit_in_block_tests {
+@@ -13625,4 +13682,107 @@ mod explicit_in_block_tests {
              vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE
          ));
      }

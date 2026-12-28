@@ -12,7 +12,7 @@ Signed-off-by: TeslaZY <TeslaZY@outlook.com>
  1 file changed, 186 insertions(+), 28 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 3fc1bc14d8ea1f2b46028431cd79aad987967ad6..d0db21baf0c3bf727fbaef96930517b9a67ca3f5 100644
+index fdb77590a5bb054259e6d8d3b045a328c772ec38..2a1505ad423cb674a6fa08cc420a1400231a3f74 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -1265,10 +1265,125 @@ const SHADOW_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
@@ -229,7 +229,7 @@ index 3fc1bc14d8ea1f2b46028431cd79aad987967ad6..d0db21baf0c3bf727fbaef96930517b9
              unsafe { make_image(core, d, shape, plan, Bind::Pooled, default_compression) }
                  .map_err(|unmade| unmade.error(d))?;
          core.counters.rise(Gauge::Shadows);
-@@ -3492,6 +3640,7 @@ impl Device {
+@@ -3526,6 +3674,7 @@ impl Device {
              .flatten();
          // Where the linear image with the feedback usage does not lie as the texture's bytes do,
          // the one without it may: a draw then reads it through its shadow (`Plan::linear_loop`).
@@ -237,7 +237,7 @@ index 3fc1bc14d8ea1f2b46028431cd79aad987967ad6..d0db21baf0c3bf727fbaef96930517b9
          let mut made = match tr {
              Some(t) => match try_transient_then_ordinary(
                  // SAFETY: the device is live, and `t` and `plan` were checked against their image
-@@ -3510,7 +3659,7 @@ impl Device {
+@@ -3544,7 +3693,7 @@ impl Device {
              None => fit_linear(&mut plan, bind, |plan, bind| {
                  // Only ordinary pooled images with the BGRA load workaround.
                  // Heap sizing and every external memory contract stay unchanged.
@@ -246,7 +246,7 @@ index 3fc1bc14d8ea1f2b46028431cd79aad987967ad6..d0db21baf0c3bf727fbaef96930517b9
                      && core.avoid_optimal_color_afbc_via_ext
                      && placed
                      && matches!(bind, Bind::Pooled)
-@@ -3519,18 +3668,35 @@ impl Device {
+@@ -3553,18 +3702,35 @@ impl Device {
                      && d.texture_type == TextureType::Type2D
                      && d.mipmap_level_count == 1
                      && d.array_length == 1
@@ -286,7 +286,7 @@ index 3fc1bc14d8ea1f2b46028431cd79aad987967ad6..d0db21baf0c3bf727fbaef96930517b9
              }),
          };
          // Where the device's linear image does not take the texture's layout, an image of its own
-@@ -3618,21 +3784,12 @@ impl Device {
+@@ -3655,21 +3821,12 @@ impl Device {
                  && d.array_length == 1
                  && d.storage_mode == StorageMode::Private
              {
@@ -311,7 +311,7 @@ index 3fc1bc14d8ea1f2b46028431cd79aad987967ad6..d0db21baf0c3bf727fbaef96930517b9
                  made: (d, shape, snapshot),
                  shadow: Mutex::new(None),
              })
-@@ -6628,7 +6785,7 @@ unsafe fn make(
+@@ -6665,7 +6822,7 @@ unsafe fn make(
      bind: Bind,
  ) -> Result<Objects, Unmade> {
      // SAFETY: the caller's contract.
@@ -320,7 +320,7 @@ index 3fc1bc14d8ea1f2b46028431cd79aad987967ad6..d0db21baf0c3bf727fbaef96930517b9
  }
  
  // # Safety
-@@ -6640,7 +6797,7 @@ unsafe fn make_image(
+@@ -6677,7 +6834,7 @@ unsafe fn make_image(
      plan: &Plan,
      bind: Bind,
      default_compression: bool,
@@ -329,7 +329,7 @@ index 3fc1bc14d8ea1f2b46028431cd79aad987967ad6..d0db21baf0c3bf727fbaef96930517b9
      let mut made = Made {
          default_compression,
          ..Made::default()
-@@ -6658,9 +6815,9 @@ unsafe fn make_image(
+@@ -6695,9 +6852,9 @@ unsafe fn make_image(
          })) if default_compression => {
              // SAFETY: the failed attempt released its objects above. A default layout
              // may need extra metadata. Retry once with compression disabled.
@@ -341,7 +341,7 @@ index 3fc1bc14d8ea1f2b46028431cd79aad987967ad6..d0db21baf0c3bf727fbaef96930517b9
      }
  }
  
-@@ -13627,6 +13784,7 @@ impl Device {
+@@ -13673,6 +13830,7 @@ impl Device {
          let shadowing = (!looped && plan.reads_attachments() && plan.shadow_offered(core, &shape))
              .then(|| {
                  Box::new(Shadowing {

@@ -15,7 +15,7 @@ Signed-off-by: TeslaZY <TeslaZY@outlook.com>
  1 file changed, 71 insertions(+), 11 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 1f231b8a2a60b4ef34ab0375146e54551afd5657..348697a79894e8f4a873e3d8058638a99ce8814c 100644
+index afa9ed4f029ff823f3bc51473765f01edbb827fb..fec2208d844c01f754b7616a2798abd45ea3772a 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -1280,17 +1280,75 @@ fn snapshot_compression(
@@ -120,7 +120,7 @@ index 1f231b8a2a60b4ef34ab0375146e54551afd5657..348697a79894e8f4a873e3d8058638a9
          usage,
          vk::Format::B8G8R8A8_UNORM,
          [3840, 2160, 1],
-@@ -3426,12 +3486,11 @@ impl Device {
+@@ -3460,12 +3520,11 @@ impl Device {
                  Err(error) => Err(error),
              },
              None => fit_linear(&mut plan, bind, |plan, bind| {
@@ -134,7 +134,7 @@ index 1f231b8a2a60b4ef34ab0375146e54551afd5657..348697a79894e8f4a873e3d8058638a9
                      && matches!(bind, Bind::Pooled)
                      && plan.attachment_reads
                      && !core.feedback_loop
-@@ -3439,7 +3498,8 @@ impl Device {
+@@ -3473,7 +3532,8 @@ impl Device {
                      && d.mipmap_level_count == 1
                      && d.array_length == 1
                      && plan.samples == vk::SampleCountFlags::TYPE_1

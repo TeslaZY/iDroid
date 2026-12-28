@@ -244,10 +244,10 @@ index 7c767d869168eb10d09da6c4f42e515ff9245d61..d195396a54abdff53c25518edf73ef33
      ("visibility.rs", "write", Ordered::Marked),
      // The pass's own rendering: each function that ends one is a row of `ENDS`.
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 8446754cda065b05557abb73dfbc9c40f78e2869..d29780e8b3736cdde9c2bebad0d07eb2e6f79c57 100644
+index 1f2df13917919e0d69ddd174cda7418f96997259..264822cdd0de11cbd037c9eb5c5ce1bcc656f9ad 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -3419,8 +3419,34 @@ impl Device {
+@@ -3456,8 +3456,34 @@ impl Device {
          let attachment_reads =
              plan.attachment_reads && (looped || !laid_over || plan.shadow_offered(core, &shape));
          let shadowing = (attachment_reads && !looped).then(|| {
@@ -283,7 +283,7 @@ index 8446754cda065b05557abb73dfbc9c40f78e2869..d29780e8b3736cdde9c2bebad0d07eb2
                  shadow: Mutex::new(None),
              })
          });
-@@ -10405,7 +10431,16 @@ pub(crate) trait TextureObject {
+@@ -10451,7 +10477,16 @@ pub(crate) trait TextureObject {
          let mut view = lock(&at.view);
          if view.is_none() {
              let core = &self.object().core;
@@ -301,7 +301,7 @@ index 8446754cda065b05557abb73dfbc9c40f78e2869..d29780e8b3736cdde9c2bebad0d07eb2
              // SAFETY: the shadow is bound, of the image's format, levels and layers, which hold
              // the sampled view's range, and of the sampled usage.
              let made = unsafe {
-@@ -10429,6 +10464,33 @@ pub(crate) trait TextureObject {
+@@ -10475,6 +10510,33 @@ pub(crate) trait TextureObject {
          Ok(Some(shadow))
      }
  

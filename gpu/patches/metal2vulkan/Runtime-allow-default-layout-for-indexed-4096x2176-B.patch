@@ -13,7 +13,7 @@ Signed-off-by: TeslaZY <TeslaZY@outlook.com>
  1 file changed, 23 insertions(+), 1 deletion(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 348697a79894e8f4a873e3d8058638a99ce8814c..22df7cba55f2da06b77640a92283506c01688e2c 100644
+index fec2208d844c01f754b7616a2798abd45ea3772a..208e89b49205c0921688a2cdc6e6f24f9d3fe96d 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -1299,7 +1299,8 @@ fn guarded_color_compression(

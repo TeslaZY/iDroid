@@ -74,10 +74,10 @@ index d9cf0c65fbac371832de0f0a48c80fa5a6bf9c2a..b1b412aab179824ec645ae449c17a3f5
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 6de6143a4c22a58c839406dee0ec87c3d3ee0333..2ee2ba1ad9ac6968ee310da1a24bff8b98f6b0bc 100644
+index cfd232eb645a2427ca4d2f30e4ad8418f7f8a8eb..2b771c4c5fdbfb6b314aab4a7456b94566378bd0 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -11740,7 +11740,7 @@ pub(crate) trait TextureObject {
+@@ -11786,7 +11786,7 @@ pub(crate) trait TextureObject {
      /// For the device tests: the memory its image is placed in, as the allocation and the offset
      /// there; `None` for an image of no place.
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
