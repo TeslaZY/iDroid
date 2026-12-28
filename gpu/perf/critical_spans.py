@@ -91,14 +91,17 @@ def split_evidence(passes, inputs, previous, leading):
                                if all(r["gpu_ns"] is not None for r, _ in helper) else None))
 
 
-def analyze(path):
+def analyze(path, *, wake_details=False):
     g = capture(path)
     uid = int((path / 'uid').read_text())
     actors = threads(path / 'threads', uid)
-    start, end, _ = replay((path / 'local.input').read_text().splitlines())
+    start, end, sends = replay((path / 'local.input').read_text().splitlines())
     active, _, events, off = trace_data(path / 'run.pf', uid, 0, 1)
     marks, _, cpu, _, _, ready = scheduler(events, off, actors, start, end, 8*MS)
     wakes = list(observed_wakes(events, off, actors[0]))
+    if wake_details:
+        from wake_cycles import WakeCycles, roles
+        timeline = WakeCycles(events, off, actors[0], cpu, sends, roles(path, uid))
     lo, hi = bound_clock(g, events, off)
     delta = (lo+hi)//2
     # The identity of a drawing does not depend on complete memory-shadow records.
@@ -183,15 +186,19 @@ def analyze(path):
             times_ns[f'full_passes_{num}'] = (sum(r['gpu_ns'] for r in full)
                                               if all(r['gpu_ns'] is not None for r in full)
                                               else None)
-        yield dict(queue=q, second=s+1, present=batch['present_key'], clock_width_ns=hi-lo,
+        details = timeline.span(left, a, wakes) if wake_details else {}
+        yield dict(queue=q, second=s+1, present=batch['present_key'], clock_width_ns=hi-lo, **details,
                    prelude_wakes=count, **order,
                    **{k: v/MS if v is not None else None for k, v in times_ns.items()})
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--wake-details', action='store_true',
+                        help='separate the first run, repeated wakes, thread peers and input times')
     parser.add_argument('capture', type=Path)
-    rows = list(analyze(parser.parse_args().capture))
+    args = parser.parse_args()
+    rows = list(analyze(args.capture, wake_details=args.wake_details))
     if not rows:
         sys.exit("No complete three-command cycles")
     writer = csv.DictWriter(sys.stdout, list(rows[0]))
