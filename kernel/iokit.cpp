@@ -2605,9 +2605,12 @@ void ool_reply(ReplySpec& out, const std::vector<uint8_t>& bytes) {
 // only told when the queue goes from empty to not: an empty message to `port`, its receive
 // right by name. False where the entry does not fit: it is lost.
 bool data_queue_put(uint32_t* queue, uint32_t capacity, uint32_t port, const void* data, uint32_t size,
-                    bool trace_hid = false) {
+                    dragtrace::QueueProbe* probe = nullptr) {
   uint32_t head = __atomic_load_n(&queue[1], __ATOMIC_ACQUIRE);
   uint32_t tail = __atomic_load_n(&queue[2], __ATOMIC_ACQUIRE);
+#ifdef IDROID_DRAG_TRACE
+  if (probe) probe->before(capacity, head, tail);
+#endif
   uint8_t* entries = reinterpret_cast<uint8_t*>(queue + 3);
   uint32_t entry = size + 4, new_tail;
   if (tail >= head) {
@@ -2631,11 +2634,16 @@ bool data_queue_put(uint32_t* queue, uint32_t capacity, uint32_t port, const voi
     return false;
   }
 #ifdef IDROID_DRAG_TRACE
-  const auto traced = dragtrace::input && trace_hid
+  const auto traced = dragtrace::input && probe
                           ? dragtrace::write(dragtrace::Hid, dragtrace::input, tail, new_tail) : 0;
+  if (probe) probe->pushed(traced, tail, new_tail);
 #endif
   __atomic_store_n(&queue[2], new_tail, __ATOMIC_RELEASE);
-  if (tail == __atomic_load_n(&queue[1], __ATOMIC_ACQUIRE)) {
+  const uint32_t observed = __atomic_load_n(&queue[1], __ATOMIC_ACQUIRE);
+#ifdef IDROID_DRAG_TRACE
+  if (probe) probe->sample(observed, new_tail);
+#endif
+  if (tail == observed) {
     // Data available: an empty message to the notification port.
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, port, 0, 0, 0};
 #ifdef IDROID_DRAG_TRACE
@@ -2987,6 +2995,9 @@ struct SwapLayer {
 struct Swap {
   uint32_t id = 0;
   uint32_t surface = 0;
+#ifdef IDROID_DRAG_TRACE
+  uint64_t observation = 0;
+#endif
   std::vector<SwapLayer> layers;  // bottom first
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
@@ -3545,6 +3556,7 @@ void swap_end(Swap swap) {
 #ifdef IDROID_DRAG_TRACE
   if (dragtrace::enabled()) {
     const auto stamp = dragtrace::write(dragtrace::Swap, swap.queued_ns, swap.id, swap.surface, dragtrace::call);
+    if (swap.observation) dragtrace::write(dragtrace::SwapLink, swap.observation, stamp);
     for (size_t i = 0; i < swap.layers.size(); ++i) {
       const auto& layer = swap.layers[i];
       const uint64_t seed = layer.held ? (uint64_t{1} << 32) | iosurface::observed_seed(layer.held.get()) : 0;
@@ -3711,9 +3723,30 @@ struct HidService {
   uint64_t owner = UINT64_MAX;   // connection index, claimed by map or notification registration
   uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
   uint32_t pointer_buttons = 0;
+#ifdef IDROID_DRAG_TRACE
+  dragtrace::QueueProbe probe;
+#endif
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
+#ifdef IDROID_DRAG_TRACE
+// Before taking the display lock, sample this process's mapped queues only.
+// Do not wait, read event payloads, infer the consumer TID or advance a head.
+uint64_t observe_drag_queues(dragtrace::Kind phase, uint32_t swap_id, bool cursor_only = false) {
+  if (!dragtrace::enabled()) return 0;
+  std::unique_lock<std::mutex> lock(g_hid_lock, std::try_to_lock);
+  const auto begin = dragtrace::write(phase, swap_id, dragtrace::call, cursor_only, lock.owns_lock());
+  if (!lock) return begin;
+  for (const auto& service : g_hid) {
+    if (!service.queue || !service.probe.id) continue;
+    uint32_t offsets[2];
+    if (trap::copy_in(offsets, reinterpret_cast<uint64_t>(service.queue + 1), sizeof(offsets)))
+      service.probe.sample(offsets[0], offsets[1], begin);
+  }
+  return begin;
+}
+#endif
+
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
 struct Finger { bool down, from_edge; int source; float x, y; };
 Finger g_fingers[5], g_car_fingers[5];
@@ -3816,7 +3849,11 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
 // port: the reader is only told when the queue goes from empty to not, so an event queued
 // before then would leave every later one unread.
 void hid_enqueue(HidService& d, const void* data, uint32_t size) {
-  const bool put = d.queue && d.notify_port && data_queue_put(d.queue, kHidQueueSize, d.notify_port, data, size, true);
+  dragtrace::QueueProbe* trace = nullptr;
+#ifdef IDROID_DRAG_TRACE
+  trace = &d.probe;
+#endif
+  const bool put = d.queue && d.notify_port && data_queue_put(d.queue, kHidQueueSize, d.notify_port, data, size, trace);
 #ifdef IDROID_DRAG_TRACE
   if (!put && dragtrace::input) dragtrace::write(dragtrace::Rejected, dragtrace::input);
 #else
@@ -6768,6 +6805,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
         h->queue = reinterpret_cast<uint32_t*>(addr);
         h->queue[0] = kHidQueueSize;
+#ifdef IDROID_DRAG_TRACE
+        h->probe = {};
+#endif
         open_input(*h);
       }
       if (n.hotplug()) {
@@ -6796,6 +6836,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (rq.nports && rq.ports[0]) d.owner = rq.kobj_data;
         }
         bool opening = !d.notify_port;
+#ifdef IDROID_DRAG_TRACE
+        // A notification client may change while the mapping survives.
+        if (d.notify_port != (rq.nports ? rq.ports[0] : 0)) d.probe = {};
+#endif
         d.notify_port = rq.nports ? rq.ports[0] : 0;
         if (opening) open_input(d);
       } else if (conn && g_nodes[conn->node].cls == "IOMobileFramebufferShim" && rd.u32() == kFrameInfoType) {
@@ -7403,6 +7447,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
           home_cores::end();
+#ifdef IDROID_DRAG_TRACE
+          if (identity::mac()) observe_drag_queues(dragtrace::SwapBegin, swap_id);
+#endif
         } else if (selector == 5 && inband.size() >= (identity::tv() ? 0xecu : 0xacu)) {  // SwapEnd(swap state)
           // The thread that gives the swaps renders the compositor's frames: the GPU's host
           // puts it under the frame's performance hint (gpu.h), once.
@@ -7470,6 +7517,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           const bool cursor_only = active_mask == kCursorLayer;
           Swap swap;
           swap.id = ids[0];
+#ifdef IDROID_DRAG_TRACE
+          if (mac) swap.observation = observe_drag_queues(dragtrace::SwapEnd, swap.id, cursor_only);
+#endif
           swap.requested = delta ? 0 : stamps[0];
           for (int l = 1; !cursor_only && l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;

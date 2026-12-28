@@ -9,11 +9,7 @@ import struct
 import sys
 
 
-def check(path):
-    with (path/'input.csv').open() as f:
-        ids = [int(r['id']) for r in csv.DictReader(f) if r['pressed'] == '1']
-    if len(ids) != len(set(ids)) or not ids:
-        raise ValueError('need distinct pressed reports')
+def ring_events(path, ids):
     # The earlier physical/ring ends before its capture window.
     ring = path/('late.ring' if path.name == 'physical' else 'ring')
     buf = ring.read_bytes()
@@ -29,6 +25,28 @@ def check(path):
         if not low <= ticket <= n or (ticket-1) % (len(buf)//64-1) != slot:
             raise ValueError('unpublished or overwritten event')
         by_input[key].append(row)
+    return by_input
+
+
+def tails(path):
+    """Return consecutive writer observations, never consumer head positions."""
+    with (path/'input.csv').open() as f:
+        ids = [int(r['id']) for r in csv.DictReader(f)]
+    if len(ids) < 2 or any(b != a+1 for a,b in zip(ids,ids[1:])):
+        raise ValueError('need a continuous input sequence')
+    for rows in ring_events(path, ids).values():
+        rows.sort()
+        if [e[2] for e in rows] != [1, 2, 3, 5] or rows[0][6] not in (0, 1):
+            raise ValueError('need one HID return per absolute drag input')
+        yield rows[0][6], rows[3][4]
+
+
+def check(path):
+    with (path/'input.csv').open() as f:
+        ids = [int(r['id']) for r in csv.DictReader(f) if r['pressed'] == '1']
+    if len(ids) != len(set(ids)) or not ids:
+        raise ValueError('need distinct pressed reports')
+    by_input = ring_events(path, ids)
     complete = set()
     duplicates = 0
     for key, rows in by_input.items():

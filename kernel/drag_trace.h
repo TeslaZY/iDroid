@@ -4,6 +4,7 @@
 // Diagnostic builds only. The record number is a session-local identity, not a
 // Mach name. Anonymous tables never export addresses. All port, message and
 // reply table operations are serialized by the existing IPC lock.
+namespace idroid::dragtrace { struct QueueProbe; }
 #ifdef IDROID_DRAG_TRACE
 #include <atomic>
 #include <cstdint>
@@ -26,6 +27,9 @@ enum Kind : uint64_t {
   QueueSignal, Rejected,
   // Only a cooperating producer can witness its input and layer revision.
   Consumed, Revision, HookPost, HookJoin, HookDrain, HookOverflow,
+  QueueOpen, QueueWrite, QueueHead, SwapBegin, SwapLink, SwapEnd,
+  // The kernel never supplies the client's dispatch or logical state.
+  ModelState, BatchBegin, ClientPop,
 };
 constexpr size_t kSize = 16u << 20;
 constexpr size_t kHeader = 4096;
@@ -197,6 +201,23 @@ inline void drained(uint32_t index, uint32_t generation, bool ready) {
   write(HookDrain, route, hook, ready);
   hook = 0;
 }
+
+// One service mapping, serialized by the HID lock. Only start a
+// history at a known empty queue. Keep unlabelled entries in that history
+// too, or a head advance could be attributed to the wrong input.
+struct QueueProbe {
+  uint64_t id = 0;
+  void before(uint32_t capacity, uint32_t head, uint32_t tail) {
+    if (!id && input && head == tail) id = write(QueueOpen, capacity, head);
+    sample(head, tail);
+  }
+  void pushed(uint64_t hid, uint32_t tail, uint32_t next) const {
+    if (id) write(QueueWrite, id, hid, tail, next);
+  }
+  void sample(uint32_t head, uint32_t tail, uint64_t begin = 0) const {
+    if (id) write(QueueHead, id, head, tail, begin);
+  }
+};
 
 struct Context {
   uint64_t& slot;
