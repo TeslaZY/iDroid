@@ -30,7 +30,8 @@ class GeometryInputs(unittest.TestCase):
             list(attach([self.event._replace(v=v)], [self.draw]))
 
     def test_distinguishes_predecessor_from_existing_base(self):
-        for reason, expected in [(12, "base-present"), (20, "later-chunk"), (24, "predecessor")]:
+        for reason, expected in [(12, "base-present"), (20, "later-chunk"), (24, "predecessor"),
+                                 (25, "prefix-not-synced")]:
             v = self.event.v[:7] + (reason,) + self.event.v[8:]
             item, = attach([self.event._replace(v=v)], [self.draw])
             self.assertEqual(item["decision"], expected)

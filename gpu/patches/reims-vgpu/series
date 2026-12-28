@@ -76,3 +76,5 @@ Check-publication-and-write-history-for-S12-geometry.patch
 Try-keeping-repeated-indexed-loads-on-the-S12-owner.patch
 Test-Apple-family-prerequisites-in-arm64-device-repl.patch
 Answer-render-imageblock-sizes-from-reflection.patch
+S12-check-synchronized-inputs-after-an-ordered-part-.patch
+Keep-bounded-instanced-scissors-in-S12-geometry-hint.patch

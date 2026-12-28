@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 20:24:07 +0800
+Subject: [PATCH] Keep bounded instanced scissors in S12 geometry hints
+
+After a proven indexed draw, include the entire explicit scissor of each later direct instanced draw. Unknown or unbounded draws keep the original protection. Only mode 4 opts in.
+
+Upstream-Status: Inappropriate [local S12 geometry experiment]
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 84 +++++++++++++++++++
+ 1 file changed, 84 insertions(+)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index c106df2205a8023f5d9f26de0b806bd2df0703ce..0a0006bb1f08b4a9d794220ee5cc01b4863f5c78 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -865,6 +865,41 @@ struct Splitting {
+     paced: bool,
+ }
+ 
++/// A directly encoded instanced draw after a verified indexed draw. One
++/// explicit scissor constrains every instance. Keep the entire scissor,
++/// even if the indexed geometry covers none of it. Never use this for a
++/// full scissor, unknown state, arrays of viewports, or indirect commands.
++fn include_instances(
++    edges: [u32; 4],
++    clip: Option<[u32; 4]>,
++    full: [u32; 4],
++    payload: &[u8],
++) -> Option<[u32; 4]> {
++    let draw = read::<RgfxOpDrawPrimitivesInstances>(payload)?;
++    let rect = clip?;
++    if payload.len() != size_of::<RgfxOpDrawPrimitivesInstances>()
++        || draw.primitive_type > 4
++        || draw.instance_count == 0
++        || draw.vertex_count == 0
++        || draw.vertex_start.checked_add(draw.vertex_count)? > u64::from(u32::MAX)
++        || draw.instance_count > u64::from(u32::MAX)
++        || rect == full
++    {
++        return None;
++    }
++    let [x, y, w, h] = rect;
++    let (right, bottom) = (x.checked_add(w)?, y.checked_add(h)?);
++    if w == 0 || h == 0 || right > full[2] || bottom > full[3] {
++        return None;
++    }
++    Some([
++        edges[0].min(x),
++        edges[1].min(y),
++        edges[2].max(right),
++        edges[3].max(bottom),
++    ])
++}
++
+ /// Preserve the physical chunk index for tracing. A later chunk may only
+ /// request the additional range check after a synchronous commit of its
+ /// entire prefix on this owner. A helper never receives that permission.
+@@ -4962,6 +4997,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+         command: &P::CommandBuffer,
+         publication: GeometryOrder,
+         has_wait: bool,
++        include_clipped_instances: bool,
+     ) -> Option<[u32; 4]> {
+         use reims_vgpu_graphics::ops::render::*;
+         use reims_vgpu_vulkan::core::platform::resource::{
+@@ -5058,6 +5094,12 @@ impl<P: Platform> GraphicsDecoder<P> {
+                         .as_mut()?
+                         .1 = b.offset;
+                 }
++                RGFX_OP_RENDER_DRAW_PRIMITIVES_INSTANCES
++                    if include_clipped_instances && refined =>
++                {
++                    ndraw = ndraw.checked_add(1)?;
++                    out = include_instances(out, scissors, old, data)?;
++                }
+                 RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES | RGFX_OP_RENDER_DRAW_PRIMITIVES => {
+                     ndraw = ndraw.checked_add(1)?;
+                     let r = scissors?;
+@@ -5276,6 +5318,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                             cb,
+                             walk_chunk.geometry(mode),
+                             !events.waits.is_empty(),
++                            mode == 4,
+                         ) {
+                             reims_vgpu_vulkan::s12::add(104, 1);
+                             if id != 0 {
+@@ -17628,6 +17671,47 @@ mod tests {
+         p
+     }
+ 
++    #[test]
++    fn geometry_unions_every_instanced_scissor_without_using_the_first_draws_bounds() {
++        let inst = RgfxOpDrawPrimitivesInstances {
++            primitive_type: 3,
++            vertex_start: 0,
++            vertex_count: 6,
++            instance_count: 100,
++        };
++        let full = [0, 0, 3408, 2272];
++        let first = [1790, 850, 1990, 920];
++        let include = |area, rect| include_instances(area, rect, full, inst.as_bytes());
++        let next = include(first, Some([370, 350, 50, 58])).unwrap();
++        assert_eq!(next, [370, 350, 1990, 920]);
++        assert_eq!(
++            include(next, Some([3392, 2200, 16, 72])),
++            Some([370, 350, 3408, 2272])
++        );
++        for rect in [
++            None,
++            Some(full),
++            Some([1, 1, 0, 1]),
++            Some([0, 2000, 900, 900]),
++            Some([u32::MAX, 0, 1, 1]),
++        ] {
++            assert_eq!(include(next, rect), None);
++        }
++        let clip = Some([2, 3, 4, 5]);
++        assert_eq!(
++            include_instances(first, clip, full, &inst.as_bytes()[..24]),
++            None
++        );
++        let too_many = RgfxOpDrawPrimitivesInstances {
++            instance_count: u64::MAX,
++            ..inst
++        };
++        assert_eq!(
++            include_instances(first, clip, full, too_many.as_bytes()),
++            None
++        );
++    }
++
+     #[test]
+     fn geometry_prefix_requires_an_unbroken_run_of_commits() {
+         use GeometryOrder::{CommittedPrefix, First, Refused};

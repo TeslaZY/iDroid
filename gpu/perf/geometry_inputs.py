@@ -17,7 +17,7 @@ REASON = {
     # A read-only sync also initializes the base when shadow_reads is active.
     9: "current-writer", 10: "copy-kind", 11: "base-busy", 12: "base-present",
     15: "backend", 20: "later-chunk", 21: "earlier-draw", 22: "event",
-    23: "no-owner-order", 24: "predecessor",
+    23: "no-owner-order", 24: "predecessor", 25: "prefix-not-synced",
 }
 
 
