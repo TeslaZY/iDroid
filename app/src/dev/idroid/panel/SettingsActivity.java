@@ -2603,6 +2603,7 @@ public final class SettingsActivity extends Activity {
     // On a Mac the bridge serves the keyboard alone: its state is the keyboard's backend.
     private String keyboardPrivilegeStatusText() {
         switch (KeyboardCapture.status(this)) {
+            case ADB: return getString(R.string.settings_priv_status_keyboard_adb);
             case OFF: return getString(R.string.settings_priv_status_off);
             case ROOT: return getString(R.string.settings_priv_status_root);
             case SHIZUKU:

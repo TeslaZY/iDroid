@@ -500,6 +500,7 @@
     <string name="settings_priv_status_off">已关闭 · 标准 Android SDK</string>
     <string name="settings_priv_status_root">已就绪（直连 Root）</string>
     <string name="settings_priv_status_shizuku_root">已就绪（Shizuku Root）</string>
+    <string name="settings_priv_status_keyboard_adb">ADB 键盘桥接已连接</string>
     <string name="settings_priv_status_shizuku_adb">已就绪（Shizuku ADB）</string>
     <string name="settings_priv_status_waiting">%1$s · 点击连接或切换模式</string>
     <string name="settings_mac_orientation">显示方向</string>
