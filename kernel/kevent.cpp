@@ -91,7 +91,10 @@ struct Knote {
   bool active;       // condition holds / fired and not yet delivered
   bool in_active;    // linked into g_kqs[kq].active_head
   uint16_t active_prev, active_next;  // 1-based circular active list (0 when unlinked)
-  int64_t fired;     // timers: expirations; user: pending
+  union {
+    int64_t fired;       // timers: expirations; user: pending
+    int64_t vnode_size;  // EVFILT_VNODE: size at the previous notification
+  };
   uint64_t deadline; // timers (mach absolute)
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
@@ -808,9 +811,8 @@ bool ensure_vnode_fd() {
 uint32_t inotify_mask_for_vnode(uint32_t fflags) {
   uint32_t mask = 0;
   if (fflags & (NOTE_DELETE | NOTE_REVOKE)) mask |= IN_DELETE_SELF;
-  if (fflags & (NOTE_WRITE | NOTE_EXTEND)) {
-    mask |= IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO;
-  }
+  if (fflags & (NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB)) mask |= IN_MODIFY;
+  if (fflags & NOTE_WRITE) mask |= IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO;
   // The watched descriptor keeps the file open, so its removal comes as IN_ATTRIB too:
   // IN_DELETE_SELF waits for the last close.
   if (fflags & (NOTE_ATTRIB | NOTE_LINK | NOTE_DELETE)) mask |= IN_ATTRIB;
@@ -822,8 +824,7 @@ uint32_t inotify_mask_for_vnode(uint32_t fflags) {
 uint32_t vnode_notes_from_inotify(uint32_t mask) {
   uint32_t notes = 0;
   if (mask & (IN_DELETE_SELF | IN_UNMOUNT)) notes |= NOTE_DELETE | NOTE_LINK | NOTE_REVOKE;
-  if (mask & (IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))
-    notes |= NOTE_WRITE | NOTE_EXTEND;
+  if (mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO)) notes |= NOTE_WRITE;
   if (mask & IN_ATTRIB) notes |= NOTE_ATTRIB;  // and vnode_link_notes
   if (mask & IN_MOVE_SELF) notes |= NOTE_RENAME;
   return notes;
@@ -842,6 +843,17 @@ uint32_t vnode_link_notes(Knote& k) {
   return links ? NOTE_LINK : NOTE_DELETE | NOTE_LINK;
 }
 
+// IN_MODIFY covers both writes and truncation. Keep this independent of the
+// link-count check: chmod or an xattr change alone must not invalidate SQLite.
+uint32_t vnode_write_notes(Knote& k) {
+  struct stat st{};
+  if (fstat(static_cast<int>(k.kev.ident), &st) != 0) return NOTE_WRITE;
+  const auto old = k.vnode_size;
+  k.vnode_size = st.st_size;
+  if (st.st_size < old) return NOTE_ATTRIB;
+  return st.st_size > old ? NOTE_WRITE | NOTE_EXTEND : NOTE_WRITE;
+}
+
 // `counted`: the watch already there told of every change of the link count.
 void arm_vnode_watch(int i, int fd, bool counted = false) {
   Knote& k = g_knotes[i];
@@ -849,6 +861,7 @@ void arm_vnode_watch(int i, int fd, bool counted = false) {
   const bool known = fstat(fd, &st) == 0;
   // Before the watch, so that no change is missed. A count kept up so far stays: a change of
   // it may still be queued.
+  k.vnode_size = known ? st.st_size : 0;
   if (known && (k.vnode_wd < 0 || !counted)) k.vnode_links = static_cast<uint32_t>(st.st_nlink);
   if (known && st.st_nlink == 0) {
     uint32_t matched = (NOTE_DELETE | NOTE_LINK) & k.kev.fflags;
@@ -904,13 +917,17 @@ void drain_vnode_events() {
     while (off + static_cast<ssize_t>(sizeof(inotify_event)) <= n) {
       const auto* ev = reinterpret_cast<const inotify_event*>(buf + off);
       off += static_cast<ssize_t>(sizeof(inotify_event)) + static_cast<ssize_t>(ev->len);
-      uint32_t notes = vnode_notes_from_inotify(ev->mask);
+      // A child write does not change the parent directory's entries.
+      const uint32_t mask = ev->len ? ev->mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO)
+                                    : ev->mask;
+      uint32_t notes = vnode_notes_from_inotify(mask);
       for (int j = 0; j < g_knote_end; ++j) {
         Knote& k = g_knotes[j];
         if (!k.used || k.dying || k.kev.filter != EVFILT_VNODE || k.vnode_wd != ev->wd) continue;
         if (ev->mask & IN_IGNORED) k.vnode_wd = -1;
         uint32_t matched = notes;
-        if (ev->mask & IN_ATTRIB) matched |= vnode_link_notes(k);
+        if (mask & IN_ATTRIB) matched |= vnode_link_notes(k);
+        if (mask & IN_MODIFY) matched |= vnode_write_notes(k);
         matched &= k.kev.fflags;
         if (matched) {
           k.vnode_pending |= matched;
@@ -1678,6 +1695,9 @@ int apply(int kq, const Kev& c) {
       case EVFILT_VNODE: {
         k.vnode_wd = -1;
         k.vnode_pending = 0;
+        // The same inode can already have a watch on another queue. Deliver
+        // its older events before adding this subscriber to the shared wd.
+        drain_vnode_events();
         int fd = static_cast<int>(c.ident);
         mark_tracked_fd(fd);
         if (fcntl(fd, F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
@@ -1714,6 +1734,14 @@ int apply(int kq, const Kev& c) {
   }
   // Modify an existing knote.
   Knote& k = g_knotes[i];
+  // EV_ENABLE and EV_DISABLE can replace the interest mask without EV_ADD.
+  // Collect pending events against the old mask first.
+  if (c.filter == EVFILT_VNODE && k.kev.fflags != c.fflags) {
+    drain_vnode_events();
+    const bool counted = inotify_mask_for_vnode(k.kev.fflags) & IN_ATTRIB;
+    k.kev.fflags = c.fflags;
+    arm_vnode_watch(i, static_cast<int>(c.ident), counted);
+  }
   // XNU samples readiness again on an explicit enable or re-add, even
   // after EV_CLEAR consumed the last edge. Re-poll only this filter's
   // duplicate and retire any event already in flight under the old token.
@@ -1726,7 +1754,8 @@ int apply(int kq, const Kev& c) {
     // XNU keeps the original delivery mode on a descriptor re-add (kqrearm).
     // Keep its epoll registration too, including an EV_CLEAR private duplicate.
     uint16_t keep = c.filter == EVFILT_USER ? EV_CLEAR : 0;
-    if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_EXCEPT)
+    if (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_EXCEPT ||
+        c.filter == EVFILT_VNODE)
       keep = EV_CLEAR | EV_ONESHOT | EV_DISPATCH;
     k.kev.flags = static_cast<uint16_t>((k.kev.flags & (EV_EOF | keep)) | (c.flags & ~keep));
     if (c.filter == EVFILT_SOCK && k.kev.fflags != c.fflags) {
@@ -1751,11 +1780,6 @@ int apply(int kq, const Kev& c) {
       k.kev.fflags = c.fflags;
       k.kev.data = c.data;
       timer_set(i);
-    }
-    if (c.filter == EVFILT_VNODE && k.kev.fflags != c.fflags) {
-      const bool counted = inotify_mask_for_vnode(k.kev.fflags) & IN_ATTRIB;
-      k.kev.fflags = c.fflags;
-      arm_vnode_watch(i, static_cast<int>(c.ident), counted);
     }
     // A descriptor knote re-added with EV_ADD is watched again if it is still enabled
     // and inactive (epoll_arm is a no-op if already armed or edge-watched).
@@ -2027,6 +2051,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t* data_bottom, bool st
         active_list_remove(i);
         return false;
       }
+      out->flags |= EV_ADD;
       out->fflags = notes;
       break;
     }
