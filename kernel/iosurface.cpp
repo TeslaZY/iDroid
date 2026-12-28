@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "drag_trace.h"
 
 #include "iosurface.h"
 
@@ -1725,6 +1726,9 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
         // is given, and what a CPU writes under it the GPU reads at its next use.
         if (index == 2 && word(addr, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
         seed = (index == 3 && !read_only) ? word(addr, kStSeed)->fetch_add(1) + 1 : word(addr, kStSeed)->load();
+#ifdef IDROID_DRAG_TRACE
+        if (index == 3 && !read_only) dragtrace::write(dragtrace::SurfaceWrite, id, seed, dragtrace::call);
+#endif
       }
       if (p[2] && !trap::copy_out(p[2], &seed, 4)) {
         if (index == 2 && !read_only) undo_lock_write(id);
@@ -1776,6 +1780,12 @@ bool hold(uint32_t id, Props* layout_out, void** base) {
   *base = reinterpret_cast<void*>(l.addr + kStatePage);
   return true;
 }
+
+#ifdef IDROID_DRAG_TRACE
+uint32_t observed_seed(const void* base) {
+  return word(reinterpret_cast<uintptr_t>(base) - kStatePage, kStSeed)->load(std::memory_order_relaxed);
+}
+#endif
 
 void unhold(uint32_t id) {
   if (detach(id)) drop_global(id, true);
@@ -1848,7 +1858,12 @@ void cpu_writes(uint32_t id) {
   Local l;
   if (!local(id, &l)) return;
   if (word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, false);
+#ifdef IDROID_DRAG_TRACE
+  const auto seed = word(l, kStSeed)->fetch_add(1) + 1;
+  dragtrace::write(dragtrace::SurfaceWrite, id, seed, dragtrace::call);
+#else
   word(l, kStSeed)->fetch_add(1);
+#endif
 }
 
 }  // namespace idroid::iosurface

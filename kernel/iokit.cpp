@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "drag_trace.h"
 
 #include "identity.h"
 #include "iokit.h"
@@ -2603,7 +2604,8 @@ void ool_reply(ReplySpec& out, const std::vector<uint8_t>& bytes) {
 // the queue an IODataQueueAppendix the client ignores), `capacity` its queueSize. The reader is
 // only told when the queue goes from empty to not: an empty message to `port`, its receive
 // right by name. False where the entry does not fit: it is lost.
-bool data_queue_put(uint32_t* queue, uint32_t capacity, uint32_t port, const void* data, uint32_t size) {
+bool data_queue_put(uint32_t* queue, uint32_t capacity, uint32_t port, const void* data, uint32_t size,
+                    bool trace_hid = false) {
   uint32_t head = __atomic_load_n(&queue[1], __ATOMIC_ACQUIRE);
   uint32_t tail = __atomic_load_n(&queue[2], __ATOMIC_ACQUIRE);
   uint8_t* entries = reinterpret_cast<uint8_t*>(queue + 3);
@@ -2628,10 +2630,18 @@ bool data_queue_put(uint32_t* queue, uint32_t capacity, uint32_t port, const voi
   } else {
     return false;
   }
+#ifdef IDROID_DRAG_TRACE
+  const auto traced = dragtrace::input && trace_hid
+                          ? dragtrace::write(dragtrace::Hid, dragtrace::input, tail, new_tail) : 0;
+#endif
   __atomic_store_n(&queue[2], new_tail, __ATOMIC_RELEASE);
   if (tail == __atomic_load_n(&queue[1], __ATOMIC_ACQUIRE)) {
     // Data available: an empty message to the notification port.
     uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, port, 0, 0, 0};
+#ifdef IDROID_DRAG_TRACE
+    dragtrace::Context notice(dragtrace::notification,
+                              traced ? dragtrace::write(dragtrace::Notification, traced) : 0);
+#endif
     ipc::kernel_send(port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
   }
   return true;
@@ -3532,6 +3542,16 @@ void swap_end(Swap swap) {
   }
   swap.presentable = presentable_surface;
   swap.queued_ns = frames_now_ns();
+#ifdef IDROID_DRAG_TRACE
+  if (dragtrace::enabled()) {
+    const auto stamp = dragtrace::write(dragtrace::Swap, swap.queued_ns, swap.id, swap.surface, dragtrace::call);
+    for (size_t i = 0; i < swap.layers.size(); ++i) {
+      const auto& layer = swap.layers[i];
+      const uint64_t seed = layer.held ? (uint64_t{1} << 32) | iosurface::observed_seed(layer.held.get()) : 0;
+      dragtrace::write(dragtrace::Layer, stamp, i, layer.surface, seed);
+    }
+  }
+#endif
   std::vector<Swap> dropped;
   enqueue_swap(swap, hold, dropped);
   hold.unlock();
@@ -3796,8 +3816,12 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
 // port: the reader is only told when the queue goes from empty to not, so an event queued
 // before then would leave every later one unread.
 void hid_enqueue(HidService& d, const void* data, uint32_t size) {
-  if (!d.queue || !d.notify_port) return;
-  data_queue_put(d.queue, kHidQueueSize, d.notify_port, data, size);  // full: the event is lost
+  const bool put = d.queue && d.notify_port && data_queue_put(d.queue, kHidQueueSize, d.notify_port, data, size, true);
+#ifdef IDROID_DRAG_TRACE
+  if (!put && dragtrace::input) dragtrace::write(dragtrace::Rejected, dragtrace::input);
+#else
+  (void)put;
+#endif
 }
 
 struct HidEventHeader {
@@ -5287,6 +5311,9 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
 
 // The host's pointer report (kPointer): its connection's buttons, and a move.
 void pointer_report(HidService& d, const hostlink::Input& in) {
+#ifdef IDROID_DRAG_TRACE
+  dragtrace::Context source(dragtrace::input, in.drag_number);
+#endif
   set_pointer_buttons(in.source, in.a & kPointerButtonMask);
   pointer_from_host(d, in.x, in.y, in.time_ns, (in.b & 1) != 0);
 }
@@ -5376,6 +5403,9 @@ void panel_key(uint32_t key, bool down) {
 }
 
 void input_from_host(const hostlink::Input& in) {
+#ifdef IDROID_DRAG_TRACE
+  dragtrace::Context source(dragtrace::input, in.drag_number);
+#endif
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kKeyboard) return hotplug_device(g_keyboards[in.slot], in.source, in.device);
   if (in.kind == hostlink::Input::kKeyboardKey) {

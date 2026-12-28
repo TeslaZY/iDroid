@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "drag_trace.h"
 
 // ikernel: runs one iOS program from the firmware root with this process as its kernel.
 //
@@ -355,6 +356,9 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
+#ifdef IDROID_DRAG_TRACE
+  dragtrace::attach(std::getenv("IDROID_DRAG_TRACE"));
+#endif
   path::init_root_cache_gen(shm::make<std::atomic<uint32_t>>());
   if (home_placement && cpu_topo::info().heterogeneous && cpu_topo::info().p_cpus >= 2)
     home_cores::until = shm::make<std::atomic<uint32_t>>();

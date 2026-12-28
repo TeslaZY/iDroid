@@ -202,6 +202,9 @@ struct Input {
   float azimuth;   // stylus azimuth angle in radians (0..2*pi, 0 = +X right, pi/2 = +Y down)
   float motion[18];  // device motion [0..9], gamepad/mouse axes, or compass motion [0..17]
   uint64_t time_ns;  // host monotonic clock (0: now)
+#ifdef IDROID_DRAG_TRACE
+  uint64_t drag_number = 0;  // diagnostic metadata, never sent on the wire
+#endif
 };
 using InputSink = void (*)(const Input&);
 

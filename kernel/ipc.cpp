@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "drag_trace.h"
 
 #include "signals.h"
 #include "ipc.h"
@@ -694,6 +695,9 @@ void detach_dn_notify(int t, uint32_t idx, Entry& e) {
 void notify(NotifyRef r, uint32_t msgid, uint32_t value);
 
 void release_name_slot(int t, uint32_t idx, Entry& e) {
+#ifdef IDROID_DRAG_TRACE
+  dragtrace::release(&e);
+#endif
   uint8_t next_gen = static_cast<uint8_t>((e.gen + 1u) & 0x3fu);
   e = {};
   e.gen = next_gen;
@@ -734,6 +738,9 @@ void post_hook(Port& p, uint32_t id) {
   // A port is in the ring once however many messages arrive before the watcher runs (a
   // busy system keeps it waiting), and what does not fit is not forgotten: a message
   // whose arrival nobody hears of stays in its port for good.
+#ifdef IDROID_DRAG_TRACE
+  const bool pending = p.hook_posted;
+#endif
   if (!p.hook_posted) {
     uint32_t next = (t.ring_tail + 1) % kRing;
     if (next != t.ring_head) {
@@ -744,6 +751,9 @@ void post_hook(Port& p, uint32_t id) {
       t.ring_overflow = true;
     }
   }
+#ifdef IDROID_DRAG_TRACE
+  dragtrace::posted(id, p.gen, pending, p.hook_posted);
+#endif
   wake_watch(t);
 }
 
@@ -924,7 +934,7 @@ void destroy_set(uint32_t set_id, bool wake_self = true) {
 }
 
 void destroy_msg(Msg* m);
-void enqueue(uint32_t port_id, Msg* m);
+void enqueue(uint32_t port_id, Msg* m, uint64_t parent = 0);
 
 // A notification from the kernel: header + NDR + one u32 (mscount / name).
 void notify(NotifyRef r, uint32_t msgid, uint32_t value) {
@@ -1089,6 +1099,9 @@ void release_right(uint32_t id, uint32_t gen, uint8_t right) {
 }
 
 void destroy_msg(Msg* m) {
+#ifdef IDROID_DRAG_TRACE
+  dragtrace::forget(m);
+#endif
   if (!m) return;
   if (m->has_io_notifier) {
     // An unread callback gone: the next change sends another.
@@ -1216,7 +1229,7 @@ bool queue_would_loop(uint32_t id, const Msg* m) {
   return loops;
 }
 
-void enqueue(uint32_t id, Msg* m) {
+void enqueue(uint32_t id, Msg* m, uint64_t parent) {
   Port& p = g->ports[id];
   // XNU lets no circle of ports and messages form either: the message is destroyed, with the
   // rights in it, and its sender is told it was sent.
@@ -1245,8 +1258,19 @@ void enqueue(uint32_t id, Msg* m) {
     logf("ikernel: port %u backlog %u (receiver pid %d task %d, hook task %d, in %u sets, last id %#x)", id, p.count, rp,
          p.recv_task, p.hook_task, p.nsets, m->id);
   }
+#ifdef IDROID_DRAG_TRACE
+  const auto packet = dragtrace::queue(m, dragtrace::channel(id, p.gen), m->id, parent);
+  dragtrace::Context post_source(dragtrace::packet, packet);
+  if (packet && p.waiters.load(std::memory_order_relaxed))
+    dragtrace::write(dragtrace::QueueSignal, packet, dragtrace::channel(id, p.gen));
+#endif
   wake(id);
   for (SetLink* l = p.sets; l; l = l->port_next) {
+#ifdef IDROID_DRAG_TRACE
+    if (packet && g->ports[l->set].waiters.load(std::memory_order_relaxed))
+      dragtrace::write(dragtrace::QueueSignal, packet,
+                       dragtrace::channel(l->set, g->ports[l->set].gen));
+#endif
     if (was_empty) set_ready_push(g->ports[l->set], l);
     wake(l->set);
   }
@@ -1416,6 +1440,9 @@ uint32_t insert_in(int t, uint32_t id, uint32_t gen, uint8_t right) {
     e->port = id;
     e->port_gen = p.gen;
     e->sonce = 1;
+#ifdef IDROID_DRAG_TRACE
+    dragtrace::release(e);
+#endif
     return n;
   }
   uint32_t idx = rev(t)[id];
@@ -2194,6 +2221,9 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
   // port meanwhile), or the right has left since, even if it is back under the same name by
   // now, the receive ends with MACH_RCV_PORT_CHANGED, as XNU's does.
   uint32_t slept_on = 0, slept_gen = 0, slept_moves = 0;
+#ifdef IDROID_DRAG_TRACE
+  uint64_t trace_wait = 0, trace_take = 0;
+#endif
   while (true) {
     // thread_terminate has interrupted the wait (kTerminateSignal): the thread ends without
     // taking a message, which stays for another receiver, as XNU's aborted wait leaves it.
@@ -2264,7 +2294,14 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
           --p.count;
           if (!p.head) port_clear_ready(p);
           if (p.count < p.qlimit) on_queue_space(id);
+#ifdef IDROID_DRAG_TRACE
+          const bool once_reply = !m->has_io_notifier && m->reply_right == R_SEND_ONCE;
+#endif
           meta = prepare_copyout_msg(m, id, options);
+#ifdef IDROID_DRAG_TRACE
+          Entry* reply = once_reply && meta.reply_name && meta.reply_name != kDead ? entry(meta.reply_name) : nullptr;
+          trace_take = dragtrace::take(m, reply, trace_wait);
+#endif
           meta.size = msg_bytes;
           *out_size = meta.size;
           got = m;
@@ -2280,6 +2317,9 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         slept_moves = waitp.recv_moves;
         seq = waitp.seq.load(std::memory_order_relaxed);
         waitp.waiters.fetch_add(1, std::memory_order_relaxed);
+#ifdef IDROID_DRAG_TRACE
+        trace_wait = dragtrace::write(dragtrace::Wait, dragtrace::channel(slept_on, slept_gen));
+#endif
       }
     }
     if (too_large) {
@@ -2297,7 +2337,11 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
       return MACH_RCV_TOO_LARGE;
     }
     if (got) {
-      if (uint64_t err = finish_copyout_msg(got, meta, buf, options, aux)) return err;
+      const uint64_t err = finish_copyout_msg(got, meta, buf, options, aux);
+#ifdef IDROID_DRAG_TRACE
+      if (trace_take) dragtrace::write(err ? dragtrace::Failed : dragtrace::Delivered, trace_take);
+#endif
+      if (err) return err;
       if (meta.io_interest) {
         IpcHold h;
         activate_io_interest(meta.io_interest);
@@ -2315,8 +2359,14 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         return MACH_RCV_TIMED_OUT;
       }
     }
-    if (!shm::spin_for_change(shm::SpinSite::kMachRcv, slept_on, &waitp_ptr->seq, seq, &left))
-      shm::wait(&waitp_ptr->seq, seq, left);
+    const bool changed = shm::spin_for_change(shm::SpinSite::kMachRcv, slept_on, &waitp_ptr->seq, seq, &left);
+#ifdef IDROID_DRAG_TRACE
+    if (trace_wait) dragtrace::write(dragtrace::SpinEnd, trace_wait, changed);
+#endif
+    if (!changed) shm::wait(&waitp_ptr->seq, seq, left);
+#ifdef IDROID_DRAG_TRACE
+    if (trace_wait) dragtrace::write(dragtrace::WaitEnd, trace_wait);
+#endif
     waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
   }
 }
@@ -2456,6 +2506,9 @@ void* watch_main(void*) {
         Port& p = g->ports[id];
         // A queued port id can outlive the hook that posted it.
         if (p.used && p.hook_task == g_task && p.hook_posted) {
+#ifdef IDROID_DRAG_TRACE
+          dragtrace::drained(id, p.gen, p.kind == Kind::kSet || p.recv_task == g_task);
+#endif
           p.hook_posted = false;
           // A port whose receive right has left this task (in a message, or extracted by
           // another task) is not this task's kevent's to hear of.
@@ -4519,7 +4572,11 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
     m->descs[0].port_gen = g->ports[notifier].gen;
     m->starts_io_interest = true;
   }
+#ifdef IDROID_DRAG_TRACE
+  enqueue(dest_id, m, dragtrace::notification);
+#else
   enqueue(dest_id, m);
+#endif
   return MACH_MSG_SUCCESS;
 }
 
@@ -4533,10 +4590,19 @@ static __attribute__((noinline)) uint64_t serve_kobject_message(trap::Ctx& c, co
   uint8_t reply[4096 + 512];  // an io_connect_method reply carries up to 4096 bytes inband
   uint32_t rsize = 0;
   uint64_t reply_notifier = 0;
+#ifdef IDROID_DRAG_TRACE
+  dragtrace::Context scope(dragtrace::call, dragtrace::write(dragtrace::DirectCall, a.id));
+#endif
   mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);
+#ifdef IDROID_DRAG_TRACE
+  if (dragtrace::call) dragtrace::write(dragtrace::DirectEnd, dragtrace::call);
+#endif
   ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
   uint32_t local_disp = (a.bits >> 8) & 0x1F;
   if ((a.local && rsize) || reply_notifier) {
+#ifdef IDROID_DRAG_TRACE
+    dragtrace::Context response(dragtrace::notification, dragtrace::call);
+#endif
     uint64_t r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_notifier);
     if (r && a.local && rsize) {
       logf("ikernel: MIG %u reply to %#x failed: %#llx", a.id, a.local, (unsigned long long)r);
@@ -4659,6 +4725,10 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           if (!waitp) {
             uint32_t dest_id = 0, dest_gen = 0;
             uint8_t right = R_NONE;
+            uint64_t trace_parent = 0;
+#ifdef IDROID_DRAG_TRACE
+            if (remote_disp == 18) trace_parent = dragtrace::request(re);
+#endif
             if (!copyin(a.remote, remote_disp, &dest_id, &dest_gen, &right) || !dest_id || dest_id == kDead) {
               Entry* de = entry(a.remote);
               ILOG(kMissing, "ikernel: pid %d send id %#x to %#x: invalid dest (%s, was port %u)",
@@ -4675,7 +4745,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                   m->dest_send_port = dest_id;
                   m->dest_send_gen = dest_gen;
                 }
-                enqueue(dest_id, m);
+                enqueue(dest_id, m, trace_parent);
               } else {
                 release_right(dest_id, dest_gen, right);
               }

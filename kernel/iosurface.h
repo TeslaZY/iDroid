@@ -74,6 +74,10 @@ uint64_t trap(uint32_t index, const uint64_t* p);
 // buffer it shows) and gives its layout and its pixels in this process, which stay mapped
 // until unhold. False if there is no such surface.
 bool hold(uint32_t id, Props* layout, void** base);
+#ifdef IDROID_DRAG_TRACE
+// Only while the caller holds the base returned by hold. Not a layer generation.
+uint32_t observed_seed(const void* base);
+#endif
 void unhold(uint32_t id);
 
 // For the GPU (the bundle's ask for a surface's block in place): where the pixels of surface

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "drag_trace.h"
 
 #include "signals.h"
 #include "hostlink.h"
@@ -218,6 +219,9 @@ void* touch_main(void* arg) {
   PointerPacer::Source source;
   const bool mac = identity::mac();
   auto emit = [](const Input& event) {
+#ifdef IDROID_DRAG_TRACE
+    if (event.drag_number) dragtrace::write(dragtrace::Emit, event.drag_number);
+#endif
     if (InputSink sink = g_sink.load()) sink(event);
   };
   auto receive = [&](uint8_t* p, size_t n) -> ssize_t {
@@ -398,6 +402,10 @@ void* touch_main(void* arg) {
     } else {
       break;
     }
+#ifdef IDROID_DRAG_TRACE
+    if (mac && (in.kind == Input::kPointer || in.kind == Input::kTrackpad))
+      in.drag_number = dragtrace::write(dragtrace::Input, in.kind == Input::kPointer ? 1 : 2);
+#endif
     if (!mac) {
       emit(in);
       continue;

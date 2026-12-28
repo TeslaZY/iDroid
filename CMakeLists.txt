@@ -74,3 +74,8 @@ add_executable(ikernel
 )
 target_include_directories(ikernel PRIVATE kernel)
 target_link_options(ikernel PRIVATE -static)
+
+option(IDROID_DRAG_TRACE "Build the opt-in compositor diagnostic recorder" OFF)
+if(IDROID_DRAG_TRACE)
+  target_compile_definitions(ikernel PRIVATE IDROID_DRAG_TRACE=1)
+endif()
