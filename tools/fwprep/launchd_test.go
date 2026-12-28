@@ -2211,7 +2211,7 @@ func TestEnsureMacLinearWindowServerSurfacesPreservesPreferences(t *testing.T) {
 // airportd triggers, restores on-demand services, removes legacy desktop backdrop helper files
 // and jobs, stamps .launchd.pruned, and skips subsequent runs once current.
 func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
-	for _, previous := range []string{"mac-7", "mac-8", "mac-9", "mac-13"} {
+	for _, previous := range []string{"mac-7", "mac-8", "mac-9", "mac-13", "mac-19-settings-agent"} {
 		t.Run(previous, func(t *testing.T) { checkMacLaunchdUpgrade(t, previous) })
 	}
 }
@@ -2402,17 +2402,22 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	// mac-8 retained airportd. Development roots stamped mac-9 retained
 	// softwareupdated but predated the airportd change. mac-7 kept neither.
 	// mac-13 kept both, and disabled the Shortcuts agents siriactionsd and linkd, and replayd.
+	// An S11 TP4 root already has the Shortcuts agents but still lacks replayd.
+	pruned := previous == "mac-13" || previous == "mac-19-settings-agent"
 	jobs := origCache["LaunchDaemons"].(map[string]any)
-	if previous != "mac-8" && previous != "mac-13" {
+	if previous != "mac-8" && !pruned {
 		delete(jobs, airportPath)
 	}
-	if previous != "mac-9" && previous != "mac-13" {
+	if previous != "mac-9" && !pruned {
 		delete(jobs, updateKey)
 	}
 	cutAgents := map[string]bool{
 		"com.apple.siriactionsd.plist": true, "com.apple.linkd.plist": true, "com.apple.replayd.plist": true,
 	}
-	if previous == "mac-13" {
+	if previous == "mac-19-settings-agent" {
+		cutAgents = map[string]bool{"com.apple.replayd.plist": true}
+	}
+	if pruned {
 		for name := range cutAgents {
 			delete(jobs, "/System/Library/LaunchAgents/"+name)
 		}
@@ -2426,7 +2431,7 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	// A root pruned before keeps the firmware's agents in LaunchAgents.orig, and LaunchAgents
 	// without the ones that prune disabled. One never pruned has only LaunchAgents.
 	agentsDir := filepath.Join(root, "System/Library/LaunchAgents")
-	if previous == "mac-13" {
+	if pruned {
 		if err := os.MkdirAll(agentsDir+".orig", 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -2449,7 +2454,7 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if previous == "mac-13" {
+		if pruned {
 			if err := os.WriteFile(filepath.Join(agentsDir+".orig", name), b, 0o644); err != nil {
 				t.Fatal(err)
 			}
