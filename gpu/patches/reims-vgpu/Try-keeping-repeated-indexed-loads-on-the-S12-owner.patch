@@ -1,0 +1,337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 16:00:16 +0800
+Subject: [PATCH] Try keeping repeated indexed loads on the S12 owner
+
+Behind work, a helper may have to decline a geometry proof because earlier writes are still unknown. In experimental mode 3, move an existing two-way cut to an encoder boundary after repeated indexed loads when there is enough work for the helper. Preserve the existing validation, dependency and completion protocol. Keep all default modes unchanged.
+
+Upstream-Status: Inappropriate [local S12 scheduling experiment]
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/reims-vgpu-vulkan/src/s12.rs           |   3 +-
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 263 +++++++++++++++++-
+ 2 files changed, 252 insertions(+), 14 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/s12.rs b/crates/reims-vgpu-vulkan/src/s12.rs
+index 0d15d2f2ebfc2e1fb901534f8d404dbb3e4b9e40..3fcb4b5a35153fbdcf432242332bee304ad8570b 100644
+--- a/crates/reims-vgpu-vulkan/src/s12.rs
++++ b/crates/reims-vgpu-vulkan/src/s12.rs
+@@ -208,6 +208,7 @@ pub fn take_coverage(id: u64) -> Option<(u32, [u32; 4])> {
+ }
+ 
+ /// Isolated S12 trial. 0 keeps the old path, 1 measures, 2 also applies.
++/// 3 additionally tries to keep repeated indexed loads on the owner.
+ pub fn geometry_mode() -> u64 {
+     let base = page();
+     if base == 0 {
+@@ -215,7 +216,7 @@ pub fn geometry_mode() -> u64 {
+     }
+     // SAFETY: reserved word in the mapped control page, separate from sample tickets.
+     match unsafe { (*(base as *const AtomicU64).add(125)).load(Ordering::Acquire) } {
+-        mode @ (1 | 2) => mode,
++        mode @ (1..=3) => mode,
+         _ => 0,
+     }
+ }
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 690161fad749eb5b754a2cd3351530a1b3f8a233..ff085a466a804ed9164296fc19dc1b610dee4d1a 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -2705,17 +2705,28 @@ impl<P: Platform> GraphicsDecoder<P> {
+         // buffer of each chunk but its first ([`super::split`], "Two threads at once"); in two
+         // chunks, one a thread, where work its queue committed before is not yet complete
+         // ([`DEALT_BEHIND_WORK`]). A stream its take found no deal cuts is not read for one.
+-        let cuts = (split.as_ref().filter(|_| may_deal))
+-            .map(|s| {
+-                let room = TAKE_IN_FLIGHT_MAX.saturating_sub(s.in_flight.load(Ordering::Acquire));
+-                let most = if self.behind_work(&s.out) {
+-                    DEALT_BEHIND_WORK
+-                } else {
+-                    usize::MAX
+-                };
+-                (room + 1).min(most)
+-            })
+-            .and_then(|most| deal(ops, self.deal_min_bytes(), self.deal_chunk_bytes(), most));
++        let cuts = (split.as_ref().filter(|_| may_deal)).and_then(|s| {
++            let room = TAKE_IN_FLIGHT_MAX.saturating_sub(s.in_flight.load(Ordering::Acquire));
++            let most = if self.behind_work(&s.out) {
++                DEALT_BEHIND_WORK
++            } else {
++                usize::MAX
++            };
++            let chunk = self.deal_chunk_bytes();
++            let mut cuts = deal(ops, self.deal_min_bytes(), chunk, (room + 1).min(most))?;
++            // S12 only, and only behind work. The ordinary walk retains its
++            // early cuts on an idle queue, including queues short of room.
++            if most == DEALT_BEHIND_WORK
++                && let [cut] = cuts.as_mut_slice()
++                && reims_vgpu_vulkan::s12::geometry_mode() == 3
++                && let Some(end) = indexed_owner_cut(ops, *cut, chunk)
++            {
++                reims_vgpu_vulkan::s12::add(106, 1);
++                reims_vgpu_vulkan::s12::add(107, (end - *cut).to_u64());
++                *cut = end;
++            }
++            Some(cuts)
++        });
+         let walked = match cuts {
+             Some(cuts) => self.walk_dealt(
+                 ops,
+@@ -5206,7 +5217,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 let (id, chunk, ordinal) = reims_vgpu_vulkan::s12::render_scope();
+                 let mut area = hints.render_area;
+                 let mode = reims_vgpu_vulkan::s12::geometry_mode();
+-                if matches!(mode, 1 | 2) {
++                if matches!(mode, 1..=3) {
+                     if let Some([0, 0, w, h]) = area {
+                         if let Some(local) = self.geometry_hint(
+                             body,
+@@ -5231,7 +5242,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                                     ],
+                                 );
+                             }
+-                            if mode == 2 {
++                            if matches!(mode, 2 | 3) {
+                                 area = Some(local);
+                                 reims_vgpu_vulkan::s12::add(105, 1);
+                             }
+@@ -6138,6 +6149,103 @@ fn deal(ops: &[u8], min_bytes: usize, chunk_bytes: usize, most: usize) -> Option
+     (!cuts.is_empty() && encoders_to_deal(passes, renders, computes)).then_some(cuts)
+ }
+ 
++/// A scheduling hint only. Recognize a load/store colour pass with one
++/// origin-anchored indexed draw and subsequent draws under smaller scissors.
++/// Do not inspect an object's bytes, assume its dimensions, or infer coverage.
++/// The normal walk is still solely responsible for validation and geometry.
++fn indexed_load_run(body: &[u8], mut ops: &[u8]) -> Option<(u64, u64, [u32; 4])> {
++    use render::PassOp;
++    let pass = read::<RgfxRenderPassDesc>(body)?;
++    if pass.color_count != 1 || pass.depth.texture_obj_id != 0 || pass.stencil.texture_obj_id != 0 {
++        return None;
++    }
++    let color =
++        read::<RgfxRenderPassColorAttachment>(body.get(RGFX_RENDER_PASS_COLOR_OFFSET as usize..)?)?;
++    if color.texture_obj_id == 0
++        || color.load_action != 1
++        || color.store_action != 1
++        || color.resolve_texture_obj_id != 0
++    {
++        return None;
++    }
++    let mut rect = None;
++    let mut first: Option<(u64, u64, [u32; 4])> = None;
++    let mut smaller = false;
++    while !ops.is_empty() {
++        let (tag, data, len) = next_op(ops)?;
++        ops = &ops[len..];
++        match render::classify_pass_op(tag, data) {
++            PassOp::SetScissor(box_) if tag == RGFX_OP_RENDER_SET_SCISSOR_RECT => rect = box_,
++            PassOp::Draw if tag == RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES => {
++                let index = read::<RgfxOpDrawIndexedPrimitives>(data)?;
++                let [x, y, right, bottom] = rect?;
++                if let Some((_, _, [_, _, w, h])) = first {
++                    if right > w || bottom > h || (right - x >= w && bottom - y >= h) {
++                        return None;
++                    }
++                    smaller = true;
++                } else {
++                    if x != 0
++                        || y != 0
++                        || index.primitive_type != 3
++                        || index.index_type > 1
++                        || index.index_buffer_obj_id == 0
++                        || index.index_count == 0
++                        || index.index_count % 3 != 0
++                    {
++                        return None;
++                    }
++                    first = Some((color.texture_obj_id, index.index_buffer_obj_id, rect?));
++                }
++            }
++            PassOp::SetPipeline(_) | PassOp::Other => {}
++            _ => return None,
++        }
++    }
++    first.filter(|_| smaller)
++}
++
++/// A parallel helper starts without knowledge of the owner's writes. If the
++/// original two-way split bisects a series of indexed loads of one attachment
++/// from one buffer, let the owner keep the continuation. Keep a full chunk
++/// of useful work for the helper. A cut only moves to another encoder end.
++/// Never add a wait or pass the owner's read proof to another command buffer.
++fn indexed_owner_cut(ops: &[u8], cut: usize, reserve: usize) -> Option<usize> {
++    let mut at = 0;
++    let mut pass = None;
++    let mut key = None;
++    let mut moved = None;
++    let mut last_begin = 0;
++    while at < ops.len() {
++        let (tag, body, len) = next_op(&ops[at..])?;
++        let end = at + len;
++        match tag {
++            RGFX_OP_ENCODER_BEGIN_RENDER => {
++                last_begin = at;
++                pass = Some((body, end));
++            }
++            RGFX_OP_ENCODER_BEGIN_COMPUTE | RGFX_OP_ENCODER_BEGIN_BLIT => {
++                last_begin = at;
++                pass = None;
++            }
++            RGFX_OP_ENCODER_END => {
++                if let Some((desc, pos)) = pass.take()
++                    && let Some(run) = indexed_load_run(desc, &ops[pos..at])
++                {
++                    if end <= cut {
++                        key = Some(run);
++                    } else if key == Some(run) && ops.len() - end >= reserve {
++                        moved = Some(end);
++                    }
++                }
++            }
++            _ => {}
++        }
++        at = end;
++    }
++    moved.filter(|&end| end <= last_begin)
++}
++
+ /// Which of the `chunks` of a command buffer dealt to two threads at once the helper walks
+ /// ([`super::split`], "Two threads at once"), `true` at each of the helper's. The first chunk is
+ /// the lane's thread's, walked into the buffer's own command buffer. The others go the longest
+@@ -17396,6 +17504,135 @@ mod tests {
+         split
+     }
+ 
++    fn indexed_load(target: u64, id: u64, load: u32, sub: u64) -> Vec<u8> {
++        let draw = |id, x, width| {
++            let mut ops = op(
++                RGFX_OP_RENDER_SET_SCISSOR_RECT,
++                RgfxOpSetScissorRect {
++                    x,
++                    y: 0,
++                    width,
++                    height: 1080,
++                }
++                .as_bytes(),
++            );
++            ops.extend(indexed_draw_ops(2, 0, id, 0));
++            ops
++        };
++
++        let mut body = begin_render_body();
++        let color = RgfxRenderPassColorAttachment {
++            texture_obj_id: target,
++            load_action: load,
++            store_action: 1,
++            ..Default::default()
++        };
++        body.truncate(RGFX_RENDER_PASS_COLOR_OFFSET as usize);
++        body.extend_from_slice(color.as_bytes());
++        let mut p = op(RGFX_OP_ENCODER_BEGIN_RENDER, &body);
++        p.extend(op(
++            RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE,
++            RgfxOpSetRenderPipelineState { pipeline_obj_id: 0 }.as_bytes(),
++        ));
++        p.extend(draw(id, 0, 1920));
++        p.extend(draw(id, 0, sub));
++        p.extend(op(RGFX_OP_ENCODER_END, &[]));
++        p
++    }
++
++    #[test]
++    fn indexed_owner_cut_requires_a_repeated_load_and_a_tail() {
++        let p = indexed_load(4, 7, 1, 128);
++        let normal = passes(3);
++        let prefix = [normal.clone(), p.clone()].concat();
++        let cut = prefix.len();
++        let tail = passes(2);
++        let seq = |next: &[u8]| [prefix.as_slice(), next, tail.as_slice()].concat();
++        let all = seq(&p);
++        assert_eq!(
++            indexed_owner_cut(&all, cut, tail.len()),
++            Some(cut + p.len())
++        );
++        assert_eq!(indexed_owner_cut(&all, cut, tail.len() + 1), None);
++        assert_eq!(indexed_owner_cut(&all[..cut + p.len()], cut, 0), None);
++        assert_eq!(indexed_owner_cut(&all[..all.len() - 1], cut, 0), None);
++        for other in [
++            indexed_load(8, 7, 1, 128),
++            indexed_load(4, 9, 1, 128),
++            indexed_load(4, 7, 2, 128),
++            indexed_load(4, 7, 1, 1920),
++            indexed_load(4, 7, 1, 2000),
++            indexed_load(4, 7, 1, 0),
++            normal.clone(),
++        ] {
++            assert_eq!(indexed_owner_cut(&seq(&other), cut, 0), None);
++        }
++        let mut data = p.repeat(4);
++        data.extend(passes(4));
++        let at = p.len() * 2;
++        let moved = indexed_owner_cut(&data, at, 1).unwrap();
++        assert_eq!(moved, p.len() * 4);
++        assert!(encoder_follows(&data[moved..]));
++        assert_eq!(
++            walk_counts(&data)[1],
++            walk_counts(&data[..moved])[1] + walk_counts(&data[moved..])[1]
++        );
++        assert!(deal(&data, 0, 0, 2).is_some());
++    }
++
++    #[test]
++    fn indexed_split_preserves_the_command_and_completion_order() {
++        // A real decode with the prior submission still in flight. Exercise
++        // both modes in separate processes, without changing global state.
++        let Split {
++            p, mut dec, posted, ..
++        } = splitting();
++        let device = p.device();
++        dec.set_walk_hook(None);
++        dec.set_cut_behind_work(false);
++        let group = indexed_load(4, 3, 1, 128).repeat(4);
++        let side = DEAL_MIN_BYTES.div_ceil(2 * render_ops().len());
++        let stream = [passes(side), group, passes(side)].concat();
++        assert!(passes(side).len() >= DEAL_CHUNK_BYTES);
++        dec.set_deal_min_bytes(Some(usize::MAX));
++        let mark = p.call_log().mark();
++        assert_eq!(
++            dec.decode(&device, &command_buffer_message(364, 94, &stream))
++                .unwrap(),
++            Ok(())
++        );
++        let reference = whole_shapes(&walk_calls(&p, mark));
++        p.world().complete_all(CompleteOn::Caller);
++        let expected = answered(&posted);
++        assert_eq!(
++            dec.decode(&device, &command_buffer_message(365, 95, &passes(1)))
++                .unwrap(),
++            Ok(())
++        );
++        let _ = answered(&posted);
++        dec.set_deal_min_bytes(None);
++        dec.set_helper_first(true);
++        let mark = p.call_log().mark();
++        assert_eq!(
++            dec.decode(&device, &command_buffer_message(366, 96, &stream))
++                .unwrap(),
++            Ok(())
++        );
++        let calls = walk_calls(&p, mark);
++        let chunks = dealt_chunks(&calls);
++        assert_eq!(chunks.len(), 2);
++        assert_eq!(shapes(&chunks), reference);
++        let owned = calls
++            .iter()
++            .filter(|(helper, _, cb)| !*helper && cb.is_some())
++            .count();
++        let mode = reims_vgpu_vulkan::s12::geometry_mode();
++        assert_eq!(owned, side + if mode == 3 { 4 } else { 2 });
++        assert_eq!(answered(&posted), expected[..1]);
++        p.world().complete_all(CompleteOn::Caller);
++        assert_eq!(answered(&posted), expected[1..].repeat(2));
++    }
++
+     /// Where an op stream is cut into chunks dealt to two threads: at the end of each encoder that
+     /// ends the least bytes of a chunk after the last cut, into the most chunks at most, where it
+     /// holds 8 render or blit encoders and the least bytes at least, a queue barrier in them or

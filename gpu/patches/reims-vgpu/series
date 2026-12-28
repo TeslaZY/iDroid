@@ -73,3 +73,4 @@ Gate-local-render-hints-on-verified-vertex-bounds-in.patch
 Report-indexed-geometry-rejection-stages-on-S12-pass.patch
 Use-strict-placement-for-cached-IOSurface-images.patch
 Check-publication-and-write-history-for-S12-geometry.patch
+Try-keeping-repeated-indexed-loads-on-the-S12-owner.patch
