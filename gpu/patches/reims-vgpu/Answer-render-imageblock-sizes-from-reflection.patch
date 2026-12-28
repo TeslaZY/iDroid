@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 17:35:42 +0800
+Subject: [PATCH] Answer render imageblock sizes from reflection
+
+Use the sample count sent to the renderer and the reflected per-sample size. A vertex-only state has no imageblock, even with color attachments. Check the Apple texture rules independently of the advertised families. Leave explicit compute blocks and tile capabilities alone.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ guest/bundle/src/RgfxRenderPipelineState.mm |  35 +++++--
+ guest/bundle/tests/protocol_members.txt     |   2 +-
+ guest/bundle/tests/shell_tests.mm           | 107 ++++++++++++++++++++
+ 3 files changed, 134 insertions(+), 10 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxRenderPipelineState.mm b/guest/bundle/src/RgfxRenderPipelineState.mm
+index 645d793488c896eb9aa207f35bd1b85ad7a21bfb..45d685e6c94c0d93578c233d2083f674a8b948bb 100644
+--- a/guest/bundle/src/RgfxRenderPipelineState.mm
++++ b/guest/bundle/src/RgfxRenderPipelineState.mm
+@@ -269,6 +269,10 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ 	uint64_t _seqno;
+ 	// What the descriptor asked that the pipeline answers.
+ 	BOOL _supportIndirectCommandBuffers;
++	// Use the physical count sent on the wire. On M4 Max an absent fragment
++	// stage contributes no imageblock even when the descriptor has colors.
++	// An empty fragment function, in contrast, still counts its attachments.
++	uint32_t _imageblockSamples;
+ 	// The host's reflection, filled once RGFX_EVT_PIPELINE_REFLECTION for `_seqno`
+ 	// arrives through the reply reader; until then `_haveReflection` is NO and the
+ 	// getters answer documented placeholders.
+@@ -490,6 +494,7 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ 	                                                                         device:device
+ 	                                                                     serializer:serializer];
+ 	if (state != nil) {
++		state->_imageblockSamples = p.fragment.entry_point ? p.raster_sample_count : 0;
+ 		state->_supportIndirectCommandBuffers = descriptor.supportIndirectCommandBuffers;
+ 		[state rgfxTakeRoundingOf:descriptor];
+ 		state->_vertexAir = stageArguments(descriptor.vertexFunction);
+@@ -686,6 +691,7 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ 	                                                                         device:device
+ 	                                                                     serializer:serializer];
+ 	if (state != nil) {
++		state->_imageblockSamples = p.fragment.entry_point ? p.raster_sample_count : 0;
+ 		if ([descriptor respondsToSelector:@selector(supportIndirectCommandBuffers)])
+ 			state->_supportIndirectCommandBuffers = descriptor.supportIndirectCommandBuffers;
+ 		state->_mesh = YES;
+@@ -868,12 +874,30 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ // macOS 26.7.1, r_plain, r_mixed and r_mesh).
+ - (NSUInteger)imageblockSampleLength
+ {
+-	if (_haveReflection && rgfxAppleGPU(self.device)) {
++	if (_haveReflection && _reflection.status == RGFX_PIPELINE_OK && _imageblockSamples &&
++	    rgfxAppleGPU(self.device)) {
+ 		return _reflection.imageblock_sample_length;
+ 	}
+ 	return 0;
+ }
+ 
++// Ordinary render states use the attachment layout in the reflection. Mirror
++// rt's imageblock_memory_length_for_dimensions (depth ignored) and the wire's
++// 32-bit dimensions. Tile pipelines and explicit imageblocks are not created.
++- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)size
++{
++	if (!size.width || !size.height)
++		return 0;
++	NSUInteger length = self.imageblockSampleLength;
++	const NSUInteger width = size.width > UINT32_MAX ? UINT32_MAX : size.width;
++	const NSUInteger height = size.height > UINT32_MAX ? UINT32_MAX : size.height;
++	if (__builtin_mul_overflow(length, _imageblockSamples, &length) ||
++	    __builtin_mul_overflow(length, width, &length) ||
++	    __builtin_mul_overflow(length, height, &length))
++		return NSUIntegerMax;
++	return length;
++}
++
+ - (MTLResourceID)gpuResourceID
+ {
+ 	if (_deferred) {
+@@ -1424,8 +1448,7 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ }
+ 
+ // --- not on the wire ------------------------------------------------------------------
+-// The host answers no pipeline's memory or imageblock queries yet (RgfxPipelineReflection
+-// carries none): 0, logged.
++// Allocated size is not carried by RgfxPipelineReflection.
+ 
+ - (NSUInteger)allocatedSize
+ {
+@@ -1433,12 +1456,6 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
+ 	return 0;
+ }
+ 
+-- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)imageblockDimensions
+-{
+-	RGFX_UNSUPPORTED("imageblock memory queries (not in the host's reflection)");
+-	return 0;
+-}
+-
+ // --- unsupported: function pointers, binary functions, function tables, Metal 4 ----------
+ 
+ - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function
+diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
+index 27a524c7470092bf2f6df855e5ac026a981e1257..f19fc34021e854f8e2ffa38956943e4faf440520 100644
+--- a/guest/bundle/tests/protocol_members.txt
++++ b/guest/bundle/tests/protocol_members.txt
+@@ -1233,7 +1233,7 @@ functionHandleWithBinaryFunction:stage: unsupported function pointers
+ functionHandleWithFunction:stage: unsupported function pointers
+ functionHandleWithName:stage: unsupported function pointers
+ gpuResourceID implemented
+-imageblockMemoryLengthForDimensions: unsupported imageblock memory queries (not in the host's reflection)
++imageblockMemoryLengthForDimensions: implemented
+ imageblockSampleLength implemented
+ maxTotalThreadgroupsPerMeshGrid implemented
+ maxTotalThreadsPerMeshThreadgroup implemented
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 8cbd5b0fde3005859ba8fce6782e258b65574935..fe320d9ce389a4de4244d8f79824c30f0b03712e 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -12155,6 +12155,107 @@ void test_function_stage_attributes_from_the_shadow()
+ 	CHECK(functions >= 40 && attributes >= 200 && declaring >= 9 && renamed == 2 * declaring);
+ }
+ 
++// Construct the pipeline over the test ring and post a real reflection record. The host
++// returns a per-sample byte count. Its dimensions are not another synchronous query.
++void test_render_imageblock_dimensions()
++{
++	Fixture fx(0x80000);
++	const uint8_t bytes[] = {1, 2, 3, 4};
++	uint32_t status = 0;
++	RgfxLibrary *lib = [RgfxLibrary libraryWithData:bytes
++	                                         length:sizeof(bytes)
++	                                            key:nullptr
++	                                         device:nil
++	                                     serializer:&fx.ser
++	                                         status:&status];
++	CHECK(lib != nil);
++	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
++	d.vertexFunction = [lib newFunctionWithName:@"vmain"];
++	id<MTLFunction> fragment = [lib newFunctionWithName:@"fmain"];
++	CHECK(fragment != nil);
++	drainRing(fx.ring);
++	TestRing ring(0x8000);
++	RgfxReplyReader reader(ring.base(), ring.dataSize);
++	id apple = [RgfxAppleFamilyDevice new];
++	id guest = [RgfxGuestRulesDevice new];
++	CHECK(![guest supportsFamily:MTLGPUFamilyApple3]);
++	for (id device : {apple, guest, (id)nil}) {
++		bool supported = device == apple;
++#if defined(__arm64__)
++		supported |= device == guest;
++#endif
++		for (NSUInteger samples : {1u, 2u, 4u}) {
++			for (auto format : {MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA16Float,
++			                    MTLPixelFormatR8Unorm, MTLPixelFormatInvalid}) {
++				// The last case keeps a BGRA8 attachment but omits the fragment stage.
++				const bool vertexOnly = format == MTLPixelFormatInvalid;
++				d.fragmentFunction = vertexOnly ? nil : fragment;
++				d.colorAttachments[0].pixelFormat = vertexOnly ? MTLPixelFormatBGRA8Unorm : format;
++				d.rasterSampleCount = samples;
++				RgfxRenderPipelineState *ps =
++				    [RgfxRenderPipelineState renderPipelineStateWithDescriptor:d
++				                                                       device:device
++				                                                   serializer:&fx.ser
++				                                                        error:nullptr];
++				CHECK(ps != nil);
++				drainRing(fx.ring);
++				d.rasterSampleCount = samples == 1 ? 4 : 1;
++				MTLSize odd = MTLSizeMake(13, 7, 1);
++				CHECK([ps imageblockMemoryLengthForDimensions:odd] == 0);
++				[ps rgfxRegisterWithReplyReader:&reader];
++				RgfxPipelineReflection r = {};
++				r.header.type = RGFX_EVT_PIPELINE_REFLECTION;
++				r.header.size = sizeof(r);
++				r.header.seqno = ps.rgfxSeqno;
++				r.obj_id = ps.rgfxObjId;
++				r.status = RGFX_PIPELINE_OK;
++				r.kind = RGFX_PIPELINE_KIND_RENDER;
++				r.imageblock_sample_length = format == MTLPixelFormatR8Unorm ? 1 :
++				                             format == MTLPixelFormatRGBA16Float ? 8 : 4;
++				CHECK(ring.postFromHost(&r, sizeof(r)));
++				CHECK(reader.pump() == 1);
++				const NSUInteger sample = supported && !vertexOnly ? r.imageblock_sample_length : 0;
++				CHECK(ps.imageblockSampleLength == sample);
++				const NSUInteger stride = sample * samples;
++				for (MTLSize sz : {MTLSizeMake(1, 1, 1), MTLSizeMake(8, 8, 1), odd,
++				                   MTLSizeMake(7, 11, 2), MTLSizeMake(32, 16, 1)}) {
++					CHECK([ps imageblockMemoryLengthForDimensions:sz] == stride * sz.width * sz.height);
++				}
++				CHECK([ps imageblockMemoryLengthForDimensions:MTLSizeMake(0, 17, 1)] == 0);
++				const NSUInteger cap = UINT32_MAX;
++				const NSUInteger wide = !stride ? 0 : stride == 1 ? cap * cap : NSUIntegerMax;
++				CHECK([ps imageblockMemoryLengthForDimensions:MTLSizeMake(cap, cap, 1)] == wide);
++			}
++		}
++	}
++
++	// A mesh pipeline receives a larger reply with the same sample-length field.
++	MTLMeshRenderPipelineDescriptor *mesh = meshDescriptor(lib);
++	mesh.rasterSampleCount = 4;
++	RgfxRenderPipelineState *ps =
++	    [RgfxRenderPipelineState meshRenderPipelineStateWithDescriptor:mesh
++	                                                           device:apple
++	                                                       serializer:&fx.ser
++	                                                  maxTotalThreads:1024
++	                                                            error:nullptr];
++	CHECK(ps != nil);
++	drainRing(fx.ring);
++	[ps rgfxRegisterWithReplyReader:&reader];
++	uint8_t answer[sizeof(RgfxPipelineReflection) + sizeof(RgfxMeshPipelineReflection)] = {};
++	RgfxPipelineReflection refl = {};
++	refl.header.type = RGFX_EVT_PIPELINE_REFLECTION;
++	refl.header.size = sizeof(answer);
++	refl.header.seqno = ps.rgfxSeqno;
++	refl.obj_id = ps.rgfxObjId;
++	refl.status = RGFX_PIPELINE_OK;
++	refl.kind = RGFX_PIPELINE_KIND_MESH;
++	refl.imageblock_sample_length = 4;
++	std::memcpy(answer, &refl, sizeof(refl));
++	CHECK(ring.postFromHost(answer, sizeof(answer)));
++	CHECK(reader.pump() == 1);
++	CHECK([ps imageblockMemoryLengthForDimensions:MTLSizeMake(13, 7, 1)] == 1456);
++}
++
+ // A render pipeline's imageblockSampleLength is the host's answer on an Apple GPU's device, and 0 on
+ // any other, as the x86 Macs' devices answer (the AMD 5300M's and the Intel 630's, where the M3 Max
+ // answers 4 for one BGRA8 colour attachment; tools/oracle/oracle_fnreflect, r_plain).
+@@ -28517,6 +28618,11 @@ void test_separate_depth_stencil_failures()
+ int main(int argc, char **argv)
+ {
+ 	g_self = argv[0];
++	if (argc == 2 && std::strcmp(argv[1], "--imageblock-length") == 0) {
++		@autoreleasepool { test_render_imageblock_dimensions(); }
++		std::printf("imageblock length: OK (%d checks)\n", g_checks.load());
++		return 0;
++	}
+ 	if (argc == 2 && std::strcmp(argv[1], "--viewport-transform") == 0) {
+ 		@autoreleasepool { test_viewport_transform_selector(); }
+ 		std::printf("viewport transform: OK (%d checks)\n", g_checks.load());
+@@ -28648,6 +28754,7 @@ int main(int argc, char **argv)
+ 		test_function_stage_attributes_as_metal();
+ 		test_function_stage_attributes_from_the_shadow();
+ 		test_imageblock_sample_length_on_apple_gpus_alone();
++		test_render_imageblock_dimensions();
+ 		test_overlapping_arguments_refused_as_metal();
+ 		test_undecided_locations_refused_as_metal();
+ 		test_function_constants_make_follows_no_body();

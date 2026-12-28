@@ -3,10 +3,22 @@ import unittest
 
 from types import SimpleNamespace
 
-from critical_spans import thread_span, waiting, split_evidence
+from critical_spans import observed_wakes, prelude, thread_span, waiting, split_evidence
 
 
 class CriticalSpans(unittest.TestCase):
+    def test_only_wakes_from_observed_sleeps_partition_running_time(self):
+        events = [(10, False, 4, 7, 0, 1, ''), (12, True, 7, 4, 0, 0, ''),
+                  (13, True, 8, 4, 0, 0, ''), (14, False, 7, 4, 0, 0, ''),
+                  (17, False, 4, 8, 0, 0, ''), (18, True, 8, 4, 0, 0, ''),
+                  (19, False, 8, 4, 0, 0, '')]
+        wakes = list(observed_wakes(events, 2, 4))
+        self.assertEqual(wakes, [(8, 10)])
+        cpu = [(0, 8), (12, 15), (17, 25)]
+        self.assertEqual(prelude(cpu, wakes, 3, 21), (1, 5, 7))
+        self.assertEqual(prelude(cpu, wakes, 9, 21), (0, 0, 7))
+        self.assertEqual(prelude(cpu, wakes, 3, 10), (0, 0, 5))
+
     def test_cpu_distinguishes_runnable_from_sleep(self):
         self.assertEqual(thread_span([(1, 4), (7, 12)], [(6, 7)], 2, 10), (5, 1, 2))
         with self.assertRaises(ValueError):

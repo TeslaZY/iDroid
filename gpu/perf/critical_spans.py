@@ -25,6 +25,27 @@ def thread_span(cpu, ready, begin, end):
     return run, sched, end - begin - run - sched
 
 
+def observed_wakes(events, offset, main):
+    """Pair a sched_waking with a sleep on the same thread, never a preemption."""
+    asleep = None
+    for stamp, waking, src, dst, _, state, _ in sorted(events):
+        if waking:
+            if dst == main and asleep is not None:
+                yield asleep, stamp-offset
+                asleep = None
+        elif dst == main:
+            asleep = None
+        elif src == main:
+            asleep = stamp-offset if state & 3 else None
+
+
+def prelude(cpu, wakes, left, made):
+    """Split CPU time at the last observed wake. With no wake all time is in the tail."""
+    points = [t for start, t in wakes if left <= start < t < made]
+    cut = max(points, default=left)
+    return len(points), union_duration(cpu, left, cut), union_duration(cpu, cut, made)
+
+
 def waiting(begin, end, first, second, received, leaving):
     """Partition the wait. GPU timestamps can overlap across physical submissions."""
     if not first or not second or not begin <= received <= leaving <= end:
@@ -77,6 +98,7 @@ def analyze(path):
     start, end, _ = replay((path / 'local.input').read_text().splitlines())
     active, _, events, off = trace_data(path / 'run.pf', uid, 0, 1)
     marks, _, cpu, _, _, ready = scheduler(events, off, actors, start, end, 8*MS)
+    wakes = list(observed_wakes(events, off, actors[0]))
     lo, hi = bound_clock(g, events, off)
     delta = (lo+hi)//2
     # The identity of a drawing does not depend on complete memory-shadow records.
@@ -127,6 +149,9 @@ def analyze(path):
                 right-left == round(batch['cycle']*MS)):
             raise ValueError("ambiguous cycle")
         ran, sched, other = thread_span(cpu, ready, left, a)
+        count, prefix_cpu, tail_cpu = prelude(cpu, wakes, left, a)
+        if prefix_cpu + tail_cpu != ran:
+            raise ValueError("inconsistent main-thread split")
         segments = waiting(t, u, first, second, reply[two].time+delta, leave[two].time+delta)
         returns = [committed[e.v[0]].time for e in parts[two]]
         gap = min(x for x, _ in second)-max(returns)
@@ -142,6 +167,10 @@ def analyze(path):
         gpu_begin = max(t, min(x for x, _ in first + second))
         handoff = max(0, min(x for x, _ in second)-max(t, max(y for _, y in first)))
         times_ns = dict(cycle=right-left, before=a-left, running=ran, runnable=sched,
+                        cpu_before_last_wake=prefix_cpu, cpu_after_last_wake=tail_cpu,
+                        cpu_encode_to_wait=union_duration(cpu, a, t),
+                        cpu_during_wait=union_duration(cpu, t, u),
+                        cpu_tail=union_duration(cpu, u, right),
                         off_cpu=other, busy_before=union_duration(active, left, a),
                         encode_to_wait=t-a, wait=u-t, **segments,
                         lead=gpu_begin-t, busy_lead=union_duration(active, t, gpu_begin),
@@ -154,7 +183,8 @@ def analyze(path):
             times_ns[f'full_passes_{num}'] = (sum(r['gpu_ns'] for r in full)
                                               if all(r['gpu_ns'] is not None for r in full)
                                               else None)
-        yield dict(queue=q, second=s+1, present=batch['present_key'], clock_width_ns=hi-lo, **order,
+        yield dict(queue=q, second=s+1, present=batch['present_key'], clock_width_ns=hi-lo,
+                   prelude_wakes=count, **order,
                    **{k: v/MS if v is not None else None for k, v in times_ns.items()})
 
 

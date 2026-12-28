@@ -74,3 +74,5 @@ Report-indexed-geometry-rejection-stages-on-S12-pass.patch
 Use-strict-placement-for-cached-IOSurface-images.patch
 Check-publication-and-write-history-for-S12-geometry.patch
 Try-keeping-repeated-indexed-loads-on-the-S12-owner.patch
+Test-Apple-family-prerequisites-in-arm64-device-repl.patch
+Answer-render-imageblock-sizes-from-reflection.patch

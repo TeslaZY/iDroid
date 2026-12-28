@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Mon, 28 Dec 2026 17:35:42 +0800
+Subject: [PATCH] Test Apple family prerequisites in arm64 device replies
+
+Check the complete first Mac family and preserve negative or unknown backend answers. Verify that framebuffer fetch does not grant tile dispatch or imageblock support.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/reims-vgpu/src/graphics/device_info.rs | 41 +++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/crates/reims-vgpu/src/graphics/device_info.rs b/crates/reims-vgpu/src/graphics/device_info.rs
+index 92d5ac00c660dc5bf7ce8ad3c21f3a380a109459..ff3a05f1f9d76a970023c4350a3d7a53ad853c98 100644
+--- a/crates/reims-vgpu/src/graphics/device_info.rs
++++ b/crates/reims-vgpu/src/graphics/device_info.rs
+@@ -1093,6 +1093,47 @@ mod tests {
+         assert_eq!(answer(&apple7, 1008), Some(false));
+     }
+ 
++    #[test]
++    fn arm64_texture_rules_do_not_grant_an_incomplete_apple_family() {
++        let p = Arc::new(FakePlatform::new());
++        let device = p.device();
++        let platform = device.identity_caps();
++        let info = device_info(&device.caps(), platform.clone(), 4, GuestArch::Arm64, None);
++        assert_eq!(family(&info, 2002), Some(1));
++        // The arm guest can fetch a framebuffer. This is independent of imageblocks
++        // and of tile pipeline creation and dispatch.
++        assert_eq!(info.flags[2], 1);
++        for flag in [14, 17, 24] {
++            assert_eq!(info.flags[flag], 0);
++        }
++        let required: Vec<_> = APPLE_PIECES
++            .iter()
++            .filter(|(family, _)| *family <= FIRST_MAC_APPLE_FAMILY)
++            .flat_map(|(_, pieces)| pieces.iter().copied())
++            .collect();
++        let missing: Vec<_> = required
++            .iter()
++            .copied()
++            .filter(|p| !WIRED.contains(p))
++            .collect();
++        assert_eq!(family(&info, 1003), Some(u8::from(missing.is_empty())));
++        // Exercise the filter alone. Do not change the live capability report.
++        for &omit in &required {
++            let available: Vec<_> = required.iter().copied().filter(|p| *p != omit).collect();
++            let mut id = platform.clone();
++            cap_apple_families(&mut id, &available);
++            for f in 1001..=FIRST_MAC_APPLE_FAMILY {
++                assert_eq!(id.families[at(f)], Some(false), "{omit:?} family {f}");
++            }
++        }
++        for value in [Some(false), None] {
++            let mut id = platform.clone();
++            id.families[at(1003)] = value;
++            cap_apple_families(&mut id, &required);
++            assert_eq!(id.families[at(1003)], value);
++        }
++    }
++
+     /// Apple8's 64-bit atomic minimum and maximum, whose texture form rt refuses, is not the
+     /// lane's: with every other piece, Apple1 to Apple7 stand and Apple8 and Apple9 do not
+     #[test]
