@@ -43,6 +43,7 @@ PREAMBLE = r"""
 #include <thread>
 #include <vector>
 #include "gpu/host/queue_waiters.hpp"
+#include "kernel/gpu_activity.h"
 #include "gpu/host/surface_writes.hpp"
 using idroid::QueueWaiters;
 using idroid::SurfaceWrites;
@@ -69,7 +70,12 @@ struct Queue {
   uint64_t last_producer = 0, completed = 0;
   std::set<uint64_t> ahead;
 };
-struct Client { uint64_t context = 1; std::string name; std::vector<Queue> queues; };
+struct Client {
+  uint64_t context = 1;
+  std::string name;
+  std::vector<Queue> queues;
+  unsigned activity_slot = idroid::gpulink::Activity::kSlots;
+};
 struct SurfaceBlock {
   uint64_t offset = 0, serial = 1, cpu_gen = 0;
   bool making = false, releasing = false, syncing = false, written = false;
@@ -80,6 +86,7 @@ struct Host {
   std::condition_variable surface_changed_;
   std::map<uint32_t, SurfaceBlock> surfaces_;
   std::map<uint64_t, std::unique_ptr<Client>> clients_;
+  idroid::gpulink::Activity* activity_ = nullptr;
   QueueWaiters queue_waiters_;
   SurfaceWrites surface_writes_;
   uint64_t region_words[8] = {};

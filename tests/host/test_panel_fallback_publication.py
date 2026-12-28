@@ -41,7 +41,7 @@ public class PanelFrames {
   }
  }
  int getWidth(){return 1;} int getHeight(){return 1;}
- void layoutScreen(int w,int h){}
+ void layoutActiveSurface(){}
  void draw(){synchronized(drawLock) {}}
  __METHODS__
  static void waitFor(CountDownLatch l) {
