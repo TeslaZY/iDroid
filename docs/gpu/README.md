@@ -7,6 +7,8 @@ drivers). For build instructions, architecture overview, and test commands, see
 
 ## Documents
 
+- [玄戒 O3 · v0.13.0 内屏 HiDPI 基线](xring-o3-v0.13.0-baseline.md) — M367FC 的 Finder、终端拖窗和实体触控板实测。
+
 - [玄戒 O3 的 next 分阶段移植记录](xring-o3-next.md) — M367FC 上的堆纹理、登录框和外屏实测。
 
 - [Compiling iOS pipelines ahead of first use](pipeline-precompile.md) — how gpu-host keeps
