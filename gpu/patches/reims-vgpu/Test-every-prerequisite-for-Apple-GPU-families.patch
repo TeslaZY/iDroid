@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Sun, 27 Dec 2026 19:15:03 +0800
+Subject: [PATCH] Test every prerequisite for Apple GPU families
+
+Exercise the existing Mac family gate with each prerequisite removed
+individually through Apple7. Do not change the advertised features.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/reims-vgpu/src/graphics/device_info.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/device_info.rs b/crates/reims-vgpu/src/graphics/device_info.rs
+index 92d5ac00c660dc5bf7ce8ad3c21f3a380a109459..7247ced1d08d08a62588ca71406a48e105012dbe 100644
+--- a/crates/reims-vgpu/src/graphics/device_info.rs
++++ b/crates/reims-vgpu/src/graphics/device_info.rs
+@@ -1037,7 +1037,7 @@ mod tests {
+         assert_eq!(set(&no_placement, 16), Some(true));
+ 
+         // Short of Apple7, no Apple family stands, whichever piece is missing.
+-        for missing in [Piece::Metal4, Piece::Imageblocks, Piece::ArgumentEncoders] {
++        for missing in up_to(7) {
+             let short = without(missing);
+             for family in 1001..=1011 {
+                 assert_eq!(

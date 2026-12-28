@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Sun, 27 Dec 2026 19:15:03 +0800
+Subject: [PATCH] Run residency and queue lifetime tests together
+
+Expose the set and queue checks without the shader fixture suite.
+Keep the original full-suite coverage.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ guest/bundle/tests/queue_tests.mm | 12 ++++++++---
+ guest/bundle/tests/shell_tests.mm | 34 +++++++++++++++++++++++++++++++
+ 2 files changed, 43 insertions(+), 3 deletions(-)
+
+diff --git a/guest/bundle/tests/queue_tests.mm b/guest/bundle/tests/queue_tests.mm
+index 00bd09eaadb8f133f4520432837ebe2297a4741a..b2578b281f51e186c27428d3b29eb1fbf2d89e37 100644
+--- a/guest/bundle/tests/queue_tests.mm
++++ b/guest/bundle/tests/queue_tests.mm
+@@ -56,6 +56,7 @@
+ 
+ void rgfxQueueTests(const char *self);
+ void rgfxQueueWaitTests(const char *self);
++void rgfxQueueResidencyTests();
+ int rgfxQueueDiesCase(const char *name);
+ int rgfxQueueTimings(int rounds);
+ 
+@@ -3465,6 +3466,13 @@ void rgfxQueueWaitTests(const char *self)
+ 	test_the_device_s_stop_ends_a_commit_s_wait_for_room();
+ }
+ 
++void rgfxQueueResidencyTests()
++{
++#if RgfxMakesResidencySets
++	test_residency_sets_are_held_until_let_go();
++#endif
++}
++
+ void rgfxQueueLockTests(const char *self)
+ {
+ 	g_self = self;
+@@ -3892,9 +3900,7 @@ void rgfxQueueTests(const char *self)
+ 	test_finish_takes_the_ring_where_no_thread_drives_it();
+ 	test_the_device_s_stop_ends_the_waits_for_its_buffers();
+ 	test_the_device_s_stop_ends_a_commit_s_wait_for_room();
+-#if RgfxMakesResidencySets
+-	test_residency_sets_are_held_until_let_go();
+-#endif
++	rgfxQueueResidencyTests();
+ #if defined(__arm64__)
+ 	test_a_scheduled_signal_is_set_as_its_queue_submits_it();
+ 	test_a_scheduled_signal_behind_a_wait_is_set_at_its_scheduling();
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 8cbd5b0fde3005859ba8fce6782e258b65574935..f1c3b14840e6c128e570d8c8820cd288b0075b60 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -27552,6 +27552,31 @@ static bool seeds(void *c, uint32_t surfaceId, uint32_t *lockSeed,
+ 		[set addAllocation:view];
+ 		[set commit];
+ 		CHECK(is(dispatchesThroughSet(), block, 18, 0));
++
++		// A different set on the queue reaches the same block through a writable
++		// texture. The buffer's read-only view cannot cancel the write. Removing
++		// the writer takes effect at the set's commit, not at removeAllocation:.
++		RgfxResidencySet *queued = [[RgfxResidencySet alloc] initWithDevice:nil descriptor:nil];
++		[queued addAllocation:w];
++		[queued commit];
++		[queue addResidencySet:queued];
++		CHECK(is(dispatchesThroughSet(), block, 18, RGFX_SURFACE_USE_WRITES));
++		[queued removeAllocation:w];
++		CHECK(is(dispatchesThroughSet(), block, 18, RGFX_SURFACE_USE_WRITES));
++		[queued commit];
++		CHECK(is(dispatchesThroughSet(), block, 18, 0));
++		[queue removeResidencySet:queued];
++
++		// Visit the reader first. A later writer must upgrade the one use.
++		[queued addAllocation:view];
++		[queued commit];
++		[queue addResidencySet:queued];
++		[set removeAllocation:view];
++		[set addAllocation:w];
++		CHECK(is(dispatchesThroughSet(), block, 18, 0));
++		[set commit];
++		CHECK(is(dispatchesThroughSet(), block, 18, RGFX_SURFACE_USE_WRITES));
++		[queue removeResidencySet:queued];
+ #endif
+ 	}
+ 	rgfxIOSurfaceKeepFlush(); // the views kept past their textures go too
+@@ -27847,6 +27872,7 @@ void test_reply_reader_close()
+ void rgfxQueueTests(const char *self);
+ void rgfxQueueLockTests(const char *self);
+ void rgfxQueueWaitTests(const char *self);
++void rgfxQueueResidencyTests();
+ int rgfxQueueLockCase(const char *name);
+ int rgfxQueueDiesCase(const char *name);
+ void rgfxResidencyTests(const char *self);
+@@ -28544,6 +28570,14 @@ int main(int argc, char **argv)
+ 		std::printf("shell_tests --waits: OK (%d checks)\n", g_checks.load());
+ 		return 0;
+ 	}
++	// Exercise residency bookkeeping and lifetime without the shader fixtures.
++	if (argc == 2 && std::strcmp(argv[1], "--residency") == 0) {
++		rgfxResidencyTests(argv[0]);
++		rgfxQueueResidencyTests();
++		@autoreleasepool { test_iosurface_cached(); }
++		std::printf("shell_tests --residency: OK (%d checks)\n", g_checks.load());
++		return 0;
++	}
+ 	if (argc == 3 && std::strcmp(argv[1], "--residency-dies") == 0)
+ 		return rgfxResidencyDiesCase(argv[2]);
+ 	if (argc == 3 && std::strcmp(argv[1], "--protocol-fair-share") == 0)

@@ -56,3 +56,6 @@ guest-reclaim-idle-queue-buffers-on-region-exhaustio.patch
 Android-present-directly-via-AHardwareBuffer-and-SYN.patch
 pool-support-mapping-Shared-pool-pieces-via-exported.patch
 Order-reads-of-private-IOSurface-copies-after-write-.patch
+Test-every-prerequisite-for-Apple-GPU-families.patch
+Run-residency-and-queue-lifetime-tests-together.patch
+racehorse-Skip-verified-prefixes-in-memory-shadow-me.patch

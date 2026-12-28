@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Sun, 27 Dec 2026 21:50:05 +0800
+Subject: [PATCH] :racehorse: Skip verified prefixes in memory shadow merges
+
+A mismatch near the end of a 4 KiB chunk used to make the scalar merge
+compare every word again. Return the number of bytes already known equal
+and start merging at the first unverified group. Keep both sync points,
+the scalar fallback and byte-granular conflict handling. Nothing survives
+the current comparison. Test pending writes in the skipped span and
+beside a changed byte in both directions.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ guest/bundle/src/RgfxMemoryShadow.hpp   | 20 +++++++++-------
+ guest/bundle/tests/serializer_tests.cpp | 31 +++++++++++++++++++++++++
+ 2 files changed, 42 insertions(+), 9 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxMemoryShadow.hpp b/guest/bundle/src/RgfxMemoryShadow.hpp
+index ba8f279ca128e5765832f43b97607bc8d1e2aea1..1c053d4ffeed8d1d6930692b3b4abd60be32bd4d 100644
+--- a/guest/bundle/src/RgfxMemoryShadow.hpp
++++ b/guest/bundle/src/RgfxMemoryShadow.hpp
+@@ -134,12 +134,11 @@ private:
+ 		return count;
+ 	}
+ 
+-	/// We only need equality. Most chunks of the no-copy images bound by the compositor
+-	/// stay unchanged from frame to frame. Compare 256 bytes before reducing to one
+-	/// decision, so a changed chunk can still leave early. No unaligned word casts or
+-	/// reads past the last byte, including on the last partial chunk.
+-	static bool unchanged(const uint8_t *a, const uint8_t *b, size_t n)
++	/// Bytes proved equal in this scan. On a mismatch leave the entire
++	/// differing group to the byte merge, including any partial last group.
++	static size_t matchingPrefix(const uint8_t *a, const uint8_t *b, size_t n)
+ 	{
++		const size_t length = n;
+ #if defined(__aarch64__) && defined(__ARM_NEON)
+ 		while (n >= 256) {
+ 			uint8x16_t diff[4] = {};
+@@ -156,13 +155,15 @@ private:
+ 			const auto lo = vorrq_u8(diff[0], diff[1]);
+ 			const auto hi = vorrq_u8(diff[2], diff[3]);
+ 			if (vmaxvq_u8(vorrq_u8(lo, hi)) != 0)
+-				return false;
++				return length - n;
+ 			a += 256;
+ 			b += 256;
+ 			n -= 256;
+ 		}
+ #endif
+-		return n == 0 || std::memcmp(a, b, n) == 0;
++		if (n != 0 && std::memcmp(a, b, n) != 0)
++			return length - n;
++		return length;
+ 	}
+ 
+ 	/// Copies to `to` (and `agreed`) each byte of `from` that differs from `agreed`, storing
+@@ -172,9 +173,10 @@ private:
+ 		constexpr size_t kChunk = 4096;
+ 		for (size_t base = 0; base < length; base += kChunk) {
+ 			const size_t n = std::min(kChunk, length - base);
+-			if (unchanged(from + base, agreed + base, n))
++			const size_t equal = matchingPrefix(from + base, agreed + base, n);
++			if (equal == n)
+ 				continue;
+-			size_t i = base;
++			size_t i = base + equal;
+ 			const size_t end = base + n;
+ 			for (; i + 8 <= end; i += 8) {
+ 				uint64_t f, a;
+diff --git a/guest/bundle/tests/serializer_tests.cpp b/guest/bundle/tests/serializer_tests.cpp
+index b8cda9e35c86f49f842a0710abae7362560c2518..8634c34758a074fd18ec93542c6c6ed843ded11f 100644
+--- a/guest/bundle/tests/serializer_tests.cpp
++++ b/guest/bundle/tests/serializer_tests.cpp
+@@ -5396,6 +5396,37 @@ void test_memory_shadow()
+ 		CHECK(cpu.front() == 0 && cpu.back() == 0 && gpu[2] == 0 && gpu.back() == 0);
+ 	}
+ 
++	// Equal source bytes can cover pending writes on the other side. Check both
++	// directions, a later change to a previously equal prefix, and a short tail.
++	{
++		const size_t length = 2 * 4096 + 17;
++		std::vector<uint8_t> cpu(length, 0), gpu(length, 0), expected(length, 0);
++		RgfxMemoryShadow s(cpu.data(), gpu.data(), length, true);
++		for (unsigned round = 0; round < 2; ++round) {
++			auto &from = round == 0 ? cpu : gpu;
++			auto &to = round == 0 ? gpu : cpu;
++			const size_t prefix = round == 0 ? 3840 : 256;
++			to[prefix - 1] = expected[prefix - 1] = 0x42;
++			to[prefix + 1] = expected[prefix + 1] = 0x24;
++			for (size_t i : {prefix, size_t(4095), size_t(4096), length - 1}) {
++				from[i] ^= 0x80;
++				expected[i] = from[i];
++			}
++			std::memset(&from[7680], round + 1, 16);
++			std::memset(&expected[7680], round + 1, 16);
++			if (round == 0)
++				s.syncIn();
++			else
++				s.writeBack();
++			CHECK(to == expected);
++			if (round == 0)
++				s.writeBack();
++			else
++				s.syncIn();
++			CHECK(from == expected);
++		}
++	}
++
+ 	// Read-only memory: written whole at each sync in, never written back.
+ 	std::vector<uint8_t> ro(64, 3), roBlock(64, 0);
+ 	auto r = std::make_shared<RgfxMemoryShadow>(ro.data(), roBlock.data(), ro.size(), false);

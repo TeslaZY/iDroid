@@ -1,0 +1,317 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Sun, 27 Dec 2026 19:15:02 +0800
+Subject: [PATCH] Avoid a second BGRA load under a full seed draw
+
+A staged full seed already saved the previous pixels in a separate
+shadow and overwrites all RGBA channels before guest rendering. Select
+a compatible initial pass with a discard load only in this case. Keep
+the original LOAD for partial areas, drawless begins and resumes.
+Keep the pass variant alive with its original and use the existing
+recording lock. Trace the selected load and aligned area when sampled.
+
+This is a candidate for pixel and timing comparisons. Host tests
+verify selection and compatibility, not device correctness.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/pass_trace.rs |  38 ++++
+ .../src/render_encoder.rs                     |  17 +-
+ .../metal2vulkan-runtime/src/render_pass.rs   | 165 ++++++++++++++++++
+ 3 files changed, 219 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
+index 38ba70a4c6f2669b2a36fc2e76dc3f9a29a57b00..d3e9c9fce3bb87ba732cbe04398afce59b032f8c 100644
+--- a/crates/metal2vulkan-runtime/src/pass_trace.rs
++++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
+@@ -143,6 +143,19 @@ impl Trace {
+         });
+     }
+ 
++    /// The aligned region actually drawn, and whether it replaced a native load.
++    pub(crate) fn preload(&mut self, a: vk::Rect2D, seeded: bool) {
++        if self.open {
++            let label = &mut self.spans.last_mut().unwrap().label;
++            let kind = if seeded { 'D' } else { 'L' };
++            let _ = write!(
++                label,
++                "^{}:{}:{}:{}x{}",
++                kind, a.offset.x, a.offset.y, a.extent.width, a.extent.height
++            );
++        }
++    }
++
+     /// Attachments whose final store changed to DONT_CARE, decided at encoder end.
+     pub(crate) fn discard(&mut self, mask: DiscardMask) {
+         if self.open && !mask.is_empty() {
+@@ -332,3 +345,28 @@ fn discard_label_reports_colour_depth_and_stencil_bits() {
+         assert_eq!(trace.spans[0].label, expected);
+     }
+ }
++
++#[test]
++fn preload_label_records_aligned_area_only_in_an_open_pass() {
++    let mut trace = Trace {
++        pool: vk::QueryPool::null(),
++        recording: 0,
++        committed: 0,
++        spans: vec![Span::default()],
++        open: false,
++        truncated: false,
++    };
++    let mut rect = vk::Rect2D::default().extent(vk::Extent2D {
++        width: 80,
++        height: 64,
++    });
++    trace.preload(rect, false);
++    assert!(trace.spans[0].label.is_empty());
++    trace.open = true;
++    trace.preload(rect, true);
++    assert_eq!(trace.spans[0].label, "^D:0:0:80x64");
++    trace.spans[0].label.clear();
++    rect.offset.x = 16;
++    trace.preload(rect, false);
++    assert_eq!(trace.spans[0].label, "^L:16:0:80x64");
++}
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 4cc85d0dcfe4228c03e9774251dce50be1553462..c70dfd85f1ad1057f06d94aa854d43385817a6dd 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -8540,9 +8540,24 @@ impl RenderCommandEncoder {
+             // SAFETY: the command buffer records outside any rendering and keeps each texture
+             // until it retires. The first barrier or a move to the feedback layout placed
+             // each attachment and stand-in in the layout the pass names.
+-            unsafe { self.pass.begin(&self.core.device, self.command, false) };
+             if let Some((p, a, block)) = preload {
++                let objects = self
++                    .pass
++                    .objects
++                    .as_ref()
++                    .expect("a staged preload has a pass");
++                // SAFETY: stage_preload finished the snapshot and its barriers.
++                // The very next draw replaces every component in the copied area.
++                let seeded = unsafe {
++                    objects.begin_preloaded(&self.core.device, self.command, &self.pass, a)
++                };
+                 self.draw_preload(p, a, block);
++                if let Some(trace) = self.building().pass_trace() {
++                    trace.preload(a, seeded);
++                }
++            } else {
++                // SAFETY: as above, with the ordinary load operations.
++                unsafe { self.pass.begin(&self.core.device, self.command, false) };
+             }
+         }
+         // A clear writes its attachment as a colour attachment (vkspec 1.4.366, 8.5, Render Pass
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 3e251608a08eaf5884e2961768666a78d6611523..9cec525fb4b416034e548b2f630966f8c913379d 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -228,6 +228,29 @@ impl Shape {
+         }
+     }
+ 
++    /// Same references, dependencies, layout and stores. The initial seed
++    /// draw replaces only the colour load. Never use this shape on resume.
++    fn seeded_bgra(&self) -> Option<Shape> {
++        let [a] = self.attachments.as_slice() else {
++            return None;
++        };
++        if self.colors != [Some(0)]
++            || !self.resolves.is_empty()
++            || self.depth_stencil.is_some()
++            || self.depth_stencil_resolve.is_some()
++            || a.format != vk::Format::B8G8R8A8_UNORM
++            || a.samples != vk::SampleCountFlags::TYPE_1
++            || a.layout != vk::ImageLayout::GENERAL
++            || a.load != vk::AttachmentLoadOp::LOAD
++            || a.store != vk::AttachmentStoreOp::STORE
++        {
++            return None;
++        }
++        let mut shape = self.clone();
++        shape.attachments[0].load = vk::AttachmentLoadOp::DONT_CARE;
++        Some(shape)
++    }
++
+     /// Store operations do not participate in render pass compatibility. Colour slots may
+     /// have holes, whereas attachment descriptions are packed.
+     pub(crate) fn discarding(&self, mask: DiscardMask) -> Shape {
+@@ -468,6 +491,7 @@ impl Shape {
+             ordered,
+             barrier_flags,
+             granularity,
++            seeded: OnceLock::new(),
+             recording: Mutex::new(()),
+         }))
+     }
+@@ -489,6 +513,9 @@ pub(crate) struct Object {
+     /// In-subpass barriers use the self-dependency's exact flags (VUID 07889).
+     barrier_flags: vk::DependencyFlags,
+     granularity: vk::Extent2D,
++    // The ordinary LOAD object owns its compatible seed variant. The
++    // DONT_CARE variant cannot itself be seeded. No image contents are cached.
++    seeded: OnceLock<Arc<Object>>,
+     /// Held over the command that begins the object ([`Begun::start`]) and over those that end
+     /// it ([`Begun::end`]), whichever command buffer records them. Vulkan asks for no such
+     /// order, but Arm's driver (r54p3, Mali-G715) keeps the state it builds a subpass's load draws
+@@ -978,6 +1005,21 @@ pub(crate) struct BegunHeld {
+     open: Mutex<Option<Arc<Object>>>,
+ }
+ 
++// Check the requested area as well as the aligned snapshot. Alignment must
++// not turn a clipped pass into a full overwrite for this optimization.
++fn whole_seed(
++    request: vk::Rect2D,
++    snapshot: vk::Rect2D,
++    reach: [u32; 2],
++    extent: [u32; 2],
++) -> bool {
++    request == snapshot
++        && request.offset == vk::Offset2D::default()
++        && [request.extent.width, request.extent.height] == reach
++        && reach == extent
++        && !reach.contains(&0)
++}
++
+ impl Begun {
+     /// Use precisely the area handed to Vulkan, including the padding around a
+     /// partial update. The caller has excluded discard and resume variants.
+@@ -985,9 +1027,57 @@ impl Begun {
+         let object = &self.held.begin;
+         let core = &object.core;
+         let area = crate::pass::align_render_area(pass.render_area, object.granularity, pass.reach);
++        if object.seeded.get().is_none() && Self::whole(pass, area) {
++            if let Some(shape) = self.held.shape.seeded_bgra() {
++                // Use the same object cache and driver recording lock as every
++                // other begin. A concurrent encoder may have installed it first.
++                let variant = lock(&core.render_passes.kept).pass(core, &shape)?;
++                let _ = object.seeded.set(variant);
++            }
++        }
+         Ok((core.own.bgra_load(core, object)?, area))
+     }
+ 
++    fn whole(pass: &Pass, area: vk::Rect2D) -> bool {
++        pass.colors
++            .first()
++            .and_then(Option::as_ref)
++            .is_some_and(|t| whole_seed(pass.render_area, area, pass.reach, t.attachment.extent))
++    }
++
++    /// # Safety
++    ///
++    /// As for begin. Only on the initial inline begin, after the shadow
++    /// snapshot and immediately before its unblended full RGBA seed draw.
++    pub(crate) unsafe fn begin_preloaded(
++        &self,
++        device: &ash::Device,
++        command: vk::CommandBuffer,
++        pass: &Pass,
++        area: vk::Rect2D,
++    ) -> bool {
++        let original = &self.held.begin;
++        // Extent and render area are not part of the object cache key.
++        // Check again even on a hit populated by some other encoder.
++        let object = match original.seeded.get() {
++            Some(seed) if Self::whole(pass, area) => seed,
++            _ => original,
++        };
++        // SAFETY: only loadOp differs. A full area remains full at every
++        // granularity. The original holds the variant until CB retirement.
++        unsafe {
++            self.start(
++                device,
++                command,
++                pass,
++                object,
++                DiscardMask::EMPTY,
++                vk::SubpassContents::INLINE,
++            );
++        }
++        !Arc::ptr_eq(object, original)
++    }
++
+     /// The objects its command buffer keeps until it retires.
+     pub(crate) fn held(&self) -> &Arc<BegunHeld> {
+         &self.held
+@@ -1410,3 +1500,78 @@ fn framebuffer(
+         framebuffer: made,
+     }))
+ }
++
++#[cfg(test)]
++mod bgra_seed_tests {
++    use super::*;
++
++    fn shape() -> Shape {
++        Shape::of(
++            &Form {
++                colors: vec![vk::Format::B8G8R8A8_UNORM],
++                samples: vk::SampleCountFlags::TYPE_1,
++                depth: vk::Format::UNDEFINED,
++                stencil: vk::Format::UNDEFINED,
++            },
++            true,
++        )
++    }
++
++    #[test]
++    fn full_preload_only_changes_the_initial_load() {
++        for inputs in [true, false] {
++            let mut original = shape();
++            if !inputs {
++                original.inputs = None;
++            }
++            let next = original.seeded_bgra().unwrap();
++            assert!(next.attachments[0].load == vk::AttachmentLoadOp::DONT_CARE);
++            assert!(next.attachments[0].store == vk::AttachmentStoreOp::STORE);
++            assert!(next.can_separate_stores() == original.can_separate_stores());
++            assert!(next.resumed() == original);
++            assert!(next.seeded_bgra().is_none());
++        }
++    }
++
++    #[test]
++    fn alignment_or_an_earlier_cache_hit_does_not_qualify_a_partial_seed() {
++        let size = [128, 96];
++        let full = vk::Rect2D::default().extent(vk::Extent2D {
++            width: 128,
++            height: 96,
++        });
++        let mut partial = full;
++        partial.extent.height -= 1;
++        assert!(whole_seed(full, full, size, size));
++        assert!(!whole_seed(partial, full, size, size));
++        assert!(!whole_seed(full, partial, size, size));
++        assert!(!whole_seed(full, full, size, [256, 96]));
++        assert!(!whole_seed(full, full, [127, 96], size));
++        partial = full;
++        partial.offset.x = 1;
++        assert!(!whole_seed(partial, partial, size, size));
++    }
++
++    #[test]
++    fn other_attachments_keep_their_loads() {
++        let ok = shape();
++        let mut s = ok.clone();
++        s.attachments[0].load = vk::AttachmentLoadOp::CLEAR;
++        assert!(s.seeded_bgra().is_none());
++        s = ok.clone();
++        s.attachments[0].store = vk::AttachmentStoreOp::DONT_CARE;
++        assert!(s.seeded_bgra().is_none());
++        s = ok.clone();
++        s.attachments[0].samples = vk::SampleCountFlags::TYPE_4;
++        assert!(s.seeded_bgra().is_none());
++        s = ok.clone();
++        s.attachments[0].format = vk::Format::B8G8R8A8_SRGB;
++        assert!(s.seeded_bgra().is_none());
++        s = ok.clone();
++        s.attachments.push(s.attachments[0]);
++        assert!(s.seeded_bgra().is_none());
++        s = ok;
++        s.resolves.push(Some(0));
++        assert!(s.seeded_bgra().is_none());
++    }
++}
