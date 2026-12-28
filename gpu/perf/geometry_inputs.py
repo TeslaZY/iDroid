@@ -18,6 +18,7 @@ REASON = {
     9: "current-writer", 10: "copy-kind", 11: "base-busy", 12: "base-present",
     15: "backend", 20: "later-chunk", 21: "earlier-draw", 22: "event",
     23: "no-owner-order", 24: "predecessor", 25: "prefix-not-synced",
+    26: "unverified-backing", 27: "pending-write-or-alias",
 }
 
 
