@@ -62,8 +62,6 @@ final class MacControls extends FrameLayout {
     private static final int HID_LSHIFT = 0xE1;
     private static final int HID_LALT = 0xE2;
     private static final int HID_LGUI = MacKeyMap.HID_LGUI;
-    private static final int HID_RALT = MacKeyMap.HID_RALT;
-    private static final int HID_RGUI = MacKeyMap.HID_RGUI;
     static final String PREFS = "mac-controls", PREF_SWAP_ALT_CMD = "swap-alt-cmd";
     static final String PREF_KEYBOARD_BUTTON = "mac_keyboard_button";
     static final String PREF_TOP_HANDLE = "mac_top_handle";
@@ -97,7 +95,7 @@ final class MacControls extends FrameLayout {
     private final TextView toggleBtn;
     private final TextView externalBtn;
     private ImageButton trackpadBtn;
-    private TextView barKeyboardBtn, unicodeBtn, swapAltCmdBtn;
+    private TextView barKeyboardBtn, unicodeBtn;
     private MacInputSource inputSource;
     private boolean unicode;
     private final SparseArray<TextView> latched = new SparseArray<>(4);
@@ -271,9 +269,6 @@ final class MacControls extends FrameLayout {
             tapHid(HID_SPACE, false);
             if (press) sendHid(HID_LGUI, false);
         }));
-        swapAltCmdBtn = keyChip("⌥↔⌘", v -> toggleSwapAltCmd());
-        styleChip(swapAltCmdBtn, swapAltCmd);
-        bar.addView(swapAltCmdBtn);
         bar.addView(keyChip("✕", v -> closeBar()));
         barScroll.addView(bar);
 
@@ -644,7 +639,6 @@ final class MacControls extends FrameLayout {
         showTopHandle = panelPrefs.getBoolean(PREF_TOP_HANDLE, true);
         shiftInputSource = panelPrefs.getBoolean(PREF_SHIFT_INPUT_SOURCE, false);
         hideOverlay = MacDesktop.effectiveHideOverlay(MacDesktopPrefs.load(getContext()));
-        styleChip(swapAltCmdBtn, swapAltCmd);
         updateTrackpadChip();
         updateOverlayVisibility();
     }
@@ -875,18 +869,6 @@ final class MacControls extends FrameLayout {
         String chord = control ? "⌃⌘" : Character.isUpperCase(key) ? "⇧⌘" : "⌘";
         button.setTooltipText(chord + Character.toUpperCase(key));
         return button;
-    }
-
-    private void toggleSwapAltCmd() {
-        releaseLatchedModifiers();
-        for (int key : new int[]{HID_LALT, HID_LGUI, HID_RALT, HID_RGUI}) {
-            pressedKeys.clear(key);
-            sendHid(key, false);
-        }
-        swapAltCmd = !swapAltCmd;
-        getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putBoolean(PREF_SWAP_ALT_CMD, swapAltCmd).apply();
-        styleChip(swapAltCmdBtn, swapAltCmd);
     }
 
     private void releaseLatchedModifiers() {
