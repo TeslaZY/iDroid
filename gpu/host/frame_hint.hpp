@@ -113,6 +113,7 @@
 #include <vector>
 
 #include "guest_work.hpp"
+#include "compositor_gpu_work.hpp"
 
 class FrameHint {
   using GetManager = void* (*)();
@@ -280,6 +281,7 @@ class FrameHint {
     CreateSession create = nullptr;
     UpdateTarget update_target = nullptr;
     ReportActual report = nullptr;
+    GpuDurationApi gpu_duration{};
     CloseSession close = nullptr;
     SetThreads set_threads = nullptr;
     MaxThreads max_threads = nullptr;
@@ -335,7 +337,8 @@ class FrameHint {
   // frame the window drew (`drawn`), or the elapsed time until the present wait timed out. Both
   // durations reach the hint service; only confirmed draws are logged as swap-to-picture times.
   // Nothing for a time of none, or one a second or more (a guest that stood still, not a frame).
-  void report(int64_t actual_ns, int64_t period_ns, bool drawn = true, bool placement_scans = false) {
+  void report(int64_t actual_ns, int64_t period_ns, bool drawn = true, bool placement_scans = false,
+              CompositorGpuWork::Sample gpu = {}) {
     if (actual_ns <= 0 || period_ns <= 0 || actual_ns >= kSecondNs) return;
     std::lock_guard<std::mutex> hold(lock_);
     if (unsupported_ || !load()) return;
@@ -432,7 +435,26 @@ class FrameHint {
         compositor_ns_ += producer;
       }
     }
-    send(session_, reported_ns);
+    // The terminal swap can be cheap precisely because the renderer already
+    // waited for earlier GPU work. Account only for disjoint, observed work
+    // in the last reporting interval. Do not charge gaps between submissions.
+    const bool heavy = session_ && drawn && !resume && gap > 0 && gap <= 100000000 &&
+        target_ns_ == effective_target && gpu.start > 0 && gpu.busy > 0 &&
+        gpu.start >= now - gap && gpu.start <= now - actual_ns &&
+        gpu.busy <= now - actual_ns - gpu.start && actual_ns + gpu.busy > effective_target;
+    bool sent = false;
+    if (heavy && gpu_pressure_ && !gpu_refused_) {
+      sent = seams_.gpu_duration.send(session_, gpu.start, actual_ns + gpu.busy, gpu.busy);
+      if (sent) {
+        ++gpu_reports_;
+        gpu_work_ns_ += gpu.busy;
+      } else {
+        say_("compositor GPU: duration API unavailable or refused, retaining swap reports");
+        gpu_refused_ = true;
+      }
+    }
+    gpu_pressure_ = heavy;
+    if (!sent) send(session_, reported_ns);
     if (send(guest_session_, guest_ns) && seams_.guest_runtime) ++guest_errors_;
     note(now, actual_ns, drawn);
   }
@@ -624,6 +646,7 @@ class FrameHint {
       say_("the frame hint: this Android has no performance hints");
       return false;
     }
+    seams_.gpu_duration.load(lib);
     manager_ = get_manager();
     if (!manager_) {
       say_("the frame hint: no performance hint manager");
@@ -1175,6 +1198,12 @@ class FrameHint {
       compositor_bounds_ = 0;
       compositor_ns_ = 0;
     }
+    if (gpu_reports_) {
+      say_("compositor GPU: %u structured reports, %lld us mean pre-swap GPU", gpu_reports_,
+           static_cast<long long>(gpu_work_ns_ / gpu_reports_ / 1000));
+      gpu_reports_ = 0;
+      gpu_work_ns_ = 0;
+    }
     times_.clear();
     timed_out_ = 0;
     since_ = now;
@@ -1204,6 +1233,9 @@ class FrameHint {
   GuestWork guest_work_;
   const bool compositor_enabled_;
   CompositorWork compositor_work_;
+  bool gpu_refused_ = false, gpu_pressure_ = false;
+  unsigned gpu_reports_ = 0;
+  int64_t gpu_work_ns_ = 0;
   unsigned compositor_bounds_ = 0;
   int64_t compositor_ns_ = 0;
   int64_t guest_cpu_ns_ = 0;

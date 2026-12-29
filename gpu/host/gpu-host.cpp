@@ -270,6 +270,7 @@ bool g_trace_pipelines = false;  // Correlate device-loss records even when a co
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
 bool g_pool = true;  // --no-pool: disable the Shared pool (shared buffers fall back to region)
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
+bool g_compositor_gpu_hint = false;  // optional structured host work reports
 bool g_compositor_work_hint = false;  // opt in until the device impact is measured
 bool g_guest_work_hint = true;  // account for app work before the host's display copy
 
@@ -406,6 +407,7 @@ struct SurfaceBlock {
 // A guest process's client: its context, its blocks and its queues.
 struct Client {
   unsigned activity_slot = gpulink::Activity::kSlots;
+  int32_t work_pid = 0;  // host side only, used at compositor registration
   uint64_t id = 0;
   uint64_t key = 0;
   std::string name;  // its process, for the log
@@ -1794,6 +1796,24 @@ class Host {
     if (tid <= 0 || getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return kIOReturnBadArgument;
     snprintf(task, sizeof task, "/proc/%d/task/%d", cred.pid, tid);
     if (access(task, F_OK) != 0) return kIOReturnBadArgument;
+    if (compositor && g_frame_hint && g_compositor_gpu_hint) {
+      // The swap thread registers on a connection of its own. Only a unique
+      // live renderer of that process is eligible. Bind the client lifetime,
+      // not a PID which the host may reuse.
+      std::lock_guard<std::mutex> hold(lock_);
+      gpu_work_.reset();
+      gpu_client_ = 0;
+      for (const auto& [id, c] : clients_) {
+        if (!c->closed && c->work_pid == cred.pid) {
+          if (gpu_client_) {
+            gpu_client_ = 0;
+            break;
+          }
+          gpu_client_ = id;
+        }
+      }
+      say("compositor GPU: %s", gpu_client_ ? "tracking renderer" : "no unique renderer");
+    }
     if (g_frame_hint) frame_hint_.add_guest(tid, compositor, launch);
     return kIOReturnSuccess;
   }
@@ -1826,11 +1846,17 @@ class Host {
     std::lock_guard<std::mutex> hold(lock_);
     c->id = ++client_ids_;
     c->key = key ^ (c->id * 0x9e3779b97f4a7c15ull);
-    if (activity_) {
+    if (activity_ || g_compositor_gpu_hint) {
       ucred cred{};
       socklen_t len = sizeof cred;
-      if (getsockopt(peer, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0)
-        c->activity_slot = activity_->attach(cred.pid);
+      if (getsockopt(peer, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0) {
+        if (activity_) c->activity_slot = activity_->attach(cred.pid);
+        c->work_pid = cred.pid;
+        if (gpu_client_ && clients_.at(gpu_client_)->work_pid == cred.pid) {
+          gpu_client_ = 0;
+          gpu_work_.reset();
+        }
+      }
     }
     c->connections = 1;
     Client* raw = c.get();
@@ -1855,6 +1881,10 @@ class Host {
       std::unique_lock<std::mutex> hold(lock_);
       if (!c->closed) {
         c->closed = true;
+        if (gpu_client_ == c->id) {
+          gpu_client_ = 0;
+          gpu_work_.reset();
+        }
         queue_waiters_.cancel(c->id);
         closer = true;
         c->wakes_changed.notify_all();
@@ -3461,8 +3491,11 @@ class Host {
                               offsetof(RgfxCbComplete, status), sizeof status);
         if (finished(q, status == RGFX_CB_OK ? h.seqno : 0, h.seqno)) moved = std::max(moved, h.seqno);
         RgfxCbComplete done;
-        if ((activity_ || g_verbose) && words[1] >= sizeof done) {
+        if ((activity_ || g_verbose || gpu_client_ == c.id) && words[1] >= sizeof done) {
           memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
+          if (gpu_client_ == c.id)
+            gpu_work_.completed(q.create.obj_id, h.seqno, done.gpu_start_ns, done.gpu_end_ns,
+                                done.status == RGFX_CB_OK);
           if (activity_ && done.status == RGFX_CB_OK)
             activity_->completed(c.activity_slot, done.gpu_start_ns, done.gpu_end_ns);
           if (g_verbose) {
@@ -5060,6 +5093,8 @@ class Host {
     }
     std::unique_lock<std::mutex> hold(present_lock_);
     PresentStage stage(frame);
+    // Includes refusals and presentations that miss the sample lock.
+    const uint64_t work_ticket = g_compositor_gpu_hint ? ++work_tickets_ : 0;
     stage.locked();
     if (epoch != hide_epoch_.load(std::memory_order_relaxed) || surface == refused_surface_)
       return kIOReturnUnsupported;
@@ -5116,8 +5151,15 @@ class Host {
         (void)write(placement_fd_, &request, sizeof request);
       }
     }
-    if (actual_ns && period_ns && g_frame_hint)
-      frame_hint_.report(actual_ns, static_cast<int64_t>(period_ns), drawn, placement_fd_ >= 0);
+    if (actual_ns && period_ns && g_frame_hint) {
+      CompositorGpuWork::Sample gpu{};
+      if (g_compositor_gpu_hint) {
+        std::unique_lock<std::mutex> sample(lock_, std::try_to_lock);
+        if (sample && gpu_client_)
+          gpu = gpu_work_.take(work_ticket, swap, since_ns, now, period_ns, drawn);
+      }
+      frame_hint_.report(actual_ns, static_cast<int64_t>(period_ns), drawn, placement_fd_ >= 0, gpu);
+    }
     return kIOReturnSuccess;
   }
 
@@ -5558,6 +5600,8 @@ class Host {
   std::unordered_map<uint64_t, RefusedPipeline> refused_pipelines_;
   std::map<uint64_t, std::unique_ptr<Client>> clients_;
   uint64_t client_ids_ = 0;
+  uint64_t gpu_client_ = 0;
+  CompositorGpuWork gpu_work_;
   RgfxContextSlots slots_ = kRgfxContextSlotsEmpty;
   uint32_t context_units_ = kRgfxContextOldSpanUnits;
   uint32_t next_context_ = 1;
@@ -5699,6 +5743,7 @@ class Host {
   enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
   std::atomic<uint64_t> hide_epoch_{0};  // advanced under present_lock_, sampled before waiting
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
+  uint64_t work_tickets_ = 0;
   std::condition_variable copy_changed_;
   std::vector<SurfaceReturn> present_evictions_;  // deferred idle evictions from first-present promotion
   std::map<uint64_t, CopyState> copies_;  // one entry per caller waiting for its own draw
@@ -6130,6 +6175,8 @@ int main(int argc, char** argv) {
       g_pool = false;
     } else if (!strcmp(argv[arg], "--no-frame-hint")) {
       g_frame_hint = false;
+    } else if (!strcmp(argv[arg], "--compositor-gpu-hint")) {
+      g_compositor_gpu_hint = true;
     } else if (!strcmp(argv[arg], "--compositor-work-hint")) {
       g_compositor_work_hint = true;
     } else if (!strcmp(argv[arg], "--no-guest-work-hint")) {
@@ -6141,7 +6188,7 @@ int main(int argc, char** argv) {
   if (argc - arg != 1) {
     fprintf(stderr,
             "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
-            "                [--trace-frames] [--trace-pipelines] [--no-frame-hint] [--no-guest-work-hint] [--compositor-work-hint]\n"
+            "                [--trace-frames] [--trace-pipelines] [--no-frame-hint] [--no-guest-work-hint] [--compositor-work-hint] [--compositor-gpu-hint]\n"
             "                [--driver DIR] [--adapt] [--present-wait-ms MS] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
@@ -6160,6 +6207,7 @@ int main(int argc, char** argv) {
             "  --no-frame-hint  no performance hint session of this process's threads, which each frame's\n"
             "                   time from its swap to the window's picture is reported to (frame_hint.hpp)\n"
             "  --no-guest-work-hint  use the host's work duration for both frame hint sessions\n"
+            "  --compositor-gpu-hint   include measured pre-swap compositor GPU work in host hints (API 35+)\n"
             "  --compositor-work-hint  include sustained swap producer CPU time in guest work\n"
             "  --driver DIR     Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n"
             "                   device's own, by libidroid_vulkan.so beside this program\n"

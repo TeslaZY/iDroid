@@ -2698,7 +2698,149 @@ int replay_compositor(bool enabled) {
   return n == EOF && fake.now > 0 ? 0 : 2;
 }
 
+struct DurationRecord {
+  int64_t start = 0, total = 0, cpu = -1, gpu = 0;
+  unsigned sends = 0, releases = 0;
+  bool refuse = false;
+};
+static DurationRecord duration_record;
+
+static GpuDurationApi fake_durations() {
+  GpuDurationApi api;
+  api.create = [] { return reinterpret_cast<AWorkDuration*>(&duration_record); };
+  api.release = [](AWorkDuration*) { ++duration_record.releases; };
+  api.start = [](AWorkDuration*, int64_t n) { duration_record.start = n; };
+  api.total = [](AWorkDuration*, int64_t n) { duration_record.total = n; };
+  api.cpu = [](AWorkDuration*, int64_t n) { duration_record.cpu = n; };
+  api.gpu = [](AWorkDuration*, int64_t n) { duration_record.gpu = n; };
+  api.report = [](APerformanceHintSession*, AWorkDuration*) {
+    ++duration_record.sends;
+    return duration_record.refuse ? EINVAL : 0;
+  };
+  return api;
+}
+
+static void test_gpu_work() {
+  constexpr int64_t ms = 1000000, period = 16666666;
+  CompositorGpuWork window;
+  auto add = [&](uint64_t seq, uint64_t a, uint64_t b, uint64_t queue = 1, bool ok = true) {
+    window.completed(queue, seq, a * ms, b * ms, ok);
+  };
+  auto prime = [&] {
+    window.reset();
+    window.take(1, 1, 10*ms, 12*ms, period, true);
+    add(1, 13, 17);
+    add(2, 18, 23);
+    add(3, 24, 31);
+  };
+  prime();
+  add(4, 31, 35);
+  auto s = window.take(2, 2, 32*ms, 36*ms, period, true);
+  check(s.start == 18*ms && s.busy == 12*ms, "exclude carry-in, holes and the crossing submission");
+  check(!window.take(3, 3, 48*ms, 50*ms, period, true).busy, "completions consumed once");
+  for (int i = 0; i < 6; ++i) {
+    prime();
+    if (i == 0) add(4, 30, 32);
+    if (i == 1) add(4, 31, 32, 2);
+    if (i == 2) add(5, 31, 32);
+    if (i == 3) add(4, 31, 32, 1, false);
+    if (i == 4) add(4, 32, 31);
+    if (i == 5) for (unsigned j = 0; j < 30; ++j) add(4+j, 31+j, 32+j);
+    check(!window.take(2, 2, 33*ms, 36*ms, period, true).busy,
+          "reject overlap, other queue, gap, fault, reverse time and overflow");
+  }
+  prime();
+  check(!window.take(3, 3, 32*ms, 36*ms, period, true).busy, "missed presenter invalidates window");
+  prime();
+  check(!window.take(2, 2, 32*ms, 36*ms, period/2, true).busy, "rate change invalidates window");
+  prime();
+  check(!window.take(2, 2, 32*ms, 36*ms, period, false).busy, "no GPU floor on timeout");
+  prime();
+  check(!window.take(2, 2, 150*ms, 154*ms, period, true).busy, "no GPU floor after idle");
+  prime();
+  window.reset();
+  check(!window.take(2, 2, 32*ms, 36*ms, period, true).busy, "no old lifetime after reset");
+  prime();
+  check(window.take(2, 5, 32*ms, 36*ms, period, true).busy == 12*ms,
+        "cursor-only swaps may consume IDs without a presentation");
+  prime();
+  check(!window.take(2, 1, 32*ms, 36*ms, period, true).busy, "duplicate guest swap");
+  prime();
+  check(!window.take(2, UINT32_MAX, 32*ms, 36*ms, period, true).busy, "reversed guest swap");
+  prime();
+  check(!window.take(3, 2, 32*ms, 36*ms, period, true).busy, "host hole even with adjacent guest IDs");
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.guests = {{500, "Compositor"}};
+  fake.now = 100*ms;
+  auto seams = test_seams();
+  seams.gpu_duration = fake_durations();
+  duration_record = {};
+  FrameHint hint(seam_say, seams, &fake);
+  hint.add_guest(500, true);
+  auto tick = [&](int64_t busy) {
+    fake.now += 32*ms;
+    fake.reports.clear();
+    hint.report(4*ms, period, true, false, {fake.now - 22*ms, busy});
+  };
+  tick(0);
+  tick(13*ms);
+  check(fake.reports.size() == 2 && !duration_record.sends, "one heavy sample stays ordinary");
+  tick(7*ms);
+  tick(13*ms);
+  check(!duration_record.sends, "light frame interrupts the streak");
+  tick(12*ms);
+  check(duration_record.sends == 1 && duration_record.releases == 1 &&
+        duration_record.total == 16*ms && duration_record.cpu == 0 && duration_record.gpu == 12*ms &&
+        duration_record.start == fake.now - 22*ms && fake.reports == std::vector<int64_t>({4*ms}),
+        "report real pre-swap GPU only to the host and retain guest measurement");
+  duration_record.refuse = true;
+  tick(13*ms);
+  check(duration_record.sends == 2 && duration_record.releases == 2 && fake.reports.size() == 2,
+        "fallback on rejection and release the structure");
+  tick(13*ms);
+  check(duration_record.sends == 2 && fake.reports.size() == 2, "do not retry the refused API");
+  auto api = fake_durations();
+  api.cpu = nullptr;
+  check(!api.send(&fake, 1, 2, 1) && duration_record.releases == 2, "partial API stays unused");
+}
+
+// Replay completion windows using the same collector and the host hint session.
+static int replay_gpu_work() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  auto seams = test_seams();
+  seams.gpu_duration = fake_durations();
+  FrameHint hint(seam_say, seams, &fake);
+  CompositorGpuWork window;
+  long long now, since, period, start, end;
+  unsigned swap, count;
+  unsigned long long ticket, queue, seq;
+  int n;
+  while ((n = std::scanf("%lld%lld%lld%llu%u%u", &now, &since, &period, &ticket, &swap, &count)) == 6) {
+    if (now <= since || since <= 0 || period <= 0 || count > 128) return 2;
+    for (unsigned i = 0; i < count; ++i) {
+      if (std::scanf("%llu%llu%lld%lld", &queue, &seq, &start, &end) != 4) return 2;
+      window.completed(queue, seq, start, end, true);
+    }
+    auto sample = window.take(ticket, swap, since, now, period, true);
+    duration_record = {};
+    fake.reports.clear();
+    fake.now = now;
+    hint.report(now-since, period, true, false, sample);
+    if (duration_record.sends + fake.reports.size() != 1) return 3;
+    std::printf("%lld %lld %lld\n", static_cast<long long>(sample.busy),
+                static_cast<long long>(duration_record.gpu),
+                static_cast<long long>(duration_record.sends ? duration_record.total : fake.reports.front()));
+  }
+  return n == EOF ? 0 : 2;
+}
+
 int main(int argc, char** argv) {
+  if (argc == 2 && !std::strcmp(argv[1], "--replay-gpu-work")) return replay_gpu_work();
+  test_gpu_work();
   if (argc == 3 && !std::strcmp(argv[1], "--replay-compositor") &&
       (!std::strcmp(argv[2], "off") || !std::strcmp(argv[2], "on")))
     return replay_compositor(!std::strcmp(argv[2], "on"));
