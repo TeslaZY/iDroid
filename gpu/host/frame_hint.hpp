@@ -288,14 +288,15 @@ class FrameHint {
   };
 
   // `say` writes a line of the host's log.
-  explicit FrameHint(void (*say)(const char* fmt, ...), bool guest_work = true) : say_(say) {
+  explicit FrameHint(void (*say)(const char* fmt, ...), bool guest_work = true, bool compositor_work = false)
+      : say_(say), compositor_enabled_(guest_work && compositor_work) {
     defaults();
     if (guest_work) seams_.guest_runtime = &GuestWork::runtime;
   }
 
   // A test's: the service and the process as `seams` gives them, with `manager` its own.
-  FrameHint(void (*say)(const char* fmt, ...), const Seams& seams, void* manager)
-      : say_(say), seams_(seams), manager_(manager) {
+  FrameHint(void (*say)(const char* fmt, ...), const Seams& seams, void* manager, bool compositor_work = false)
+      : say_(say), seams_(seams), manager_(manager), compositor_enabled_(compositor_work) {
     defaults();
     loaded_ = true;
   }
@@ -422,6 +423,15 @@ class FrameHint {
         guest_ns = std::max(guest_ns, effective_target * 2);
       }
     }
+    if (compositor_enabled_ && guest_session_ && seams_.guest_runtime) {
+      const int64_t producer = compositor_work_.sample(now, period_ns, effective_target,
+                                                       drawn, seams_.guest_runtime);
+      if (!resume && producer > guest_ns) {
+        guest_ns = producer;
+        ++compositor_bounds_;
+        compositor_ns_ += producer;
+      }
+    }
     send(session_, reported_ns);
     if (send(guest_session_, guest_ns) && seams_.guest_runtime) ++guest_errors_;
     note(now, actual_ns, drawn);
@@ -444,6 +454,7 @@ class FrameHint {
       if (it->tid != tid) continue;
       if (it->comm == comm && (it->compositor || !compositor)) return;  // nothing new
       if (seams_.guest_runtime) guest_work_.forget(tid);
+      compositor_work_.forget(tid);
       guests_.erase(it);
       break;
     }
@@ -1050,10 +1061,16 @@ class FrameHint {
   void sync_guest_work() {
     if (!seams_.guest_runtime) return;
     std::vector<int32_t> apps;
-    for (const auto& g : guests_)
-      if (!g.compositor && !is_shell_guest(g.comm) &&
-          std::binary_search(guest_tids_.begin(), guest_tids_.end(), g.tid))
+    int32_t producer = 0;
+    for (const auto& g : guests_) {
+      if (!std::binary_search(guest_tids_.begin(), guest_tids_.end(), g.tid)) continue;
+      if (g.compositor) {
+        producer = producer == 0 ? g.tid : -1;
+      } else if (!is_shell_guest(g.comm)) {
         apps.push_back(g.tid);
+      }
+    }
+    if (compositor_enabled_) compositor_work_.member(producer > 0 ? producer : 0);
     guest_work_.members(apps);
   }
 
@@ -1150,6 +1167,14 @@ class FrameHint {
            static_cast<long long>(guest_samples_ ? guest_cpu_ns_ / guest_samples_ / 1000 : 0), guest_errors_);
       guest_cpu_ns_ = guest_samples_ = guest_bounds_ = guest_errors_ = 0;
     }
+    if (compositor_enabled_) {
+      const auto counts = compositor_work_.take_counts();
+      say_("compositor work: %u reads, %u unavailable, %u valid, %u raised, %lld us mean raised CPU",
+           counts.reads, counts.failed, counts.valid, compositor_bounds_,
+           static_cast<long long>(compositor_bounds_ ? compositor_ns_ / compositor_bounds_ / 1000 : 0));
+      compositor_bounds_ = 0;
+      compositor_ns_ = 0;
+    }
     times_.clear();
     timed_out_ = 0;
     since_ = now;
@@ -1177,6 +1202,10 @@ class FrameHint {
   int64_t guest_target_ns_ = 0;
   bool guest_refused_ = false;
   GuestWork guest_work_;
+  const bool compositor_enabled_;
+  CompositorWork compositor_work_;
+  unsigned compositor_bounds_ = 0;
+  int64_t compositor_ns_ = 0;
   int64_t guest_cpu_ns_ = 0;
   unsigned guest_samples_ = 0, guest_bounds_ = 0, guest_errors_ = 0;
   int64_t last_launch_boost_at_ = -1;

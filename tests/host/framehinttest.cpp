@@ -2570,7 +2570,139 @@ void test_pineboard_and_needs_snapshot() {
   check(!hint.needs_snapshot(2000000), "needs_snapshot throttles immediately after resumed trigger");
 }
 
-int main() {
+// Replay the slow-swap case independently from GuestWork's app selection.
+void test_compositor_work() {
+  constexpr int64_t ms = 1000000, period = 16666666;
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.guests = {{500, "Compositor"}, {501, "App"}};
+  fake.runtime = {{500, 0}, {501, 0}};
+  auto seams = test_seams();
+  seams.guest_runtime = seam_runtime;
+  FrameHint hint(seam_say, seams, &fake, true);
+  hint.add_guest(500, true);
+  hint.add_guest(501);
+  auto frame = [&](int64_t elapsed, int64_t cpu, bool drawn = true, int64_t refresh = 16666666) {
+    fake.now += elapsed;
+    fake.runtime[500] += cpu;
+    hint.report(6 * ms, refresh, drawn);
+    return fake.reports.back();
+  };
+  check(frame(56 * ms, 21 * ms) == 6 * ms && frame(56 * ms, 21 * ms) == 6 * ms &&
+            frame(56 * ms, 21 * ms) == 21 * ms &&
+            fake.reports[fake.reports.size() - 2] == 6 * ms,
+        "two CPU overruns at 18 FPS raise only the compositor's session");
+  check(frame(56 * ms, 10 * ms) == 6 * ms && frame(56 * ms, 21 * ms) == 6 * ms,
+        "an isolated overrun or time spent sleeping gives no bound");
+  check(frame(56 * ms, 21 * ms, false) == 6 * ms && frame(56 * ms, 21 * ms) == 6 * ms &&
+            frame(56 * ms, 21 * ms) == 6 * ms && frame(56 * ms, 21 * ms) == 21 * ms,
+        "timed out presentations break the measurement chain");
+  // The sparse cadence already triggers the one-shot resume floor on both sessions.
+  constexpr int64_t resume_floor = (8333333LL * 3 / 4) * 2;
+  check(frame(16 * ms, 10 * ms, true, 8333333) == resume_floor &&
+            fake.reports[fake.reports.size() - 2] == resume_floor &&
+            frame(16 * ms, 10 * ms, true, 8333333) == 6 * ms &&
+            frame(16 * ms, 10 * ms, true, 8333333) == 10 * ms,
+        "refresh changes require new compositor intervals");
+  check(frame(100 * ms, 15 * ms) == 6 * ms && frame(100 * ms, 15 * ms) == 6 * ms &&
+            frame(100 * ms, 15 * ms) == 6 * ms, "sparse low-duty updates do not count");
+  fake.guests[502] = "Second";
+  hint.add_guest(502, true);
+  fake.runtime_reads.clear();
+  for (int i = 0; i < 4; ++i) frame(56 * ms, 21 * ms);
+  check(std::find(fake.runtime_reads.begin(), fake.runtime_reads.end(), 500) ==
+            fake.runtime_reads.end(), "ambiguous swap producer is not sampled");
+
+  Fake active;
+  g = &active;
+  active.threads = {101};
+  active.guests = {{500, "Compositor"}, {501, "App"}};
+  active.runtime = {{500, 0}, {501, 0}};
+  FrameHint both(seam_say, seams, &active, true);
+  both.add_guest(500, true);
+  both.add_guest(501);
+  for (int i = 0; i < 100; ++i) {
+    active.now += 32 * ms;
+    active.runtime[501] += 21 * ms;
+    active.runtime[500] += 16 * ms;
+    both.report(5 * ms, period);
+  }
+  check(active.reports.back() == 21 * ms && active.reports[active.reports.size() - 2] == 5 * ms,
+        "take the larger of app and compositor CPU without adding overlapping time");
+  active.now += 32 * ms;
+  active.runtime[501] += 21 * ms;
+  active.runtime[500] += 16 * ms;
+  both.report(23 * ms, period);
+  check(active.reports.back() == 23 * ms, "preserve a longer host interval");
+
+  Fake unavailable;
+  g = &unavailable;
+  unavailable.threads = {101};
+  unavailable.guests = {{500, "Compositor"}};
+  unavailable.refuse_guests = true;
+  FrameHint no_service(seam_say, seams, &unavailable, true);
+  no_service.add_guest(500, true);
+  for (int i = 0; i < 5; ++i) {
+    unavailable.now += 56 * ms;
+    no_service.report(ms, period);
+  }
+  check(unavailable.runtime_reads.empty(), "a compositor outside the accepted roster is not sampled");
+  g = &fake;
+  CompositorWork counter;
+  const int64_t target = 12 * ms;
+  counter.member(500);
+  auto sample = [&](int64_t t, uint64_t ns) {
+    fake.runtime[500] = ns;
+    return counter.sample(t * ms, period, target, true, seam_runtime);
+  };
+  check(sample(50, 0) == 0 && sample(100, 20 * ms) == 0 && sample(150, 40 * ms) == 20 * ms &&
+            sample(200, 100 * ms) == 0 && sample(250, 1) == 0 &&
+            sample(300, 20 * ms) == 0 && sample(350, 40 * ms) == 20 * ms &&
+            sample(451, 80 * ms) == 0, "compositor deltas reject overcount, reset and idle gaps");
+  counter.forget(500);
+  check(sample(501, 100 * ms) == 0, "forgotten compositor drops its CPU history");
+  counter.member(505);
+  fake.runtime_reads.clear();
+  for (int i = 0; i < 10; ++i) counter.sample((550 + i * 50) * ms, period, target, true, seam_runtime);
+  check(fake.runtime_reads == std::vector<int32_t>({505}), "unavailable compositor clock backs off");
+  const auto counts = counter.take_counts();
+  check(counts.reads == 9 && counts.valid == 4 && counts.failed == 1 && counter.take_counts().reads == 0,
+        "count valid compositor pairs separately from unavailable samples and clear per interval");
+}
+
+// Read only synthetic timestamps, CPU counters, display periods and host costs
+// from gpu/perf/compositor_work.py. This never opens the Android service.
+int replay_compositor(bool enabled) {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.guests = {{500, "Compositor"}};
+  auto seams = test_seams();
+  seams.guest_runtime = seam_runtime;
+  FrameHint hint(seam_say, seams, &fake, enabled);
+  hint.add_guest(500, true);
+  long long now, runtime, period, host;
+  int n;
+  while ((n = std::scanf("%lld %lld %lld %lld", &now, &runtime, &period, &host)) == 4) {
+    if (now <= fake.now || runtime < 0 || period <= 0 || period > 50000000 ||
+        host <= 0 || host >= 1000000000) return 2;
+    fake.now = now;
+    fake.runtime[500] = static_cast<uint64_t>(runtime);
+    fake.reports.clear();
+    hint.report(host, period);
+    if (fake.reports.size() != 2) return 3;
+    std::printf("%lld %lld\n", static_cast<long long>(fake.reports[0]),
+                static_cast<long long>(fake.reports[1]));
+  }
+  return n == EOF && fake.now > 0 ? 0 : 2;
+}
+
+int main(int argc, char** argv) {
+  if (argc == 3 && !std::strcmp(argv[1], "--replay-compositor") &&
+      (!std::strcmp(argv[2], "off") || !std::strcmp(argv[2], "on")))
+    return replay_compositor(!std::strcmp(argv[2], "on"));
+  test_compositor_work();
   test_frame_policy();
   test_timeout_samples();
   test_thread_cap();

@@ -228,3 +228,80 @@ class GuestWork {
   int64_t previous_at_ = 0, previous_period_ = 0;
   uint64_t previous_ns_ = 0;
 };
+
+// The swap producer can be busy while all app main threads are idle. It
+// has its own counter so it cannot displace a launching app in GuestWork.
+// Only sample a single unambiguous member of the accepted guest session.
+class CompositorWork {
+ public:
+  CompositorWork() = default;
+  CompositorWork(const CompositorWork&) = delete;
+  CompositorWork& operator=(const CompositorWork&) = delete;
+  ~CompositorWork() { member(0); }
+
+  void member(int32_t tid) {
+    if (tid == tid_) return;
+    if (fd_ >= 0) close(fd_);
+    fd_ = -1;
+    tid_ = tid;
+    previous_ = false;
+    busy_ = false;
+    retry_at_ = 0;
+  }
+
+  void forget(int32_t tid) {
+    if (tid_ == tid) member(0);
+  }
+
+  // Diagnostics for an opt-in measurement. Never log thread IDs or names.
+  struct Counts {
+    unsigned reads = 0, failed = 0, valid = 0;
+  };
+  Counts take_counts() {
+    const auto old = counts_;
+    counts_ = {};
+    return old;
+  }
+
+  // Two consecutive CPU overruns are required. Include intervals above
+  // 50 ms, but ignore isolated spikes, idle animations, timeouts,
+  // counter resets and refresh-rate transitions. Use CPU time alone,
+  // never wall-clock time spent asleep or waiting for the GPU.
+  int64_t sample(int64_t now, int64_t period, int64_t target, bool drawn, GuestWork::Read read_ns) {
+    if (!tid_ || !read_ns || !drawn || period <= 0 || period > 50000000 || now < retry_at_) {
+      previous_ = busy_ = false;
+      return 0;
+    }
+    uint64_t ns = 0;
+    ++counts_.reads;
+    if (!read_ns(tid_, &ns, &fd_)) {
+      ++counts_.failed;
+      previous_ = busy_ = false;
+      retry_at_ = now + 2000000000;
+      return 0;
+    }
+    const int64_t gap = now - at_;
+    const bool valid = previous_ && period_ == period && gap > 0 && gap <= 100000000 &&
+                       ns >= ns_ && ns - ns_ <= static_cast<uint64_t>(gap);
+    if (valid) ++counts_.valid;
+    const int64_t cpu = valid ? static_cast<int64_t>(ns - ns_) : 0;
+    // Slow, cheap updates are not continuous work. One quarter of the
+    // interval filters out short bursts on sparse frames.
+    const bool busy = valid && cpu > target && cpu >= gap / 4;
+    const int64_t bound = busy_ && busy ? cpu : 0;
+    previous_ = true;
+    busy_ = busy;
+    period_ = period;
+    at_ = now;
+    ns_ = ns;
+    return bound;
+  }
+
+ private:
+  Counts counts_;
+  int32_t tid_ = 0;
+  int fd_ = -1;
+  bool previous_ = false, busy_ = false;
+  int64_t period_ = 0, at_ = 0, retry_at_ = 0;
+  uint64_t ns_ = 0;
+};
