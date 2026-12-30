@@ -18,6 +18,22 @@ public class GpuDriverTest {
         if (!expected.equals(actual)) throw new AssertionError(actual);
     }
 
+    private static void checkReaderDefault() {
+        Gpu.Attempt system = new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+        Gpu.Attempt adapted = new Gpu.Attempt(Gpu.Driver.SYSTEM, false, true, Gpu.Probe.YES);
+        Gpu.Attempt small = new Gpu.Attempt(Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        Gpu.Attempt mesa = new Gpu.Attempt(Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+        if (!Gpu.preferReader(Device.MAC, system, "yingtian", "unknown")
+                || !Gpu.preferReader(Device.MAC, system, "unknown", "M367FC"))
+            throw new AssertionError("expected the measured Mac Reader default");
+        if (Gpu.preferReader(Device.MAC, system, "other", "other")
+                || Gpu.preferReader(Device.PAD, system, "yingtian", "M367FC")
+                || Gpu.preferReader(Device.MAC, mesa, "yingtian", "M367FC")
+                || Gpu.preferReader(Device.MAC, adapted, "yingtian", "M367FC")
+                || Gpu.preferReader(Device.MAC, small, "yingtian", "M367FC"))
+            throw new AssertionError("expected automatic display selection");
+    }
+
     private static void checkAttempts() {
         List<Gpu.Driver> system = Arrays.asList(Gpu.Driver.SYSTEM);
         List<Gpu.Driver> bundled = Arrays.asList(Gpu.Driver.TURNIP, Gpu.Driver.SYSTEM, Gpu.Driver.PANVK);
@@ -590,6 +606,7 @@ public class GpuDriverTest {
         checkDriverPolicy();
         checkProbeMessages();
         checkAttempts();
+        checkReaderDefault();
         checkCachedDriver("none");
         checkCachedDriver("system/small (stamp matches)", "system", "install fingerprint AUTO", "small");
         checkCachedDriver("system/small (stale)", "system", "install fingerprint PANVK", "small");

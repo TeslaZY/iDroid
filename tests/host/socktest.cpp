@@ -194,7 +194,7 @@ namespace path {
 const char* root() { return test_root.c_str(); }
 const char* shm_dir() { return test_root == "/" ? "/unused" : test_root.c_str(); }
 size_t root_len() { return 1; }
-int resolve(const char* guest, bool, char* host_out, char*, const char*, bool) {
+int resolve(const char* guest, bool, char* host_out, char*, const char*, bool, bool) {
   snprintf(host_out, kMax, "%s", guest);
   return 0;
 }
@@ -2101,7 +2101,7 @@ int main() {
     call(B_getsockname, {static_cast<uint64_t>(u), G(kAddr), G(kLen)});
     check("UDP socket for batch/sockopt", u >= 0 && r.err == 0);
 
-    // Mapped IP_TTL, advisory IP_BOUND_IF, and unknown option rejection.
+    // Mapped IP_TTL, bound interface round trip, and unknown option rejection.
     int ttl = 42, got = 0;
     *P<int>(kData) = ttl;
     r = call(B_setsockopt, {static_cast<uint64_t>(u), IPPROTO_IP, 4 /*IP_TTL*/, G(kData), sizeof(int)});
@@ -2110,11 +2110,19 @@ int main() {
     got = *P<int>(kData + 16);
     check("IP_TTL round trip", r.err == 0 && r2.err == 0 && got == ttl);
 
-    *P<int>(kData) = 4;
-    r = call(B_setsockopt, {static_cast<uint64_t>(u), IPPROTO_IP, 25 /*IP_BOUND_IF*/, G(kData), sizeof(int)});
-    *P<uint32_t>(kLen) = sizeof(int);
-    r2 = call(B_getsockopt, {static_cast<uint64_t>(u), IPPROTO_IP, 25 /*IP_BOUND_IF*/, G(kData + 16), G(kLen)});
-    check("advisory IP_BOUND_IF", r.err == 0 && r2.err == 0 && *P<int>(kData + 16) == 0);
+    // en0 may be absent on an offline host. Exercise lo0 unconditionally and
+    // clear the selection before sending the loopback datagrams below.
+    for (int index : {4, 1, 0}) {
+      const bool absent = index == 4 && !trap::net_guest_ifindex_to_host(4);
+      *P<int>(kData) = index;
+      r = call(B_setsockopt, {static_cast<uint64_t>(u), IPPROTO_IP, 25 /*IP_BOUND_IF*/, G(kData), sizeof(int)});
+      *P<uint32_t>(kLen) = sizeof(int);
+      *P<int>(kData + 16) = -1;
+      r2 = call(B_getsockopt, {static_cast<uint64_t>(u), IPPROTO_IP, 25 /*IP_BOUND_IF*/, G(kData + 16), G(kLen)});
+      check(index == 4 ? "IP_BOUND_IF en0" : index == 1 ? "IP_BOUND_IF lo0" : "IP_BOUND_IF clear",
+            r.err == (absent ? darwin::ENXIO_ : 0) && r2.err == 0 && *P<uint32_t>(kLen) == sizeof(int) &&
+            *P<int>(kData + 16) == (absent ? 0 : index));
+    }
 
     r = call(B_setsockopt, {static_cast<uint64_t>(u), IPPROTO_IP, 0x7f, G(kData), sizeof(int)});
     *P<uint32_t>(kLen) = sizeof(int);

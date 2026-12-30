@@ -35,6 +35,7 @@ final class PanelLink {
     private static final int DEVICE_MOTION = 0x4D444449;   // 'IDDM'
     private static final int COMPASS_MOTION = 0x4D434449;  // 'IDCM'
     private static final int CURSOR_OPT_IN = 0x55434449;  // 'IDCU'
+    private static final int SCANOUT_SIZE = 0x53465849;  // 'IXFS'
     private static final int CURSOR_IMAGE = 0x42434449;   // 'IDCB'
     private static final int CURSOR_POS = 0x50434449;     // 'IDCP'
     private static final int COLOR_OPT_IN = 0x4F434449;   // 'IDCO'
@@ -80,6 +81,7 @@ final class PanelLink {
         void onConnection(PanelLink source, int connection); // zero when disconnected
         default void onCursorImage(int width, int height, ByteBuffer pixels) {}
         default void onCursorPos(int x, int y, int w, int h, int panelW, int panelH, boolean visible) {}
+        default void onScanoutSize(PanelLink source, int width, int height) {}
         /** The display's colour matrix (Night Shift, True Tone): row-major, on linear RGB. */
         default void onColorMatrix(PanelLink source, float[] matrix) {}
     }
@@ -271,8 +273,12 @@ final class PanelLink {
     private static ByteBuffer chord(int page, int[] changes) {
         ByteBuffer packet = ByteBuffer.allocate(changes.length * 20).order(ByteOrder.LITTLE_ENDIAN);
         for (int k : changes)
-            packet.putInt(KEY).putInt(page).putInt(Math.abs(k)).putInt(k > 0 ? 1 : 0).putInt(0);
+            appendKey(packet, page, Math.abs(k), k > 0);
         return packet;
+    }
+
+    private static void appendKey(ByteBuffer target, int page, int usage, boolean down) {
+        target.putInt(KEY).putInt(page).putInt(usage).putInt(down ? 1 : 0).putInt(0);
     }
 
     // One outbox entry: a reconnect or batch boundary must not split the two key records.
@@ -282,8 +288,8 @@ final class PanelLink {
 
     private static ByteBuffer keys(int page, int first, boolean firstDown, int second, boolean secondDown) {
         ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
-        pair.putInt(KEY).putInt(page).putInt(first).putInt(firstDown ? 1 : 0).putInt(0);
-        pair.putInt(KEY).putInt(page).putInt(second).putInt(secondDown ? 1 : 0).putInt(0);
+        appendKey(pair, page, first, firstDown);
+        appendKey(pair, page, second, secondDown);
         return pair;
     }
 
@@ -295,6 +301,15 @@ final class PanelLink {
         try (HostSocket s = HostSocket.connect(path)) {
             s.getOutputStream().write(keys(PAGE_CONSUMER, usage, true, usage, false).array());
         }
+    }
+
+    void tapKeyboardShortcut(int modifier, int key) {
+        ByteBuffer chord = ByteBuffer.allocate(80).order(ByteOrder.LITTLE_ENDIAN);
+        appendKey(chord, PAGE_KEYBOARD, modifier, true);
+        appendKey(chord, PAGE_KEYBOARD, key, true);
+        appendKey(chord, PAGE_KEYBOARD, key, false);
+        appendKey(chord, PAGE_KEYBOARD, modifier, false);
+        send(chord);
     }
 
     void tapReturn() {
@@ -484,7 +499,8 @@ final class PanelLink {
                     output = out;
                     // The pictures the GPU's host shows come as its buffers (DisplayLink), not here.
                     if (DisplayLink.LOADED) packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0);
-                    packet(CURSOR_OPT_IN).putInt(1).putInt(0).putInt(0).putInt(0);
+                    // The second word requests the current scanout size even on the GPU path.
+                    packet(CURSOR_OPT_IN).putInt(1).putInt(1).putInt(0).putInt(0);
                     packet(COLOR_OPT_IN).putInt(1).putInt(0).putInt(0).putInt(0);
                 }
                 sendRinger();
@@ -529,6 +545,9 @@ final class PanelLink {
                         else sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
                         readFrame(in, a, b);
+                    } else if (magic == SCANOUT_SIZE) {
+                        if (a > 0 && b > 0 && a <= 8192 && b <= 8192)
+                            listener.onScanoutSize(this, a, b);
                     } else if (magic == CURSOR_IMAGE && a > 0 && b > 0 && a <= 1024 && b <= 1024) {
                         int size = a * b * 4;
                         if (cursorPixels == null || cursorPixels.capacity() != size) {

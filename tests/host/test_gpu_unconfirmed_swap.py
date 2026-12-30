@@ -54,8 +54,10 @@ static uint64_t answer_value=0,answer_out1=0;
 static unsigned waits=0,hides=0,view_posts=0,scans=0,scanouts=0;
 static bool wait_ok=true,hide_ok=true;
 static std::function<void()> recovery_probe;
+namespace identity { bool mac(){return true;} }
 namespace hostlink {
-struct Picture { unsigned surface=0; };
+struct Picture { unsigned surface=0, width=0, height=0; };
+void scanout_size(uint32_t,uint32_t){++scanouts;}
 int g_refresh_hz=120;
 void changed(){++scans;}
 template<class A,class B> void set_scanout(A,B){++scanouts;}
@@ -94,7 +96,7 @@ static bool retire_while_mapping=false;
 thread_local uint32_t t_front_read=0;
 bool prepare_picture(uint32_t,uint32_t surface,hostlink::Picture* picture){
  if(retire_while_mapping)shared_front=0;
- ++iosurface::holds[surface];picture->surface=surface;return true;
+ ++iosurface::holds[surface];*picture={surface,1920,1080};return true;
 }
 void wait_failed(uint32_t,const SwapEvent&){}
 #define ILOG(...) ((void)0)

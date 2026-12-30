@@ -4,13 +4,20 @@ package dev.idroid.panel;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
+import android.os.FileObserver;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructPollfd;
+import android.system.StructStat;
 import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -37,7 +44,7 @@ import rikka.shizuku.Shizuku;
  * when told to and tags every key with the session it was read in; only keys of the current
  * session reach the guest, and ending it (focus lost, the bridge switched, the helper gone)
  * releases in the guest every key the session pressed. Without the person's opt-in, or
- * without Shizuku or root, nothing runs and Android's key events remain the path. The helper
+ * without a connected bridge, nothing runs and Android's key events remain the path. The helper
  * exits when the app's end of its stdin closes, and the kernel then hands the keyboards back
  * to Android: a dead app never keeps them.
  */
@@ -50,10 +57,10 @@ final class KeyboardCapture {
         void rawKey(int code, boolean down);
     }
 
-    enum Backend { NONE, SHIZUKU, ROOT }
+    enum Backend { NONE, SHIZUKU, ROOT, ADB }
 
     /** What Settings shows for the keyboard and its bridge: both rows read this one value. */
-    enum Status { OFF, WAITING, SHIZUKU, ROOT }
+    enum Status { OFF, WAITING, SHIZUKU, ROOT, ADB }
 
     // su answers at its own prompt. A helper started through it that reports anything proves
     // root granted, and that is remembered across launches; one that ends without a word was
@@ -64,6 +71,9 @@ final class KeyboardCapture {
     private static final CopyOnWriteArraySet<KeyboardCapture> live = new CopyOnWriteArraySet<>();
     private static final CopyOnWriteArraySet<Runnable> statusListeners = new CopyOnWriteArraySet<>();
 
+    // A manually started, local ADB session. Pipe data never travels through adb.
+    private static final String ADB_DIR = "idroid-adb-keyboard";
+    private final FileObserver bridgeObserver;
     private final Context context;
     private final Sink sink;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -85,6 +95,21 @@ final class KeyboardCapture {
         this.sink = sink;
         HostPrivilege.addListener(privilege);
         live.add(this);
+        if (debuggable(this.context)) {
+            bridgeObserver = new FileObserver(this.context.getCacheDir().getPath(),
+                    FileObserver.MOVED_TO | FileObserver.DELETE | FileObserver.MOVED_FROM) {
+                @Override public void onEvent(int event, String name) {
+                    if (ADB_DIR.equals(name)) main.post(KeyboardCapture.this::reconcile);
+                }
+            };
+            bridgeObserver.startWatching();
+        } else {
+            bridgeObserver = null;
+        }
+    }
+
+    private static boolean debuggable(Context c) {
+        return (c.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
     }
 
     /** The person's opt-in (Settings, Navigation and input). */
@@ -135,6 +160,8 @@ final class KeyboardCapture {
         boolean root = mode == HostPrivilege.Mode.ROOT || (mode == HostPrivilege.Mode.AUTO
                 && (HostPrivilege.isAutoRootAuthorized() || prefs(c).getBoolean(PREF_ROOT_OK, false)));
         if (root && !prefs(c).getBoolean(PREF_ROOT_REFUSED, false) && HostPrivilege.hasSuBinary()) return Backend.ROOT;
+        if (shizuku && debuggable(c) && new File(c.getCacheDir(), ADB_DIR).isDirectory())
+            return Backend.ADB;
         return Backend.NONE;
     }
 
@@ -142,6 +169,13 @@ final class KeyboardCapture {
     static Status status(Context c) {
         if (HostPrivilege.getMode(c) == HostPrivilege.Mode.OFF) return Status.OFF;
         switch (backend(c)) {
+            case ADB:
+                for (KeyboardCapture k : live) {
+                    Helper h = k.helper;
+                    if (h != null && h.backend == Backend.ADB && h.answered && !h.closed)
+                        return Status.ADB;
+                }
+                return Status.WAITING;
             case SHIZUKU: return Status.SHIZUKU;
             case ROOT: return prefs(c).getBoolean(PREF_ROOT_OK, false) ? Status.ROOT : Status.WAITING;
             default: return Status.WAITING;
@@ -150,7 +184,7 @@ final class KeyboardCapture {
 
     static boolean ready(Context c) {
         Status s = status(c);
-        return s == Status.SHIZUKU || s == Status.ROOT;
+        return s == Status.SHIZUKU || s == Status.ROOT || s == Status.ADB;
     }
 
     /** Main thread: a window of the guest's screen has (or none has any more) the input focus. */
@@ -170,6 +204,7 @@ final class KeyboardCapture {
         wanted = false;
         ++launch;  // a launch still under way closes what it started
         HostPrivilege.removeListener(privilege);
+        if (bridgeObserver != null) bridgeObserver.stopWatching();
         live.remove(this);
         closeHelper();
     }
@@ -209,7 +244,8 @@ final class KeyboardCapture {
         new Thread(() -> {
             Helper h = null;
             try {
-                h = backend == Backend.SHIZUKU ? Helper.shizuku(exe, backend) : Helper.root(exe, backend);
+                if (backend == Backend.ADB) h = Helper.adb(context);
+                else h = backend == Backend.SHIZUKU ? Helper.shizuku(exe, backend) : Helper.root(exe, backend);
             } catch (Throwable t) {
                 Log.w(TAG, "Keyboard capture unavailable (" + backend + ")", t);
             }
@@ -233,8 +269,14 @@ final class KeyboardCapture {
     private void read(Helper h) {
         try (BufferedReader r = new BufferedReader(new InputStreamReader(h.in, StandardCharsets.US_ASCII))) {
             for (String line; (line = r.readLine()) != null; ) {
+                if (h.backend == Backend.ADB && line.matches("n [0-9]+")) {
+                    Log.i(TAG, "ADB keyboard count=" + line.substring(2));
+                }
                 if (!h.answered) {
                     h.answered = true;
+                    if (h.backend == Backend.ADB) main.post(() -> {
+                        for (Runnable l : statusListeners) l.run();
+                    });
                     if (h.backend == Backend.ROOT) rootAnswer(context, true);
                 }
                 String[] f = line.split(" ");
@@ -251,8 +293,9 @@ final class KeyboardCapture {
         if (h.backend == Backend.ROOT && !h.answered && !h.closed) rootAnswer(context, false);
         main.post(() -> {
             if (helper != h) return;
-            helper = null;
-            endSession();  // what it pressed must not stay down in the guest
+            closeHelper();  // also close the command pipe if the reader ended
+            if (h.backend == Backend.ADB)
+                for (Runnable l : statusListeners) l.run();
         });
     }
 
@@ -294,6 +337,50 @@ final class KeyboardCapture {
             return new Helper(backend, p.getInputStream(), p.getOutputStream(), p::destroy);
         }
 
+        // Validate the opened descriptor, not just its name. Do not block indefinitely
+        // if the ADB launcher stopped between making the pipes and starting the helper.
+        private static ParcelFileDescriptor pipe(File dir, String name, int mode) throws Exception {
+            FileDescriptor fd = Os.open(new File(dir, name).getPath(), mode | OsConstants.O_NONBLOCK
+                    | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC, 0);
+            try {
+                StructStat st = Os.fstat(fd);
+                if (!OsConstants.S_ISFIFO(st.st_mode) || st.st_uid != android.os.Process.myUid()
+                        || (st.st_mode & 0077) != 0) throw new IOException("Expected a private FIFO");
+                return ParcelFileDescriptor.dup(fd);
+            } finally {
+                Os.close(fd);
+            }
+        }
+
+        static Helper adb(Context context) throws Exception {
+            File dir = new File(context.getCacheDir(), ADB_DIR);
+            StructStat st = Os.lstat(dir.getPath());
+            if (!OsConstants.S_ISDIR(st.st_mode) || st.st_uid != android.os.Process.myUid()
+                    || (st.st_mode & 0077) != 0) throw new IOException("Expected private directory");
+            ParcelFileDescriptor reader = pipe(dir, "events", OsConstants.O_RDONLY);
+            ParcelFileDescriptor writer = null;
+            try {
+                // The native helper announces the initial keyboard count before any grab.
+                StructPollfd poll = new StructPollfd();
+                poll.fd = reader.getFileDescriptor();
+                poll.events = (short) OsConstants.POLLIN;
+                if (Os.poll(new StructPollfd[]{poll}, 2500) != 1
+                        || (poll.revents & OsConstants.POLLIN) == 0)
+                    throw new IOException("Keyboard bridge not connected");
+                Os.fcntlInt(poll.fd, OsConstants.F_SETFL, 0);
+                writer = pipe(dir, "commands", OsConstants.O_WRONLY);
+                InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(reader);
+                return new Helper(Backend.ADB, in,
+                        new ParcelFileDescriptor.AutoCloseOutputStream(writer), () -> {
+                            try { in.close(); } catch (IOException ignored) { }
+                        });
+            } catch (Exception e) {
+                reader.close();
+                if (writer != null) writer.close();
+                throw e;
+            }
+        }
+
         // Main thread. "g N" starts session N, grabbing; "r" ends it, releasing. The helper
         // takes them one at a time, in order, before reading any further key.
         void session(int n) {
@@ -304,6 +391,7 @@ final class KeyboardCapture {
                 out.flush();
             } catch (IOException e) {
                 Log.w(TAG, "Keyboard capture: helper gone", e);
+                if (backend == Backend.ADB) close();
             }
         }
 

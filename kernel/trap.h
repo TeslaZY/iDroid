@@ -166,7 +166,7 @@ bool publish_volume(int32_t fsid);
 bool cancel_volume(int32_t fsid);
 // The attached volumes (hdiutil info): at most cap of them, and how many.
 struct AttachedVolume {
-  char on[256], image[1024];
+  char on[256], image[1024], name[256];  // name: the volume's own (its mount point's may differ)
   int32_t fsid;
   uint64_t size;
 };
@@ -274,6 +274,7 @@ struct EventFile {
 };
 // After a file or directory was made at host.
 void event_created(const char* host);
+void event_modified(int fd);
 
 // The audit user id (auid) for an audit session id (bsd_misc.cpp), or -1 (AU_DEFAUDITID).
 int32_t audit_auid_of(int32_t asid);

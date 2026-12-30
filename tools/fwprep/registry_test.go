@@ -665,6 +665,8 @@ func TestMacTouchRegistry(t *testing.T) {
 		{"PrimaryUsagePage", vNum(0x01)},
 		{"PrimaryUsage", vNum(0x02)},
 		{"SupportedHIDEventMask", vNum(1<<17 | 1<<6)},
+		{"ApplePreferenceIdentifier", vStr("com.apple.AppleMultitouchTrackpad")},
+		{"ApplePreferenceCapability", vNum(2)},
 		{"HIDPointerButtonCount", vU32(5)},
 		{"HIDPointerAccelerationType", vStr("HIDTrackpadAcceleration")},
 		{"HIDScrollAccelerationType", vStr("HIDTrackpadScrollAcceleration")},
@@ -674,6 +676,15 @@ func TestMacTouchRegistry(t *testing.T) {
 		if got, _ := pointer.props.get(want.k); got != want.v {
 			t.Errorf("pointer %s = %v, want %v", want.k, got, want.v)
 		}
+	}
+	if !slices.Contains(pointer.chain, "AppleMultitouchTrackpadHIDEventDriver") ||
+		len(pointer.children) != 1 || pointer.children[0].class != "AppleMultitouchDevice" {
+		t.Fatal("trackpad preference provider or multitouch device missing")
+	}
+	child := pointer.children[0]
+	if match, _ := child.props.get("MTHIDDevice"); match != vBool(true) ||
+		slices.Contains(child.chain, "IOHIDEventService") {
+		t.Fatal("expected a discoverable multitouch device without a duplicate pointer")
 	}
 	if _, idx := pointer.props.get("RelativePointer"); idx < 0 {
 		t.Error("pointer is missing RelativePointer elements")

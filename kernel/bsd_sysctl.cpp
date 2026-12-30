@@ -427,6 +427,8 @@ constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
 constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, optionally followed by a guest PID
 constexpr char kCellularName[] = "net.idroid.cellular";
 constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
+constexpr char kProcPidName[] = "kern.proc.pid";
+constexpr int kProcPidOid[] = {1, 14, 1};  // sys/sysctl.h: CTL_KERN, KERN_PROC, KERN_PROC_PID
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
 constexpr char kGradeCpuTypeName[] = "kern.grade_cputype";
 constexpr int kGradeCpuType = 0x1ffc;  // its OID (sysctl.name2oid), as libc's sysctlbyname asks
@@ -917,6 +919,9 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
     if (grades_cputype() && nl == sizeof(kGradeCpuTypeName) - 1 && !memcmp(nm, kGradeCpuTypeName, nl)) {
       return reply_oid(&kGradeCpuType, sizeof kGradeCpuType);
     }
+    // Callers append the PID to this prefix before asking for kinfo_proc.
+    if (nl == sizeof(kProcPidName) - 1 && !memcmp(nm, kProcPidName, nl))
+      return reply_oid(kProcPidOid, sizeof kProcPidOid);
     if (nl == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, nl)) {
       return reply_oid(kIfCountOid, sizeof kIfCountOid);
     }

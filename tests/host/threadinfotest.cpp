@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "../../kernel/gpu.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/identity.h"
 #include "../../kernel/iokit.h"
@@ -83,6 +84,9 @@ const Identity& get() {  // the phone's (host_info's CPU subtype)
   return phone;
 }
 }  // namespace identity
+namespace gpu {
+uint64_t task_gpu_ns(int) { return 0; }
+}  // namespace gpu
 
 namespace vm {
 int map_anon(uint64_t*, uint64_t, uint64_t, uint32_t, int) { return 1; }

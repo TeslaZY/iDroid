@@ -193,10 +193,11 @@ public final class SettingsActivity extends Activity {
                 render();
             }
         }
-        if (resumedOnce && page == Page.HARDWARE && Device.current(this) == Device.PHONE
-                && (micEnabled != MicLink.enabled(this) || cellularGranted != CellularLink.granted(this))) {
-            if (micEnabled != MicLink.enabled(this)) MicLink.prepare(this, getFilesDir());
-            render();
+        if (resumedOnce && page == Page.HARDWARE) {
+            Device current = Device.current(this);
+            if (current == Device.PHONE && micEnabled != MicLink.enabled(this)) MicLink.prepare(this, getFilesDir());
+            if ((MicLink.supported(current) && micEnabled != MicLink.enabled(this))
+                    || (current == Device.PHONE && cellularGranted != CellularLink.granted(this))) render();
         }
         // The preference listener is unregistered on stop: a routing changed from the panel
         // while this task was away is not replayed, so re-read it here.
@@ -912,6 +913,8 @@ public final class SettingsActivity extends Activity {
             summaryRes = R.string.settings_mac_top_handle_detail;
         else if (titleRes == R.string.settings_mac_capture_keys)
             summaryRes = R.string.settings_mac_capture_keys_on;
+        else if (titleRes == R.string.settings_mac_shift_input_source)
+            summaryRes = R.string.settings_mac_shift_input_source_detail;
         else if (titleRes == R.string.folder_title) summaryRes = R.string.folder_detail;
         else if (titleRes == R.string.share_install)
             summaryRes = Device.current(this) == Device.PAD
@@ -1274,6 +1277,9 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.settings_mac_keyboard_button,
                         "keyboard ime input modifier 键盘 输入法 按键", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.settings_mac_shift_input_source,
+                        "shift language keyboard 输入源 输入法 中英文", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
                 indexSetting(R.string.settings_mac_top_handle,
                         "top handle dock keyboard 顶部 下拉条 快捷栏 键盘", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
@@ -1318,6 +1324,14 @@ public final class SettingsActivity extends Activity {
 
         // HARDWARE
         if (available(Page.HARDWARE)) {
+            if (current == Device.MAC) {
+                indexSetting(R.string.settings_mac_host_wifi,
+                        "wifi wi-fi network hotspot 无线 网络 热点", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
+                indexSetting(R.string.settings_mac_host_bluetooth,
+                        "bluetooth pair headphones keyboard mouse 蓝牙 配对 耳机 键盘 鼠标", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
+            }
             if (phone) {
                 indexSetting(R.string.settings_camera,
                         "camera gpu permission 相机 摄像头 权限", Page.HARDWARE,
@@ -1328,13 +1342,17 @@ public final class SettingsActivity extends Activity {
                             "wide angle lens ultrawide 广角 超广角 镜头", Page.HARDWARE,
                             R.drawable.ic_ui_home_hardware, blue);
                 }
-                indexSetting(R.string.mic_input,
-                        "microphone audio input 麦克风 录音 语音", Page.HARDWARE,
-                        R.drawable.ic_ui_home_hardware, blue);
                 indexSetting(R.string.settings_audio_effects,
                         "audio effects sound equalizer 音效 声音 均衡器", Page.HARDWARE,
                         R.drawable.ic_ui_home_hardware, blue);
             }
+            if (MicLink.supported(current))
+                indexSetting(R.string.mic_input,
+                        "microphone audio input 麦克风 录音 语音", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
+            if (current == Device.MAC && Build.VERSION.SDK_INT >= 31 && MicLink.enabled(this))
+                indexSetting(R.string.mic_source, "bluetooth headset mic automatic 蓝牙耳机 麦克风 自动切换", Page.HARDWARE,
+                        R.drawable.ic_ui_home_hardware, blue);
             if (ios) {
                 indexSetting(R.string.settings_background_audio,
                         "background audio music playback media controls lock screen 后台 听歌 音乐 播放 锁屏", Page.HARDWARE,
@@ -2214,11 +2232,9 @@ public final class SettingsActivity extends Activity {
             Device.MacResolutionCap cap = Device.MacResolutionCap.current(this);
             int[] dm = Device.macLocalDisplayMetrics(this);
             int[] geom = MacDesktop.resolveLocalGeometry(cap.maxWidth, dm[0], dm[1], dm[2], portrait);
-            String dims = geom[0] + "\u00d7" + geom[1];
             String detail = desktopOverride
                     ? getString(R.string.settings_mac_resolution_desktop_override)
-                    : cap == Device.MacResolutionCap.AUTO
-                            ? getString(R.string.settings_mac_resolution_auto_detail, dims) : dims;
+                    : macResolutionLabel(cap.maxWidth, geom);
             TextView detailView = ui.row(rate, getString(R.string.settings_mac_resolution), detail,
                     R.string.settings_mac_resolution_help,
                     desktopOverride ? null : v -> chooseMacResolution(cap, dm, portrait));
@@ -2226,6 +2242,13 @@ public final class SettingsActivity extends Activity {
                 LinearLayout rowView = (LinearLayout) detailView.getParent().getParent();
                 rowView.setAlpha(0.55f);
                 if (rowView.getChildCount() > 1) rowView.getChildAt(1).setVisibility(View.GONE);
+            }
+            if (ExternalDisplay.supportsIndependent(this)) {
+                android.content.SharedPreferences panel = getSharedPreferences("panel", MODE_PRIVATE);
+                ui.switchRow(rate, getString(R.string.settings_mac_external_independent),
+                        getString(R.string.settings_mac_external_independent_detail),
+                        panel.getBoolean(ExternalDisplay.INDEPENDENT, true),
+                        (button, checked) -> panel.edit().putBoolean(ExternalDisplay.INDEPENDENT, checked).apply());
             }
         }
         ui.row(rate, getString(R.string.settings_refresh), getString(refresh.detail),
@@ -2379,6 +2402,10 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(input, getString(R.string.settings_mac_keyboard_button),
                     getString(R.string.settings_mac_keyboard_button_detail), kbButton,
                     (button, checked) -> prefs.edit().putBoolean(MacControls.PREF_KEYBOARD_BUTTON, checked).apply());
+            ui.switchRow(input, getString(R.string.settings_mac_shift_input_source),
+                    getString(R.string.settings_mac_shift_input_source_detail),
+                    prefs.getBoolean(MacControls.PREF_SHIFT_INPUT_SOURCE, false),
+                    (button, checked) -> prefs.edit().putBoolean(MacControls.PREF_SHIFT_INPUT_SOURCE, checked).apply());
             boolean topHandle = prefs.getBoolean(MacControls.PREF_TOP_HANDLE, true);
             ui.switchRow(input, getString(R.string.settings_mac_top_handle),
                     getString(R.string.settings_mac_top_handle_detail), topHandle,
@@ -2429,8 +2456,17 @@ public final class SettingsActivity extends Activity {
     private void hardware() {
         title.setText(R.string.settings_cat_hardware);
         Device current = Device.current(this);
+        if (current == Device.MAC) {
+            LinearLayout wireless = group(null);
+            row(wireless, getString(R.string.settings_mac_host_wifi),
+                    getString(R.string.settings_mac_host_wifi_detail),
+                    v -> openSettingsAction(Settings.ACTION_WIFI_SETTINGS));
+            row(wireless, getString(R.string.settings_mac_host_bluetooth),
+                    getString(R.string.settings_mac_host_bluetooth_detail),
+                    v -> openSettingsAction(Settings.ACTION_BLUETOOTH_SETTINGS));
+        }
         android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-        LinearLayout g = current.ios() ? group(null) : null;
+        LinearLayout g = (current.ios() || MicLink.supported(current)) ? group(null) : null;
         if (current == Device.PHONE) {
             ui.switchRow(g, getString(R.string.settings_camera), getString(R.string.settings_camera_detail),
                     prefs.getBoolean(CameraLink.ENABLED, true),
@@ -2439,15 +2475,32 @@ public final class SettingsActivity extends Activity {
                 ui.switchRow(g, getString(R.string.camera_wide), getString(R.string.camera_wide_detail),
                         prefs.getBoolean(CameraLink.PREFER_WIDE, false),
                         (button, checked) -> prefs.edit().putBoolean(CameraLink.PREFER_WIDE, checked).apply());
+        }
+        if (MicLink.supported(current)) {
             boolean optedIn = MicLink.optedIn(this);
             micEnabled = MicLink.enabled(this);
-            ui.switchRow(g, getString(R.string.mic_input),
-                    getString(!optedIn ? R.string.mic_disabled :
-                            micEnabled ? R.string.mic_enabled : R.string.mic_revoked), optedIn,
+            boolean mac = current == Device.MAC;
+            int off = mac ? R.string.mic_mac_disabled : R.string.mic_disabled;
+            int on = mac ? R.string.mic_mac_enabled : R.string.mic_enabled;
+            ui.switchRow(g, getString(R.string.mic_input), getString(!optedIn ? off :
+                            micEnabled ? on : R.string.mic_revoked), optedIn,
                     (button, checked) -> {
                         MicLink.toggle(this, checked);
                         button.post(this::render);
                     });
+            if (mac && micEnabled && Build.VERSION.SDK_INT >= 31) {
+                String[] labels = {getString(R.string.mic_system), getString(R.string.mic_auto),
+                        getString(R.string.mic_headset)};
+                int selected = MicLink.inputMode(this).ordinal();
+                String title = getString(R.string.mic_source);
+                row(g, title, labels[selected], v -> ui.choose(title, labels, selected, which -> {
+                    getSharedPreferences("panel", MODE_PRIVATE).edit()
+                            .putString(MicLink.INPUT_MODE, MacMicPolicy.Mode.values()[which].name()).apply();
+                    render();
+                }));
+            }
+        }
+        if (current == Device.PHONE) {
             boolean on = prefs.getBoolean(MainActivity.AUDIO_EFFECTS, false);
             ui.switchRow(g, getString(R.string.settings_audio_effects),
                     getString(on ? R.string.settings_audio_effects_on
@@ -2569,6 +2622,7 @@ public final class SettingsActivity extends Activity {
     // On a Mac the bridge serves the keyboard alone: its state is the keyboard's backend.
     private String keyboardPrivilegeStatusText() {
         switch (KeyboardCapture.status(this)) {
+            case ADB: return getString(R.string.settings_priv_status_keyboard_adb);
             case OFF: return getString(R.string.settings_priv_status_off);
             case ROOT: return getString(R.string.settings_priv_status_root);
             case SHIZUKU:
@@ -2778,15 +2832,24 @@ public final class SettingsActivity extends Activity {
         String[] labels = new String[choiceCaps.length];
         for (int i = 0; i < choiceCaps.length; i++) {
             int[] g = MacDesktop.resolveLocalGeometry(choiceCaps[i], dm[0], dm[1], dm[2], portrait);
-            String dims = g[0] + "\u00d7" + g[1];
-            labels[i] = choiceCaps[i] == 0
-                    ? getString(R.string.settings_mac_resolution_auto_detail, dims) : dims;
+            labels[i] = macResolutionLabel(choiceCaps[i], g);
         }
         int checked = MacDesktop.selectedLocalResolutionIndex(choiceCaps, current.maxWidth, dm[0], dm[1], dm[2]);
         ui.choose(getString(R.string.settings_mac_resolution), labels, checked, which -> {
             Device.MacResolutionCap.fromMaxWidth(choiceCaps[which]).save(this);
             render();
         });
+    }
+
+    private String macResolutionLabel(int cap, int[] geometry) {
+        String dims = geometry[0] + "\u00d7" + geometry[1];
+        if (cap == 0) return getString(R.string.settings_mac_resolution_auto_detail, dims);
+        if (cap == MacDesktop.LOCAL_NATIVE) {
+            int label = Math.max(geometry[0], geometry[1]) > 2560
+                    ? R.string.settings_mac_resolution_native_detail : R.string.settings_mac_resolution_auto_detail;
+            return getString(label, dims);
+        }
+        return dims;
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {
@@ -3618,6 +3681,7 @@ public final class SettingsActivity extends Activity {
         for (int i = 0; i < presets.length; i++) {
             if (presets[i] == MacDesktop.Preset.AUTO) {
                 MacDesktop.Config autoCfg = new MacDesktop.Config();
+                autoCfg.mode = cfg.mode;
                 autoCfg.preset = MacDesktop.Preset.AUTO;
                 labels[i] = getString(R.string.mac_desktop_resolution_auto_detail,
                         MacDesktop.resolutionSummary(autoCfg, dm[0], dm[1], dm[2]));

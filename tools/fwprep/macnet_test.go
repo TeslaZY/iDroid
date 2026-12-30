@@ -114,6 +114,28 @@ func TestSyncMacEthernetKeepsUserManual(t *testing.T) {
 	}
 }
 
+func TestSyncMacEthernetOnLinkDefault(t *testing.T) {
+	record := append([]byte(nil), testV4[16:]...)
+	clear(record[8:12])
+	for _, tc := range []struct {
+		lastMaskByte byte
+		router       any
+	}{
+		{0, "192.168.1.105"},
+		{255, nil},
+	} {
+		record[7] = tc.lastMaskByte
+		root, path := macNetFixture(t, map[string]any{"ConfigMethod": "DHCP"}, record)
+		if err := syncMacEthernetWithSource(root, nil); err != nil {
+			t.Fatal(err)
+		}
+		got := readServices(t, path)["S1"].(map[string]any)["IPv4"].(map[string]any)["Router"]
+		if got != tc.router {
+			t.Fatalf("on-link mask ending with %d: Router = %v, want %v", tc.lastMaskByte, got, tc.router)
+		}
+	}
+}
+
 func TestSyncMacEthernetRejectsPartialRecord(t *testing.T) {
 	v4 := append(append([]byte{}, testV4...), 1)
 	root, path := macNetFixture(t, map[string]any{"ConfigMethod": "DHCP"}, v4)
