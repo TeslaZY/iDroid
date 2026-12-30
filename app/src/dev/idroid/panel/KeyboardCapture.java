@@ -78,6 +78,34 @@ final class KeyboardCapture {
     private final Sink sink;
     private final Handler main = new Handler(Looper.getMainLooper());
     // Main thread only, except active, which the reader checks before posting.
+    private final KeyboardLease lease = new KeyboardLease();
+    private final Runnable retry = this::reconcile;
+    private final Runnable missingAck = this::expireRequest;
+
+    static int grabbedCount() {
+        int total = 0;
+        for (KeyboardCapture k : live) total += k.lease.count(k.active);
+        return total;
+    }
+
+    private static void changed() {
+        for (Runnable listener : statusListeners) listener.run();
+    }
+
+    private void expireRequest() {
+        if (helper != null && helper.backend == Backend.ADB && wanted) {
+            Log.w(TAG, "Keyboard capture: no session acknowledgement");
+            closeHelper();
+            retryAdb();
+        }
+    }
+
+    private void retryAdb() {
+        if (stopped || !wanted || !enabled(context) || backend(context) != Backend.ADB) return;
+        int delay = lease.retryDelay();
+        if (delay >= 0) main.postDelayed(retry, delay);
+    }
+
     private boolean focused;     // in front
     private boolean wanted;      // in front and opted in
     private boolean stopped;
@@ -193,6 +221,7 @@ final class KeyboardCapture {
         boolean want = focused && enabled(context);
         if (want != wanted) {
             wanted = want;
+            lease.resetSession();
             endSession();
         }
         reconcile();
@@ -215,18 +244,33 @@ final class KeyboardCapture {
         if (stopped) return;
         Backend selected = enabled(context) ? backend(context) : Backend.NONE;
         if (helper != null && helper.backend != selected) closeHelper();
-        if (helper != null) helper.session(active);
-        else if (wanted && selected != Backend.NONE && !launching) start(selected);
+        main.removeCallbacks(retry);
+        if (helper != null) {
+            if (helper.sent == active) return;
+            helper.session(active);
+            if (selected == Backend.ADB) {
+                if (helper.closed) {
+                    closeHelper();
+                    retryAdb();
+                } else if (active != 0) {
+                    main.postDelayed(missingAck, 1500);
+                }
+            }
+        } else if (wanted && selected != Backend.NONE && !launching) start(selected);
     }
 
     // The session ends: those keys it pressed are let go, and a new one starts if still wanted.
     // The helper tags every key with the session it was read in, so nothing read before this
     // point can reach the guest afterwards, however late it is reported.
     private void endSession() {
+        main.removeCallbacks(retry);
+        main.removeCallbacks(missingAck);
+        lease.disconnected();
         active = wanted ? ++sessions : 0;
         for (int code = pressed.nextSetBit(0); code >= 0; code = pressed.nextSetBit(code + 1))
             sink.rawKey(code, false);
         pressed.clear();
+        changed();
     }
 
     private void closeHelper() {
@@ -252,7 +296,10 @@ final class KeyboardCapture {
             Helper started = h;
             main.post(() -> {
                 if (mine == launch) launching = false;
-                if (started == null) return;
+                if (started == null) {
+                    if (mine == launch && backend == Backend.ADB) retryAdb();
+                    return;
+                }
                 if (stopped || mine != launch || helper != null) {
                     started.close();
                     return;
@@ -280,6 +327,17 @@ final class KeyboardCapture {
                     if (h.backend == Backend.ROOT) rootAnswer(context, true);
                 }
                 String[] f = line.split(" ");
+                if (f.length == 2 && (f[0].equals("s") || f[0].equals("n"))) {
+                    int value = Integer.parseInt(f[1]);
+                    main.post(() -> {
+                        if (helper != h || !wanted || stopped) return;
+                        if (f[0].equals("s")) {
+                            if (lease.acknowledge(active, value)) main.removeCallbacks(missingAck);
+                        } else lease.report(active, value);
+                        changed();
+                    });
+                    continue;
+                }
                 if (f.length != 4 || !f[0].equals("k")) continue;
                 int n = Integer.parseInt(f[1]);
                 if (n != active) continue;  // read in a session already over
@@ -294,8 +352,7 @@ final class KeyboardCapture {
         main.post(() -> {
             if (helper != h) return;
             closeHelper();  // also close the command pipe if the reader ended
-            if (h.backend == Backend.ADB)
-                for (Runnable l : statusListeners) l.run();
+            if (h.backend == Backend.ADB) retryAdb();
         });
     }
 
@@ -396,6 +453,7 @@ final class KeyboardCapture {
         }
 
         void close() {
+            if (closed) return;
             closed = true;
             try { out.close(); } catch (IOException ignored) { }
             kill.run();
