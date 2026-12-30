@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Thu, 31 Dec 2026 00:41:40 +0800
+Subject: [PATCH] Avoid handing off a lane when pacing is already ready
+
+Carry the S12 ready-pace decision forward using the current estimator. Keep lane handoff for lock contention and GPU-ahead pressure.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  |  4 +++
+ .../reims-vgpu/src/graphics/decode/split.rs   | 33 ++++++++++++++-----
+ 2 files changed, 28 insertions(+), 9 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 06148e0758101d6dd4c15f05c8d196c127e1eae0..ec0631c3d8f4e4607cd0fb8a0a1fb0c8fee9c1d6 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -4004,6 +4004,10 @@ impl<P: Platform> GraphicsDecoder<P> {
+     /// Whether the walk goes on paced: not where the wait was cut short or a part failed.
+     fn pace(&self, parts: &Parts, context: u32, marks: &Marks) -> bool {
+         let clock = self.shared.platform.clock();
++        // Giving up the lane starts another walker even if pacing would not wait.
++        if let Some(paced) = parts.try_pace(|| clock.now_mono()) {
++            return paced;
++        }
+         let began = clock.now_mono();
+         let cancel = &self.shared.commit_cancel;
+         let reset = cancel.now();
+diff --git a/crates/reims-vgpu/src/graphics/decode/split.rs b/crates/reims-vgpu/src/graphics/decode/split.rs
+index fc0251ba1fabb07559eb74be7df6656d27d3c6f1..d69509ea745c9857d9c20c5b94de69b72345be0a 100644
+--- a/crates/reims-vgpu/src/graphics/decode/split.rs
++++ b/crates/reims-vgpu/src/graphics/decode/split.rs
+@@ -1078,6 +1078,17 @@ impl Ahead {
+         queue.pace().walk
+     }
+ 
++    fn pace_result(&self, now: impl FnOnce() -> MonoTime, rate: &QueueRate) -> Option<bool> {
++        if self.failed {
++            return Some(false);
++        }
++        let oldest = self.out.front().map_or(Duration::ZERO, |&(_, at)| {
++            now().saturating_duration_since(at)
++        });
++        let pace = self.pace(rate);
++        (!pace.waits(self.out.iter().map(|&(part, _)| part), oldest)).then_some(true)
++    }
++
+     /// What the walk estimates its parts' GPU time from ([`Pace`]).
+     fn pace(&self, queue: &QueueRate) -> Pace {
+         let ((ran, encoders), longest) = (self.dispatched, self.longest);
+@@ -1167,6 +1178,11 @@ impl Parts {
+         self.ahead.lock().pace(&self.rate)
+     }
+ 
++    /// Returns the pacing decision if it can be made without waiting for the lock or GPU.
++    pub(crate) fn try_pace(&self, now: impl FnOnce() -> MonoTime) -> Option<bool> {
++        self.ahead.try_lock()?.pace_result(now, &self.rate)
++    }
++
+     /// Waits, with no lock of the caller's held, while the walk's parts run so far ahead of the
+     /// GPU that it is to wait ([`Pace::waits`]), its estimate taken again as each part is seen
+     /// complete and the oldest out's age at `now`, in slices of [`WAIT_SLICE`] at most, until
+@@ -1180,15 +1196,8 @@ impl Parts {
+     ) -> bool {
+         let mut ahead = self.ahead.lock();
+         loop {
+-            if ahead.failed {
+-                return false;
+-            }
+-            let oldest = (ahead.out.front()).map_or(Duration::ZERO, |&(_, at)| {
+-                now().saturating_duration_since(at)
+-            });
+-            let pace = ahead.pace(&self.rate);
+-            if !pace.waits(ahead.out.iter().map(|&(part, _)| part), oldest) {
+-                return true;
++            if let Some(paced) = ahead.pace_result(&now, &self.rate) {
++                return paced;
+             }
+             if over(ahead.completed) {
+                 return false;
+@@ -1885,6 +1894,12 @@ mod tests {
+         let first = parts.part_handler((), Some((by_walk(ms(1)), AT)));
+         let _second = parts.part_handler((), Some((by_walk(ms(1)), AT)));
+         let young = || AT.saturating_add(ms(15));
++        assert_eq!(parts.try_pace(young), Some(true));
++        assert_eq!(parts.try_pace(|| AT.saturating_add(PACE_AHEAD)), None);
++        {
++            let _ahead = parts.ahead.lock();
++            assert_eq!(parts.try_pace(young), None);
++        }
+         assert!(
+             parts.wait_ahead(young, |_| false),
+             "0.2 ms ahead, 15 ms old"

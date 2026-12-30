@@ -125,3 +125,4 @@ Runtime-reduce-wide-stride-reads-from-private-BGRA-s.patch
 Runtime-allow-default-layout-for-indexed-4096x2176-B.patch
 Runtime-match-heap-image-queries-to-color-layout-at-.patch
 Runtime-pair-cached-BGRA-surface-and-snapshot-layout.patch
+Runtime-conservatively-bound-indexed-attachment-draw.patch
