@@ -69,3 +69,4 @@ graphics-allow-partial-memory_map-without-capping-ho.patch
 RtSwapchain-enable-mutable-sRGB-drawable-views-when-.patch
 pool-compact-Shared-headroom-on-low-RAM-Android.patch
 Order-reads-of-private-IOSurface-copies-after-write-.patch
+Avoid-handing-off-a-lane-when-pacing-is-already-read.patch
