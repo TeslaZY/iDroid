@@ -1,0 +1,1255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Thu, 31 Dec 2026 03:23:20 +0800
+Subject: [PATCH] Runtime: conservatively bound indexed attachment draws
+
+Evaluate supported position expressions using caller-proven immutable inputs, and expose recording and attachment eligibility checks.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs    |  15 +
+ crates/metal2vulkan-runtime/src/geometry.rs   | 982 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/lib.rs        |   5 +-
+ crates/metal2vulkan-runtime/src/render.rs     | 123 +++
+ .../src/tests/indirect.rs                     |   2 +
+ crates/metal2vulkan-runtime/src/texture.rs    |  21 +
+ 6 files changed, 1146 insertions(+), 2 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/geometry.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 389cf226d162fe7eb7696bbf5d6c497c387ea165..eb5052b6cce0cdc824a5cdbcdf8de29c2b474c79 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1621,6 +1621,21 @@ impl CommandBuffer {
+         let Some(building) = state.building.as_ref() else {
+             return true;
+         };
++        Self::building_wrote_block(building, id)
++    }
++
++    /// Check an input block against work recorded so far without waiting for
++    /// the recording lock. A recording that cannot be inspected refuses.
++    #[doc(hidden)]
++    pub fn can_read_geometry_block(&self, id: BlockId) -> bool {
++        self.inner.state.try_lock().ok().is_some_and(|state| {
++            state.building.as_ref().is_some_and(|building| {
++                !Self::building_wrote_block(building, id)
++            })
++        })
++    }
++
++    fn building_wrote_block(building: &Building, id: BlockId) -> bool {
+         if building.gpu.writes_unbound {
+             return true;
+         }
+diff --git a/crates/metal2vulkan-runtime/src/geometry.rs b/crates/metal2vulkan-runtime/src/geometry.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c58e8903cef7131e91f08255ca750ba464dbfc7f
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/geometry.rs
+@@ -0,0 +1,982 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Conservative rectangle from a pure vertex entry. No access to GPU addresses.
++//! Walk the position dataflow, never a function name or a pipeline hash.
++//! Unknown predicates include both values. A dynamic vector index includes every lane.
++//! Missing inputs, non-positive W, loops, and unsupported position operations bail out.
++//! Fixed-function inputs are resolved only for finite, stable, explicitly indexed triangles.
++
++#[derive(Clone, Copy, Debug)]
++enum Op {
++    K(f32),
++    Param(u32, u32),
++    Vertex { slot: u32, stride: u32, offset: u32 },
++    Either(usize, usize),
++    Add(usize, usize),
++    Mul(usize, usize),
++    Div(usize, usize),
++    Neg(usize),
++}
++
++#[derive(Clone, Copy, Debug, Default)]
++struct Range(f64, f64);
++impl Range {
++    fn checked(self) -> Option<Self> {
++        (self.0.is_finite()
++            && self.1.is_finite()
++            && self.0 <= self.1
++            && self.0.abs().max(self.1.abs()) < 1e12)
++            .then_some(self)
++    }
++    // Fused and unfused arithmetic, cancellation and rounding of f32 intermediates.
++    // Keep the error based on the operands, not just on the result.
++    fn widen(self, scale: f64) -> Option<Self> {
++        let d = scale.max(self.0.abs()).max(self.1.abs()) * 2e-6 + 1e-32;
++        Range(self.0 - d, self.1 + d).checked()
++    }
++    fn mul(self, r: Self) -> Option<Self> {
++        let a = [self.0 * r.0, self.0 * r.1, self.1 * r.0, self.1 * r.1];
++        Range(
++            a.iter().copied().fold(f64::INFINITY, f64::min),
++            a.iter().copied().fold(f64::NEG_INFINITY, f64::max),
++        )
++        .widen(0.)
++    }
++}
++
++#[derive(Debug)]
++pub(crate) struct Plan {
++    nodes: Vec<Op>,
++    xy: [usize; 2],
++    projected_w: Option<usize>,
++    indexed: bool,
++    needed: u128,
++}
++
++/// Failure stage, cause and location. No input bytes, handles or shader code.
++pub(crate) type Reason = [u32; 3];
++
++/// Device-selected vertex layout. Missing or unsupported inputs remain unknown.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct Input {
++    pub slot: u32,
++    pub stride: u32,
++    pub offset: u32,
++    pub lanes: u32,
++}
++
++impl Plan {
++    #[cfg(test)]
++    pub(crate) fn rect(
++        &self,
++        view: [i32; 4],
++        read: &mut dyn FnMut(u32, u32) -> Option<u32>,
++    ) -> Option<[u32; 4]> {
++        self.cover(view, 0, &mut |_| None, read).ok()
++    }
++
++    pub(crate) fn cover(
++        &self,
++        view: [i32; 4],
++        count: u32,
++        index: &mut dyn FnMut(u32) -> Option<u32>,
++        read: &mut dyn FnMut(u32, u32) -> Option<u32>,
++    ) -> Result<[u32; 4], Reason> {
++        let mut limits = [u32::MAX, u32::MAX, 0, 0];
++        let n = if self.indexed {
++            if count == 0 || count > 96 || count % 3 != 0 {
++                return Err([3, 2, count]);
++            }
++            count
++        } else {
++            1
++        };
++        let mut failed = [3, 1, 0];
++        for at in 0..n {
++            let vertex = if self.indexed {
++                index(at).ok_or([4, 1, at])?
++            } else {
++                0
++            };
++            let [x, y, w, h] = self.vertex(view, vertex, read, &mut failed).ok_or(failed)?;
++            limits = [
++                limits[0].min(x),
++                limits[1].min(y),
++                limits[2].max(x + w),
++                limits[3].max(y + h),
++            ];
++        }
++        let [x, y, r, b] = limits;
++        Ok([x, y, r - x, b - y])
++    }
++
++    fn vertex(
++        &self,
++        view: [i32; 4],
++        vertex: u32,
++        read: &mut dyn FnMut(u32, u32) -> Option<u32>,
++        failed: &mut Reason,
++    ) -> Option<[u32; 4]> {
++        *failed = [3, 1, 0];
++        let [x, y, w, h] = view;
++        if x < 0
++            || y < 0
++            || w <= 0
++            || h <= 0
++            || x.checked_add(w)? > 65536
++            || y.checked_add(h)? > 65536
++        {
++            return None;
++        }
++        let mut v = [Range::default(); 128];
++        for (i, op) in self.nodes.iter().enumerate() {
++            if self.needed & (1u128 << i) == 0 {
++                continue;
++            }
++            *failed = [3, 3, i as u32];
++            v[i] = match *op {
++                Op::K(f) => Range(f as f64, f as f64).checked()?,
++                Op::Param(..) | Op::Vertex { .. } => {
++                    let (slot, at, kind) = match *op {
++                        Op::Vertex {
++                            slot,
++                            stride,
++                            offset,
++                        } => {
++                            *failed = [4, 4, slot];
++                            (slot, vertex.checked_mul(stride)?.checked_add(offset)?, 2)
++                        }
++                        Op::Param(slot, at) => (slot, at, 3),
++                        _ => return None,
++                    };
++                    *failed = [4, kind, slot];
++                    let f = f32::from_bits(read(slot, at)?);
++                    *failed = [4, 5, slot];
++                    if !f.is_finite() || f.is_subnormal() {
++                        return None;
++                    }
++                    Range(f as f64, f as f64).checked()?
++                }
++                Op::Either(a, b) => Range(v[a].0.min(v[b].0), v[a].1.max(v[b].1)),
++                Op::Add(a, b) => Range(v[a].0 + v[b].0, v[a].1 + v[b].1)
++                    .widen(v[a].0.abs().max(v[a].1.abs()) + v[b].0.abs().max(v[b].1.abs()))?,
++                Op::Mul(a, b) => v[a].mul(v[b])?,
++                Op::Div(a, b) => {
++                    let d = v[b];
++                    if d.0 <= 1e-6 && d.1 >= -1e-6 {
++                        return None;
++                    }
++                    v[a].mul(Range(1. / d.1, 1. / d.0).widen(0.)?)?
++                }
++                Op::Neg(a) => Range(-v[a].1, -v[a].0),
++            };
++        }
++        *failed = [3, 4, 0];
++        let [mut a, mut b] = self.xy.map(|i| v[i]);
++        if let Some(i) = self.projected_w {
++            let z = v[i];
++            // W is affine on triangles. When every vertex has strictly positive W,
++            // perspective division maps the clipped triangle inside the hull of
++            // its projected vertices. A near-zero or uncertain W disqualifies it.
++            if z.0 < 1e-4 {
++                return None;
++            }
++            let inv = Range(1. / z.1, 1. / z.0).widen(0.)?;
++            a = a.mul(inv)?;
++            b = b.mul(inv)?;
++        }
++        let side = |start: i32, extent: i32, t: f64| {
++            f64::from(start) + 0.5 * f64::from(extent) * (1. + t.clamp(-1., 1.))
++        };
++        // Match the negative-height Vulkan viewport. Allow a pixel at both edges for
++        // clipping, subpixel snapping and viewport rounding. No point or line expansion.
++        let low = |z: f64| (z.floor() as u32).saturating_sub(1);
++        let high = |z: f64| z.ceil() as u32 + 1;
++        let l = low(side(x, w, a.0));
++        let t = low(side(y, h, -b.1));
++        Some([l, t, high(side(x, w, a.1)) - l, high(side(y, h, -b.0)) - t])
++    }
++}
++
++#[derive(Clone, Debug)]
++enum V {
++    Unknown,
++    UInt(u32),
++    F(usize),
++    List(Vec<V>),
++    Base(u32),
++    Lo(u32, u32),
++    Hi(u32),
++    Carry(u32, u32),
++    Upper(u32, u32),
++    Address(u32, u32),
++    Pointer(u32, u32, u32),
++    Word(u32, u32),
++    Push(u32),
++    Tail,
++    Bool(bool),
++}
++impl V {
++    fn get(&self, i: u32) -> Option<Self> {
++        match self {
++            V::List(v) => v.get(i as usize).cloned(),
++            _ => None,
++        }
++    }
++    fn int(&self) -> Option<u32> {
++        if let V::UInt(i) = self {
++            Some(*i)
++        } else {
++            None
++        }
++    }
++    fn scalar(&self) -> Option<usize> {
++        if let V::F(i) = self { Some(*i) } else { None }
++    }
++}
++
++#[derive(Default)]
++struct Graph(Vec<Op>);
++impl Graph {
++    fn add(&mut self, op: Op) -> Option<V> {
++        if self.0.len() >= 128 {
++            return None;
++        }
++        self.0.push(op);
++        Some(V::F(self.0.len() - 1))
++    }
++    fn bin(&mut self, a: &V, b: &V, op: fn(usize, usize) -> Op) -> Option<V> {
++        if let (V::List(x), V::List(y)) = (a, b) {
++            if x.len() != y.len() {
++                return None;
++            }
++            return Some(V::List(
++                x.iter()
++                    .zip(y)
++                    .map(|(a, b)| self.bin(a, b, op))
++                    .collect::<Option<_>>()?,
++            ));
++        }
++        self.add(op(a.scalar()?, b.scalar()?))
++    }
++    fn neg(&mut self, a: &V) -> Option<V> {
++        if let V::List(v) = a {
++            return Some(V::List(
++                v.iter().map(|a| self.neg(a)).collect::<Option<_>>()?,
++            ));
++        }
++        self.add(Op::Neg(a.scalar()?))
++    }
++}
++
++#[derive(Clone, Default)]
++enum Ty {
++    #[default]
++    Other,
++    U32,
++    U64,
++    F32,
++    F16,
++    Vec(u32, u32),
++    Struct(Vec<u32>),
++    Ptr(u32, u32),
++}
++
++fn lanes(t: &Ty) -> Option<usize> {
++    match t {
++        Ty::Vec(_, n) => Some(*n as usize),
++        Ty::Struct(v) => Some(v.len()),
++        _ => None,
++    }
++}
++
++/// Consume the translator's validated module. Each address must resolve to a
++/// declared push slot plus a constant non-negative byte offset. No host pointer
++/// is constructed from a shader value.
++#[cfg(test)]
++pub(crate) fn analyze(code: &[u32], slot: impl Fn(u32) -> Option<u32>) -> Option<Plan> {
++    compile(code, slot, None, |_| None).ok()
++}
++
++pub(crate) fn compile(
++    code: &[u32],
++    slot: impl Fn(u32) -> Option<u32>,
++    tail: Option<u32>,
++    input: impl Fn(u32) -> Option<Input>,
++) -> Result<Plan, Reason> {
++    let mut cause = [2, 0, 0];
++    walk(code, slot, tail, input, &mut cause).ok_or(cause)
++}
++
++fn walk(
++    code: &[u32],
++    slot: impl Fn(u32) -> Option<u32>,
++    tail: Option<u32>,
++    input: impl Fn(u32) -> Option<Input>,
++    cause: &mut Reason,
++) -> Option<Plan> {
++    use V::*;
++    if code.len() > 4096 || code.first() != Some(&0x07230203) {
++        return None;
++    }
++    let n = *code.get(3)? as usize;
++    if n == 0 || n > 1024 {
++        return None;
++    }
++    let mut vals = vec![Unknown; n];
++    let mut types = vec![Ty::Other; n];
++    let mut offsets = std::collections::HashMap::new();
++    let mut g = Graph::default();
++    let mut output = None;
++    let mut pos = None;
++    let mut builtins = Vec::new();
++    let mut locations = vec![None; n];
++    let total = code.len();
++    let mut pointers = vec![None; n];
++    let mut locals = vec![None; n];
++    let (mut fun, mut entry, mut glsl, mut returned) = (false, None, None, false);
++    let mut conditional: Option<(u32, u32, u32)> = None;
++    let mut labels = 0;
++    let mut ended = false;
++    let mut code = code.get(5..)?;
++    while !code.is_empty() {
++        let (op, len) = (code[0] & 65535, (code[0] >> 16) as usize);
++        *cause = [2, op, (total - code.len()) as u32];
++        let w = code.get(1..len)?;
++        code = code.get(len..)?;
++        let at = |i: usize| w.get(i).map(|&x| x as usize);
++        let val = |i: usize| vals.get(at(i)?);
++        let ty = |i: usize| types.get(at(i)?);
++        let get = |i: usize| w.get(i).copied();
++        let v = match op {
++            17 | 14 | 3 | 5 | 6 | 19 | 20 | 33 | 71 | 72 | 11 | 15 if !fun => {
++                match op {
++                    11 if w.get(1..) == Some(&[0x4c534c47, 0x6474732e, 0x3035342e, 0]) => {
++                        glsl = get(0)
++                    }
++                    15 => {
++                        if entry.is_some() || get(0)? != 0 {
++                            return None;
++                        }
++                        entry = get(1);
++                    }
++                    71 if get(1)? == 30 => {
++                        *locations.get_mut(at(0)?)? = get(2);
++                    }
++                    71 if get(1)? == 31 && get(2)? != 0 => return None,
++                    71 if get(1)? == 11 => {
++                        builtins.push((get(0)?, get(2)?));
++                        if get(2)? == 0 && pos.replace(get(0)?).is_some() {
++                            return None;
++                        }
++                    }
++                    71 if matches!(get(1)?, 5300 | 0 | 11 | 40) => return None,
++                    72 if get(2)? == 35 => {
++                        offsets.insert((get(0)?, get(1)?), get(3)?);
++                    }
++                    72 if get(2)? == 11 => return None,
++                    _ => {}
++                }
++                continue;
++            }
++            // Floating-point controls for 16-bit varyings cannot change our 32-bit Position.
++            16 if !fun
++                && w.len() == 3
++                && get(0) == entry
++                && matches!(get(1)?, 4459 | 4461 | 4462)
++                && get(2)? == 16 =>
++            {
++                continue;
++            }
++            21 | 22 | 23 | 30 | 32 if !fun => {
++                let t = match op {
++                    21 if get(1)? == 32 => Ty::U32,
++                    21 if get(1)? == 64 => Ty::U64,
++                    22 if get(1)? == 32 => Ty::F32,
++                    22 if get(1)? == 16 => Ty::F16,
++                    23 if (2..=4).contains(&get(2)?) => Ty::Vec(get(1)?, get(2)?),
++                    30 if w.len() <= 17 => Ty::Struct(w[1..].to_vec()),
++                    32 => Ty::Ptr(get(1)?, get(2)?),
++                    _ => return None,
++                };
++                *types.get_mut(at(0)?)? = t;
++                continue;
++            }
++            54 if !fun && entry == get(1) => {
++                fun = true;
++                continue;
++            }
++            248 if fun => {
++                labels += 1;
++                if labels > 1 {
++                    let (yes, end, ref mut phase) = conditional.as_mut()?;
++                    if (*phase == 0 && get(0)? == *yes) || (*phase == 2 && get(0)? == *end) {
++                        *phase += 1;
++                    } else {
++                        return None;
++                    }
++                }
++                continue;
++            }
++            247 if fun && conditional.is_none() => {
++                conditional = Some((0, get(0)?, 0u32));
++                continue;
++            }
++            250 if fun => {
++                let (yes, end, phase) = conditional.as_mut()?;
++                if *phase != 0 || *yes != 0 || *end != get(2)? || get(1)? == 0 {
++                    return None;
++                }
++                *yes = get(1)?;
++                continue;
++            }
++            249 if fun => {
++                let (_, end, phase) = conditional.as_mut()?;
++                if *phase != 1 || *end != get(0)? {
++                    return None;
++                }
++                *phase = 2;
++                continue;
++            }
++            253 if fun && conditional.is_none_or(|(_, _, p)| p == 3) => {
++                returned = true;
++                continue;
++            }
++            56 if returned && code.is_empty() => {
++                ended = true;
++                break;
++            }
++            59 => {
++                let id = at(1)?;
++                let Ty::Ptr(storage, t) = *ty(0)? else {
++                    return None;
++                };
++                *pointers.get_mut(id)? = Some(storage);
++                match storage {
++                    9 => Push(t),
++                    7 if w.len() == 3 => Unknown,
++                    1 | 3 => Unknown,
++                    _ => return None,
++                }
++            }
++            1 => match lanes(ty(0)?) {
++                Some(n) => List(vec![Unknown; n]),
++                None => Unknown,
++            },
++            43 => match ty(0)? {
++                Ty::U32 => UInt(get(2)?),
++                Ty::F32 => g.add(Op::K(f32::from_bits(get(2)?)))?,
++                _ => return None,
++            },
++            46 => match ty(0)? {
++                Ty::Vec(t, n) if matches!(types.get(*t as usize)?, Ty::U32) => {
++                    List(vec![UInt(0); *n as usize])
++                }
++                Ty::U32 => UInt(0),
++                _ => return None,
++            },
++            44 | 80 => {
++                if w.len() > 18 {
++                    return None;
++                }
++                let parts = w
++                    .get(2..)?
++                    .iter()
++                    .map(|i| vals.get(*i as usize).cloned())
++                    .collect::<Option<Vec<_>>>()?;
++                match parts.as_slice() {
++                    [Lo(s, o), Upper(t, p)] if s == t && o == p => Address(*s, *o),
++                    _ if parts.len() == lanes(ty(0)?)? && parts.len() <= 16 => List(parts),
++                    _ => return None,
++                }
++            }
++            65 => {
++                if w.len() != 4 {
++                    return None;
++                }
++                let idx = val(3)?.int()?;
++                let (s, o, t) = match val(2)? {
++                    Push(t) => (None, 0, *t),
++                    Pointer(s, o, t) => (Some(*s), *o, *t),
++                    _ => return None,
++                };
++                let Ty::Struct(fields) = types.get(t as usize)? else {
++                    return None;
++                };
++                let at = o.checked_add(*offsets.get(&(t, idx))?)?;
++                let field = *fields.get(idx as usize)?;
++                if let Some(s) = s {
++                    Pointer(s, at, field)
++                } else if Some(at) == tail && matches!(types.get(field as usize)?, Ty::U32) {
++                    // Only the translator-declared TailWord is known zero.
++                    Tail
++                } else {
++                    if !matches!(types.get(field as usize)?,Ty::Vec(j,2) if matches!(types.get(*j as usize)?,Ty::U32))
++                    {
++                        return None;
++                    }
++                    let Some(s) = slot(at) else {
++                        *cause = [2, 0x10001, at];
++                        return None;
++                    };
++                    Base(s)
++                }
++            }
++            61 => {
++                let id = at(2)?;
++                match val(2)? {
++                    Tail => UInt(0),
++                    Base(s) => List(vec![Lo(*s, 0), Hi(*s)]),
++                    Pointer(s, o, t) if *t == get(0)? => match ty(0)? {
++                        Ty::U32 => Word(*s, *o),
++                        Ty::Vec(t, n) if matches!(types.get(*t as usize)?, Ty::F32) => List(
++                            (0..*n)
++                                .map(|i| g.add(Op::Param(*s, o.checked_add(i * 4)?)))
++                                .collect::<Option<_>>()?,
++                        ),
++                        Ty::Vec(t, n) if matches!(types.get(*t as usize)?, Ty::U32) => List(
++                            (0..*n)
++                                .map(|i| o.checked_add(i * 4).map(|b| Word(*s, b)))
++                                .collect::<Option<_>>()?,
++                        ),
++                        _ => return None,
++                    },
++                    _ if *pointers.get(id)? == Some(7) => locals.get(id)?.clone()?,
++                    _ if *pointers.get(id)? == Some(1) => {
++                        match (locations[id].and_then(&input), ty(0)?) {
++                            (Some(a), Ty::Vec(t, n))
++                                if a.lanes == *n && matches!(types.get(*t as usize)?, Ty::F32) =>
++                            {
++                                List(
++                                    (0..*n)
++                                        .map(|i| {
++                                            g.add(Op::Vertex {
++                                                slot: a.slot,
++                                                stride: a.stride,
++                                                offset: a.offset.checked_add(4 * i)?,
++                                            })
++                                        })
++                                        .collect::<Option<_>>()?,
++                                )
++                            }
++                            (_, Ty::Vec(_, n)) => List(vec![Unknown; *n as usize]),
++                            _ => Unknown,
++                        }
++                    }
++                    _ => return None,
++                }
++            }
++            62 if fun => {
++                let (id, value) = (at(0)?, val(1)?.clone());
++                match *pointers.get(id)? {
++                    Some(7) => {
++                        let out = locals.get_mut(id)?;
++                        *out = Some(if conditional.is_some_and(|(_, _, p)| p == 1) {
++                            g.bin(out.as_ref()?, &value, Op::Either)?
++                        } else {
++                            value
++                        });
++                    }
++                    Some(3) if Some(id as u32) == pos => {
++                        if output.is_some() || conditional.is_some_and(|(_, _, p)| p != 3) {
++                            return None;
++                        }
++                        output = Some(value);
++                    }
++                    Some(3) => {}
++                    _ => return None,
++                }
++                continue;
++            }
++            81 => {
++                if w.len() != 4 {
++                    return None;
++                }
++                val(2)?.get(get(3)?)?
++            }
++            82 => {
++                if w.len() != 5 {
++                    return None;
++                }
++                let List(mut a) = val(3)?.clone() else {
++                    return None;
++                };
++                *a.get_mut(at(4)?)? = val(2)?.clone();
++                List(a)
++            }
++            79 => {
++                let (List(a), List(b)) = (val(2)?, val(3)?) else {
++                    return None;
++                };
++                let z = a.iter().chain(b).collect::<Vec<_>>();
++                List(
++                    w.get(4..)?
++                        .iter()
++                        .map(|i| z.get(*i as usize).map(|v| (*v).clone()))
++                        .collect::<Option<_>>()?,
++                )
++            }
++            77 => {
++                let List(a) = val(2)? else { return None };
++                let mut value = a.first()?.clone();
++                for alt in a.iter().skip(1) {
++                    value = g.bin(&value, alt, Op::Either)?;
++                }
++                value
++            }
++            // Ignore conversion results only if no position lane depends on them.
++            // Any later attempt to use an unknown lane for Position fails.
++            115 => match ty(0)? {
++                Ty::Vec(_, n) => List(vec![Unknown; *n as usize]),
++                _ => Unknown,
++            },
++            124 => match (ty(0)?, val(2)?) {
++                (Ty::Vec(t, n), List(words))
++                    if words.len() == *n as usize && matches!(types.get(*t as usize)?, Ty::F32) =>
++                {
++                    List(
++                        words
++                            .iter()
++                            .map(|v| match *v {
++                                Word(s, o) => g.add(Op::Param(s, o)),
++                                _ => None,
++                            })
++                            .collect::<Option<_>>()?,
++                    )
++                }
++                (Ty::F32, Word(s, o)) => g.add(Op::Param(*s, *o))?,
++                (Ty::U64, Address(s, o)) => Address(*s, *o),
++                _ => return None,
++            },
++            149 => match (val(2)?, val(3)?) {
++                (Lo(s, 0), UInt(k)) if *k >= 0x80000000 => List(vec![Lo(*s, *k), Carry(*s, *k)]),
++                _ => return None,
++            },
++            128 => match (val(2)?, val(3)?) {
++                (Hi(s), Carry(t, k)) if s == t => Upper(*s, *k),
++                _ => return None,
++            },
++            120 => match (ty(0)?, val(2)?) {
++                (Ty::Ptr(5349, t), Address(s, k)) => Pointer(*s, k.checked_sub(1 << 31)?, *t),
++                _ => return None,
++            },
++            127 => g.neg(val(2)?)?,
++            129 => g.bin(val(2)?, val(3)?, Op::Add)?,
++            133 => g.bin(val(2)?, val(3)?, Op::Mul)?,
++            136 => g.bin(val(2)?, val(3)?, Op::Div)?,
++            12 if get(2) == glsl && get(3)? == 50 => {
++                let a = g.bin(val(4)?, val(5)?, Op::Mul)?;
++                g.bin(&a, val(6)?, Op::Add)?
++            }
++            171 => match (val(2)?, val(3)?) {
++                (UInt(a), UInt(b)) => Bool(a != b),
++                _ => Unknown,
++            },
++            169 => match val(2)? {
++                Bool(b) => val(if *b { 3 } else { 4 })?.clone(),
++                _ => g.bin(val(3)?, val(4)?, Op::Either)?,
++            },
++            166 | 170 | 172 | 186 | 199 => Unknown,
++            _ => return None,
++        };
++        // Bound the depth and size of composite intermediates before cloning them.
++        if let List(items) = &v {
++            if items.len() > 16
++                || items.iter().any(
++                    |v| matches!(v,List(a) if a.len()>4 || a.iter().any(|v|matches!(v,List(_)))),
++                )
++            {
++                return None;
++            }
++        }
++        *vals.get_mut(at(1)?)? = v;
++    }
++    *cause = [2, 0x10002, 0];
++    if !ended
++        || !returned
++        || pos.is_none()
++        || builtins.iter().any(|(_, k)| matches!(k, 9 | 10 | 4432))
++    {
++        return None;
++    }
++    let List(v) = output? else { return None };
++    if v.len() != 4 {
++        return None;
++    }
++    let wi = v[3].scalar()?;
++    let projected_w = match g.0[wi] {
++        Op::K(1.0) => None,
++        Op::K(_) => return None,
++        _ => Some(wi),
++    };
++    let xy = [v[0].scalar()?, v[1].scalar()?];
++    let mut needed = (1u128 << xy[0]) | (1u128 << xy[1]) | (1u128 << wi);
++    let mut indexed = false;
++    for (i, op) in g.0.iter().enumerate().rev() {
++        if needed & (1u128 << i) == 0 {
++            continue;
++        }
++        match *op {
++            Op::Either(a, b) | Op::Mul(a, b) | Op::Add(a, b) | Op::Div(a, b) => {
++                needed |= (1u128 << a) | (1u128 << b)
++            }
++            Op::Neg(a) => needed |= 1u128 << a,
++            Op::Vertex { .. } => indexed = true,
++            _ => {}
++        }
++    }
++    Some(Plan {
++        nodes: g.0,
++        projected_w,
++        indexed,
++        xy,
++        needed,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // Build the intervals of both sides of a quad from a scale, shear and translation,
++    // independent of index order or inclusion of the optional expansion.
++    fn transform() -> Plan {
++        use Op::*;
++        let nodes = vec![
++            K(0.),
++            K(1.),
++            Either(0, 1),
++            Param(0, 0),
++            Param(0, 4),
++            Param(0, 8),
++            Param(0, 12),
++            Param(0, 16),
++            Param(0, 20),
++            Mul(2, 3),
++            Mul(2, 5),
++            Add(9, 10),
++            Add(11, 7),
++            Mul(2, 4),
++            Mul(2, 6),
++            Add(13, 14),
++            Add(15, 8),
++        ];
++        Plan {
++            projected_w: None,
++            indexed: false,
++            nodes,
++            xy: [12, 16],
++            needed: (1 << 17) - 1,
++        }
++    }
++
++    #[test]
++    fn moving_rotated_and_reflected_corners_are_inside() {
++        let p = transform();
++        for k in 0..128 {
++            let angle = (k as f32) * 0.13;
++            let (s, c) = angle.sin_cos();
++            let matrix = [0.15 * c, 0.15 * s, 0.22 * s, -0.22 * c, 0.62 * s, 0.51 * c];
++            let [x, y, w, h] = p
++                .rect([14, 17, 3408, 2272], &mut |_, o| {
++                    Some(matrix[(o / 4) as usize].to_bits())
++                })
++                .unwrap();
++            for (u, v) in [(1., 0.), (0., 0.), (1., 1.), (0., 1.), (0.25, 0.62)] {
++                let x0 = matrix[0].mul_add(u, matrix[2].mul_add(v, matrix[4]));
++                let y0 = matrix[1].mul_add(u, matrix[3].mul_add(v, matrix[5]));
++                let sx = 14. + 1704. * (1. + x0);
++                let sy = 17. + 1136. * (1. - y0);
++                assert!((x as f32) <= sx && sx <= (x + w) as f32);
++                assert!((y as f32) <= sy && sy <= (y + h) as f32);
++            }
++        }
++    }
++
++    #[test]
++    fn missing_unstable_nonfinite_or_singular_inputs_bail_out() {
++        let p = transform();
++        let v = [0, 0, 3408, 2272];
++        assert!(p.rect(v, &mut |_, _| None).is_none());
++        for bad in [f32::NAN, f32::INFINITY, 1e30, f32::from_bits(1)] {
++            assert!(p.rect(v, &mut |_, _| Some(bad.to_bits())).is_none());
++        }
++        let p = Plan {
++            projected_w: None,
++            indexed: false,
++            nodes: vec![Op::K(1.), Op::K(0.), Op::Div(0, 1)],
++            xy: [2, 1],
++            needed: 7,
++        };
++        assert!(p.rect(v, &mut |_, _| None).is_none());
++        assert!(p.rect([0, 0, 0, 2272], &mut |_, _| None).is_none());
++    }
++
++    #[test]
++    fn pure_position_path_only() {
++        // The input is a synthetic single-entry vertex module with a literal Position.
++        let mut words = vec![0x07230203, 0x10000, 0, 16, 0];
++        for (code, args) in [
++            (17, vec![1]),
++            (14, vec![0, 1]),
++            (15, vec![0, 9, 0x6e69616d, 0, 5]),
++            (71, vec![5, 11, 0]),
++            (19, vec![1]),
++            (22, vec![2, 32]),
++            (23, vec![3, 2, 4]),
++            (32, vec![4, 3, 3]),
++            (59, vec![4, 5, 3]),
++            (43, vec![2, 6, 0]),
++            (43, vec![2, 7, 1f32.to_bits()]),
++            (44, vec![3, 8, 6, 6, 6, 7]),
++            (33, vec![11, 1]),
++            (54, vec![1, 9, 0, 11]),
++            (248, vec![10]),
++            (62, vec![5, 8]),
++            (253, vec![]),
++            (56, vec![]),
++        ] {
++            words.push((((args.len() + 1) as u32) << 16) | code);
++            words.extend(args);
++        }
++        let p = analyze(&words, |_| None).unwrap();
++        assert_eq!(
++            p.rect([0, 0, 3408, 2272], &mut |_, _| None),
++            Some([1703, 1135, 2, 2])
++        );
++        for i in 0..words.len() {
++            assert!(analyze(&words[..i], |_| None).is_none());
++        }
++        let mut different_w = words.clone();
++        let i = different_w
++            .iter()
++            .position(|&a| a == 1f32.to_bits())
++            .unwrap();
++        different_w[i] = 2f32.to_bits();
++        assert!(analyze(&different_w, |_| None).is_none());
++        words.insert(words.len() - 2, (1 << 16) | 246);
++        assert!(analyze(&words, |_| None).is_none());
++    }
++
++    // Small owned vertex module: vector input passed to Position. An unrelated color
++    // conversion must not be used as evidence for the position expression.
++    fn vertex_code(use_half: bool) -> Vec<u32> {
++        let mut words = vec![0x07230203, 0x10000, 0, 32, 0];
++        for (op, args) in [
++            (17, vec![1]),
++            (17, vec![9]),
++            (14, vec![0, 1]),
++            (15, vec![0, 9, 0x6e69616d, 0, 5, 7]),
++            (16, vec![9, 4462, 16]),
++            (71, vec![5, 11, 0]),
++            (71, vec![7, 30, 0]),
++            (19, vec![1]),
++            (22, vec![2, 32]),
++            (23, vec![3, 2, 4]),
++            (32, vec![4, 3, 3]),
++            (59, vec![4, 5, 3]),
++            (32, vec![6, 1, 3]),
++            (59, vec![6, 7, 1]),
++            (22, vec![12, 16]),
++            (23, vec![13, 12, 4]),
++            (33, vec![11, 1]),
++            (54, vec![1, 9, 0, 11]),
++            (248, vec![10]),
++            (61, vec![3, 8, 7]),
++            (115, vec![13, 14, 8]),
++            (115, vec![3, 15, 14]),
++            (62, vec![5, if use_half { 15 } else { 8 }]),
++            (253, vec![]),
++            (56, vec![]),
++        ] {
++            words.push((((args.len() + 1) as u32) << 16) | op);
++            words.extend(args);
++        }
++        words
++    }
++
++    #[test]
++    fn indexed_bounds_use_the_selected_elements_and_reject_missing_inputs() {
++        let input = |loc| {
++            (loc == 0).then_some(Input {
++                slot: 1,
++                stride: 48,
++                offset: 4,
++                lanes: 4,
++            })
++        };
++        let plan = compile(&vertex_code(false), |_| None, None, input).unwrap();
++        let vp = [0, 0, 1000, 1000];
++        let p = [
++            [-0.25f32, 0.25, 0., 1.],
++            [0.25, 0.25, 0., 1.],
++            [-0.25, -0.25, 0., 1.],
++            [0.25, -0.25, 0., 1.],
++            [1., 1., 0., 1.],
++        ];
++        let mut read = |s, at: u32| {
++            if s != 1 {
++                return None;
++            }
++            let o = at.checked_sub(4)?;
++            Some(
++                p.get((o / 48) as usize)?
++                    .get(((o % 48) / 4) as usize)?
++                    .to_bits(),
++            )
++        };
++        let r = plan
++            .cover(
++                vp,
++                6,
++                &mut |i| Some([0, 1, 2, 2, 1, 3][i as usize]),
++                &mut read,
++            )
++            .unwrap();
++        assert!(
++            r[0] <= 375
++                && r[1] <= 375
++                && r[0] + r[2] >= 625
++                && r[1] + r[3] >= 625
++                && r[2] < 260
++                && r[3] < 260
++        );
++        let big = plan
++            .cover(vp, 3, &mut |i| Some([0, 2, 4][i as usize]), &mut read)
++            .unwrap();
++        assert!(big[0] + big[2] >= 1000 && big[1] == 0);
++        assert_eq!(plan.cover(vp, 6, &mut |_| None, &mut read), Err([4, 1, 0]));
++        assert_eq!(
++            plan.cover(vp, 6, &mut |_| Some(0), &mut |_, _| None),
++            Err([4, 2, 1])
++        );
++        assert_eq!(
++            plan.cover(vp, 6, &mut |_| Some(u32::MAX), &mut read),
++            Err([4, 4, 1])
++        );
++        assert_eq!(
++            plan.cover(vp, 5, &mut |_| Some(0), &mut read),
++            Err([3, 2, 5])
++        );
++        assert_eq!(
++            plan.cover(vp, 6, &mut |_| Some(0), &mut |_, _| Some(0)),
++            Err([3, 4, 0])
++        );
++        assert_eq!(
++            plan.cover([0, 0, 0, 0], 6, &mut |_| Some(0), &mut read),
++            Err([3, 1, 0])
++        );
++        assert!(compile(&vertex_code(true), |_| None, None, input).is_err());
++        assert!(compile(&vertex_code(false), |_| None, None, |_| None).is_err());
++    }
++
++    #[test]
++    fn unsupported_instruction_reports_opcode_and_offset() {
++        let mut code = vertex_code(false);
++        let at = code.len() - 2;
++        code.insert(at, (1 << 16) | 246);
++        assert_eq!(
++            compile(&code, |_| None, None, |_| None).unwrap_err(),
++            [2, 246, at as u32]
++        );
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 771773053c13e0289b51ec0595df269750b37faa..510acfc4595f7058c5a22a30f716c2ea491c97bf 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -76,6 +76,7 @@ mod over;
+ mod own;
+ mod own_buffer;
+ mod pass;
++mod geometry;
+ mod pass_trace;
+ mod past;
+ mod pipeline;
+@@ -235,8 +236,8 @@ pub use surface::{
+     PlaneLayout, PlaneSpec, Surface, SurfaceCopy, SurfaceExport, SurfaceForm, SurfaceSpec,
+ };
+ pub use texture::{
+-    HeapRange, PlannedBuffer, PlannedMemory, Region, RestoreFence, SizeAndAlign, StorageMode,
+-    Texture, TextureContentsInfo, TextureDescriptor,
++    HeapRange, PlannedBuffer, PlannedMemory, Region, RestoreFence,
++    SizeAndAlign, StorageMode, Texture, TextureContentsInfo, TextureDescriptor,
+ };
+ pub use times::{host_time, HOST_DOMAIN};
+ pub use unsubmitted::UnsubmittedCause;
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 2cb5e404cc49578f55dc3be7e1591e391abdfe45..07ec8a1da65fc78bd13d805e00e1aac4718e7555 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -555,6 +555,8 @@ impl Addresses {
+ pub(crate) struct Draws {
+     /// The constant data of each function whose module holds none of it, by its function's table.
+     pub(crate) constant_data: Vec<(usize, Constants)>,
++    pub(crate) geometry: Result<Box<crate::geometry::Plan>, crate::geometry::Reason>,
++    pub(crate) geometry_writes_only_attachments: bool,
+     /// Each buffer slot a function uses: its function's table ([`VERTEX`], [`FRAGMENT`],
+     /// [`OBJECT`] or [`MESH`]), its index and its access.
+     pub(crate) buffers: Vec<(usize, u32, Access)>,
+@@ -874,6 +876,8 @@ impl Draws {
+             asks_textures: _,
+             lasts: _,
+             plain: _,
++            geometry: _,
++            geometry_writes_only_attachments: _,
+             slots_alone: _,
+         } = self;
+         stored.is_empty()
+@@ -2894,8 +2898,90 @@ fn draws(
+         false if writes => Some(Early::VertexWrite),
+         false => addresses_early.then_some(Early::VertexAddress),
+     };
++    let vertex_writes = translated.writes_unbound_resources
++        || (buffers.iter().chain(&textures))
++            .any(|&(table, _, access)| table != FRAGMENT && access.writes());
++    // Record pipeline exclusions separately from unsupported operations and
++    // per-draw input checks. Only reflected static, per-vertex f32 attributes
++    // can supply position. Unknown attributes cannot reach a proven result.
++    let gates = u32::from(mesh)
++        | (u32::from(!pushed) << 1)
++        | (u32::from(vertex_writes) << 2)
++        | (u32::from(translated.writes_memory) << 3)
++        | (u32::from(pipeline.graphics.tessellation.is_some()) << 4)
++        | (u32::from(!pipeline.vertex_input.pulled.is_empty()) << 5);
++    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
++        std::env::var("IDROID_MODE8_GEOMETRY").as_deref() == Ok("1")
++    });
++    let geometry = if !*ENABLED {
++        Err([1, 0, 0])
++    } else if gates != 0 {
++        Err([1, gates, 0])
++    } else if let Some(vertex) = pipeline
++        .stages
++        .iter()
++        .find(|s| s.stage == metal2vulkan::vk::ShaderStage::VERTEX)
++    {
++        let slot = |at| {
++            fields.iter().find_map(|&(p, t, v)| match (p, t, v) {
++                (DrawPlace::Push(n), VERTEX, FieldValue::BufferAddress { slot, .. }) if n == at => {
++                    Some(slot)
++                }
++                _ => None,
++            })
++        };
++        let tail = translated
++            .push
++            .iter()
++            .find(|p| p.stage == Stage::Vertex)
++            .and_then(|p| p.tail_word);
++        let input = |location| {
++            let attr = pipeline
++                .vertex_input
++                .attributes
++                .iter()
++                .find(|a| a.location == location)?;
++            let b = pipeline
++                .vertex_input
++                .bindings
++                .iter()
++                .find(|b| b.binding == attr.binding)?;
++            let VertexStride::Static(stride) = b.stride else {
++                return None;
++            };
++            if b.input_rate.as_raw() != vk::VertexInputRate::VERTEX.as_raw()
++                || b.divisor != 1
++                || stride == 0
++                || stride % 4 != 0
++                || attr.offset % 4 != 0
++            {
++                return None;
++            }
++            let lanes = match vk::Format::from_raw(attr.format.as_raw()) {
++                vk::Format::R32_SFLOAT => 1,
++                vk::Format::R32G32_SFLOAT => 2,
++                vk::Format::R32G32B32_SFLOAT => 3,
++                vk::Format::R32G32B32A32_SFLOAT => 4,
++                _ => return None,
++            };
++            if attr.offset.checked_add(lanes * 4)? > stride {
++                return None;
++            }
++            Some(crate::geometry::Input {
++                slot: b.buffer_index,
++                stride,
++                offset: attr.offset,
++                lanes,
++            })
++        };
++        crate::geometry::compile(&vertex.spirv, slot, tail, input).map(Box::new)
++    } else {
++        Err([1, 64, 0])
++    };
+     let mut draws = Draws {
+         constant_data,
++        geometry,
++        geometry_writes_only_attachments: gates & 31 == 0,
+         buffers,
+         textures,
+         queried,
+@@ -6396,6 +6482,43 @@ impl RenderPipelineState {
+         before_the_fragments(masks)
+     }
+ 
++    /// True only for a direct render pipeline whose writes stay in its attachments.
++    /// Used to rule out pending writes to host geometry, never to skip a draw.
++    #[doc(hidden)]
++    pub fn only_attachment_writes(&self) -> bool {
++        let d = &self.inner.compiled.draws;
++        d.geometry_writes_only_attachments
++            && !d.writes_memory
++            && !d.writes_unbound
++            && !d.reads_unbound
++            && d.stored.is_empty()
++            && d.texel_buffers.is_empty()
++            && !d.textures.iter().any(|(_, _, a)| a.writes())
++            && !d.buffers.iter().any(|(_, _, a)| a.writes())
++            && self.writable_buffer_masks() == (0, 0)
++    }
++
++    /// Supply immutable indices and vertex or parameter words only. The result
++    /// distinguishes pipeline, translation, evaluation and data failures.
++    #[doc(hidden)]
++    pub fn indexed_position_bounds(
++        &self,
++        viewport: [i32; 4],
++        count: u32,
++        index: &mut dyn FnMut(u32) -> Option<u32>,
++        words: &mut dyn FnMut(u32, u32) -> Option<u32>,
++    ) -> Result<[u32; 4], [u32; 3]> {
++        let compiled = &self.inner.compiled;
++        if compiled.draws.selects_viewport {
++            return Err([1, 128, 0]);
++        }
++        if compiled.discards() {
++            return Err([1, 256, 0]);
++        }
++        let plan = compiled.draws.geometry.as_ref().map_err(|reason| *reason)?;
++        plan.cover(viewport, count, index, words)
++    }
++
+     /// No Metal counterpart: whether draws with this pipeline statically read a colour attachment
+     /// in place (framebuffer fetch or own-pixel colour input), independent of dynamically bound
+     /// fragment textures.
+diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+index 9c241105526d0d625bc89d71102e720ba9db3197..7878f35d36cb2100d3602eb65e6c7b3fb6207834 100644
+--- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
++++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+@@ -153,6 +153,8 @@ fn the_counts_of_an_execution_lie_in_blocks_the_device_can_dispatch() {
+ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+     Draws {
+         constant_data: Vec::new(),
++        geometry: Err([1, 64, 0]),
++        geometry_writes_only_attachments: false,
+         buffers: Vec::new(),
+         textures: Vec::new(),
+         queried: Vec::new(),
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 2a5baef6d5102a1ecbec9fbcceb41016f04a2a36..dfa04c1cefab0a836bbfe457bc82d7978c114a68 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -16507,3 +16507,24 @@ mod explicit_in_block_tests {
+         );
+     }
+ }
++
++impl Texture {
++    /// A private cached surface view without a buffer or heap placement.
++    #[doc(hidden)]
++    pub fn isolated_geometry_image(&self) -> bool {
++        let desc = self.descriptor();
++        self.surface_view()
++            && desc.storage_mode == crate::StorageMode::Private
++            && desc.pixel_format == crate::PixelFormat::BGRA8Unorm
++            && desc.texture_type == crate::TextureType::Type2D
++            && desc.mipmap_level_count == 1
++            && desc.array_length == 1
++            && self.base() == [0, 0]
++            && self.object().image_of().is_some_and(|image| image._under.is_none())
++            && self.object().placement().is_none()
++            && self.over_buffer().is_none()
++            && self.shared_block().is_none()
++            && self.managed_over().is_none()
++            && self.copied_over().is_none()
++    }
++}

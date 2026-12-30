@@ -72,3 +72,7 @@ rt_platform-expose-probed-linear-render-target-plane.patch
 decode-pass-verified-two-plane-exclusive-spans-only-.patch
 Declare-escaped-non-coherent-Shared-pool-blocks-to-r.patch
 Order-reads-of-private-IOSurface-copies-after-write-.patch
+Avoid-handing-off-a-lane-when-pacing-is-already-read.patch
+Keep-bounded-draws-when-no-draw-uses-a-scissor-array.patch
+Cover-arm64-guest-replies-in-the-Metal-family-wire-t.patch
+Keep-ordered-surface-refills-within-proven-geometry-.patch
