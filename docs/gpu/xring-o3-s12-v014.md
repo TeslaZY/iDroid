@@ -35,6 +35,6 @@ A 为 v0.14.0 日用基线，B 为仅更换调度库的首阶段候选。两版�
 
 两轮实时 GPU 温度读数为 44.38～48.88 °C，热状态均为 0。GPU 宿主日志没有设备丢失记录，采样前后截图未见黑块。短测的离散截图无法排除瞬时黑闪。Safari 在这一轮均值增加约 3%，P95 基本相同。科学型计算器少了 39 个呈现帧，P95 仍约 50 ms。刷新档位、缓存热度和固定先 A 后 B 的顺序限制了因果判断，这组数据不足以支持将快速判定设为日用默认优化。
 
-MacBook 上原生拖动科学型计算器流畅，是后续诊断的对照场景。旧客体栈曾在 `prepare_destination_ → set_surface → finish → waitUntilCompleted` 处确认等待第二笔提交。这里缩短的是 reims-vgpu 的线程交接，首次提交前 CPU 准备、Metal 渲染段拆分和纹理依赖仍可能决定关键路径。原生 Mac 是否也走相同的等待，以及它是否提交同样多的渲染段，本轮未测。
+MacBook 上原生拖动科学型计算器流畅，是后续诊断的对照场景。旧客体栈曾在 `prepare_destination_ → set_surface → finish → waitUntilCompleted` 处确认等待第二笔提交。这里缩短的是 reims-vgpu 的线程交接，首次提交前 CPU 准备、Metal 渲染段拆分和纹理依赖仍可能决定关键路径。本机 macOS 27.3 上实查 M4 Max，`supportsFamily(.apple3)` 为 true。v0.14.0 的 `cap_apple_families` 在缺少 Apple7 所需能力时对 Apple 家族返回 false，当前 Tile Pipeline 和 Imageblock 仍在兼容层待实现列表里。已有调用关系研究把 Apple3 答复列为周期性完成分支的条件之一。这个能力差异可用于解释为什么两边可能选择不同的合成路径。原生拖窗的实际回调和渲染段数量本轮未采集。
 
 测试包与采样摘要保存在本机 `work/next/s12-v014/`。A/B 均在临时副本上运行，已用 SHA-256 和目录 inode 核对恢复到开测的 KeyADB2 APK 和原 macOS 客体。
