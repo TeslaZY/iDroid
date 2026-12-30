@@ -1,0 +1,1761 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Thu, 31 Dec 2026 03:23:20 +0800
+Subject: [PATCH] Keep ordered surface refills within proven geometry bounds
+
+Validate shared-copy input spans and write history without waiting. Keep a conservative fallback and the existing draw and writeback synchronization.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/reims-vgpu-graphics/src/region.rs      |  94 +++-
+ .../src/core/platform/resource.rs             |  30 ++
+ crates/reims-vgpu-vulkan/src/rt_platform.rs   |   2 +
+ .../src/rt_platform/buffer.rs                 |  22 +
+ .../src/rt_platform/copied.rs                 | 118 ++++-
+ .../src/rt_platform/library.rs                |   8 +
+ .../src/rt_platform/render_pipeline.rs        |  13 +
+ .../src/rt_platform/texture.rs                |   4 +
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  |  50 +-
+ .../src/graphics/decode/cmdbuf/mode8.rs       | 486 ++++++++++++++++++
+ .../graphics/decode/cmdbuf/mode8_vulkan.rs    | 448 ++++++++++++++++
+ crates/reims-vgpu/src/graphics/decode/lane.rs |  11 +
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |  13 +-
+ .../reims-vgpu/src/graphics/decode/tables.rs  |  13 +
+ 14 files changed, 1289 insertions(+), 23 deletions(-)
+ create mode 100644 crates/reims-vgpu/src/graphics/decode/cmdbuf/mode8.rs
+ create mode 100644 crates/reims-vgpu/src/graphics/decode/cmdbuf/mode8_vulkan.rs
+
+diff --git a/crates/reims-vgpu-graphics/src/region.rs b/crates/reims-vgpu-graphics/src/region.rs
+index a6dc44ef98f7b7e63733e3216b88d44511ebfd83..cf0e1955d11d67cd6527bb9a5e4cc29c7046236d 100644
+--- a/crates/reims-vgpu-graphics/src/region.rs
++++ b/crates/reims-vgpu-graphics/src/region.rs
+@@ -70,6 +70,8 @@ pub struct Region {
+     tail_committed: Mutex<bool>,
+     /// The blocks the processes hold, by offset.
+     blocks: Mutex<BTreeMap<u64, Held>>,
++    /// Changes under the block lock. Saturation permanently disables speculative reads.
++    revision: AtomicU64,
+     /// What holds the memory where the platform gave it ([`Region::over`]), which frees it as it
+     /// drops; `None` for the region's own mapping ([`Region::new`]), which its drop unmaps.
+     memory: Option<Box<dyn Send + Sync>>,
+@@ -91,6 +93,7 @@ pub struct RegionBlockSnapshot {
+ /// A block's size and who holds it.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ struct Held {
++    allocation: u64,
+     size: u64,
+     /// Its holders' contexts: one for a granted block, any number for a shared one.
+     holders: Vec<u32>,
+@@ -153,6 +156,7 @@ impl Region {
+             tail_open: AtomicBool::new(false),
+             tail_committed: Mutex::new(committed),
+             blocks: Mutex::new(BTreeMap::new()),
++            revision: AtomicU64::new(0),
+             memory,
+         }
+     }
+@@ -244,14 +248,42 @@ impl Region {
+         (self.len + self.tail) as u64
+     }
+ 
++    // Called only while holding blocks. Invalidate earlier proofs before making a change.
++    fn changed(&self) -> u64 {
++        let value = self.revision.load(Ordering::Relaxed).saturating_add(1);
++        self.revision.store(value, Ordering::Release);
++        value
++    }
++
++    /// A change anywhere in the grant ledger invalidates a pending input proof.
++    /// This is not a substitute for checking the individual grant.
++    pub fn grant_revision(&self) -> Option<u64> {
++        let value = self.revision.load(Ordering::Acquire);
++        (value != u64::MAX).then_some(value)
++    }
++
++    /// The birth of the live grant containing this range, never a shared grant
++    /// for private bytes. A busy ledger cannot establish an identity.
++    pub fn grant_id(&self, context: u32, offset: u64, len: u64, shared: bool) -> Option<u64> {
++        let blocks = self.blocks.try_lock()?;
++        let (&at, held) = blocks.range(..=offset).next_back()?;
++        let end = offset.checked_add(len)?;
++        (len != 0 && held.shared == shared && held.holders.contains(&context)
++            && end <= at.checked_add(held.size)? && end <= self.len as u64
++            && (!shared || (offset == at && len == held.size))
++            && held.allocation != u64::MAX).then_some(held.allocation)
++    }
++
+     /// Context `context` holds the `size` bytes at `offset` (`BLOCK_GRANT`), in place of what
+     /// was held there.
+     pub fn grant(&self, context: u32, offset: u64, size: u64) {
+         let mut blocks = self.blocks.lock();
++        let allocation = self.changed();
+         Self::clear(&mut blocks, offset, size);
+         blocks.insert(
+             offset,
+             Held {
++                allocation,
+                 size,
+                 holders: vec![context],
+                 shared: false,
+@@ -269,14 +301,17 @@ impl Region {
+             && held.size == size
+         {
+             if !held.holders.contains(&context) {
++                held.allocation = self.changed();
+                 held.holders.push(context);
+             }
+             return;
+         }
++        let allocation = self.changed();
+         Self::clear(&mut blocks, offset, size);
+         blocks.insert(
+             offset,
+             Held {
++                allocation,
+                 size,
+                 holders: vec![context],
+                 shared: true,
+@@ -296,6 +331,7 @@ impl Region {
+         if !held.shared || held.size != size || !held.holders.contains(&context) {
+             return false;
+         }
++        held.allocation = self.changed();
+         held.holders.retain(|&c| c != context);
+         if held.holders.is_empty() {
+             blocks.remove(&offset);
+@@ -312,9 +348,9 @@ impl Region {
+     /// The block at `offset` is no longer anyone's to name (`BLOCK_RELEASE`): its holder's, or
+     /// every holder's of a shared one. The contexts that held it, none where no block lies there.
+     pub fn revoke(&self, offset: u64) -> Vec<u32> {
+-        self.blocks
+-            .lock()
+-            .remove(&offset)
++        let mut blocks = self.blocks.lock();
++        self.changed();
++        blocks.remove(&offset)
+             .map(|held| held.holders)
+             .unwrap_or_default()
+     }
+@@ -325,10 +361,13 @@ impl Region {
+     /// been carried out yet, as it runs on that context's lane.
+     pub fn revoke_context(&self, context: u32) -> Vec<(u64, u64)> {
+         let mut shared = Vec::new();
+-        self.blocks.lock().retain(|&at, held| {
++        let mut blocks = self.blocks.lock();
++        let change = self.changed();
++        blocks.retain(|&at, held| {
+             let before = held.holders.len();
+             held.holders.retain(|&c| c != context);
+             if held.shared && held.holders.len() != before {
++                held.allocation = change;
+                 shared.push((at, held.size));
+             }
+             !held.holders.is_empty()
+@@ -353,11 +392,13 @@ impl Region {
+     /// Replaces the BAR2 block ledger from a checkpoint.
+     pub fn import_blocks(&self, snap: &[RegionBlockSnapshot]) {
+         let mut blocks = self.blocks.lock();
++        self.changed();
+         blocks.clear();
+         for b in snap {
+             blocks.insert(
+                 b.offset,
+                 Held {
++                    allocation: self.changed(),
+                     size: b.size,
+                     holders: b.holders.clone(),
+                     shared: b.shared,
+@@ -368,7 +409,9 @@ impl Region {
+ 
+     /// No block is anyone's any more (the device's reset): the kext grants them again.
+     pub fn revoke_all(&self) {
+-        self.blocks.lock().clear();
++        let mut blocks = self.blocks.lock();
++        self.changed();
++        blocks.clear();
+     }
+ 
+     /// Whether the `len` bytes at `offset` lie in one block context `context` holds.
+@@ -886,3 +929,44 @@ mod tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod geometry_grants {
++    use super::*;
++
++    #[test]
++    fn a_reused_offset_does_not_inherit_a_grant() {
++        let r = Region::new(65536).unwrap();
++        r.grant(3, 4096, 8192);
++        let old = r.grant_id(3, 4096, 4096, false).unwrap();
++        assert_eq!(r.grant_id(3, 8192, 4096, false), Some(old));
++        assert_eq!(r.grant_id(4, 4096, 4096, false), None);
++        assert_eq!(r.grant_id(3, 4096, 4096, true), None);
++        assert_eq!(r.grant_id(3, 4096, u64::MAX, false), None);
++        let held = r.blocks.lock();
++        assert_eq!(r.grant_id(3, 4096, 4096, false), None);
++        drop(held);
++        let saved = r.export_blocks();
++        r.revoke(4096);
++        r.grant(3, 4096, 8192);
++        let new = r.grant_id(3, 4096, 4096, false).unwrap();
++        assert_ne!(new, old);
++        r.import_blocks(&saved);
++        assert_ne!(r.grant_id(3, 4096, 4096, false).unwrap(), new);
++        r.share(3, 4096, 8192);
++        assert_eq!(r.grant_id(3, 4096, 4096, false), None);
++        assert_eq!(r.grant_id(3, 4096, 4096, true), None);
++        assert!(r.grant_id(3, 4096, 8192, true).is_some());
++        r.share(4, 4096, 8192);
++        let shared = r.grant_id(3, 4096, 8192, true).unwrap();
++        assert!(r.unshare(3, 4096, 8192));
++        r.share(3, 4096, 8192);
++        assert_ne!(r.grant_id(3, 4096, 8192, true), Some(shared));
++        r.revoke_context(3);
++        assert!(r.grant_id(3, 4096, 8192, true).is_none());
++        r.revision.store(u64::MAX - 1, Ordering::Relaxed);
++        r.grant(3, 4096, 8192);
++        assert_eq!(r.grant_revision(), None);
++        assert_eq!(r.grant_id(3, 4096, 4096, false), None);
++    }
++}
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index 1515ab9c34d2cb40df70015570860bd97e2a2eed..c8fd807335a64b88a93249e8b56dd61d0d8cbc4a 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -65,6 +65,19 @@ pub trait GpuResource<P: Platform>: Handle {
+ 
+ /// `MTLBuffer` (with `MTLBufferSPI`).
+ pub trait Buffer<P: Platform>: GpuResource<P> {
++    /// Read a published geometry input backed by the exact host bytes of
++    /// this buffer, only when it has no pending or prior device writer.
++    /// The decoder validates the grant and submission order.
++    fn geometry_word(
++        &self,
++        _command: &P::CommandBuffer,
++        _host: usize,
++        _offset: u64,
++        _width: u64,
++    ) -> Option<u32> {
++        None
++    }
++
+     /// sel: contents
+     /// The buffer's CPU address; core reads and writes through it (never NULL-checked).
+     fn contents(&self) -> HostPtr;
+@@ -375,6 +388,11 @@ pub struct ImportedSurface<P: Platform> {
+ 
+ /// `MTLTexture` (with `MTLTextureSPI`).
+ pub trait Texture<P: Platform>: GpuResource<P> {
++    /// An image that cannot alias the source buffers of a geometry proof.
++    fn isolated_geometry_image(&self) -> bool {
++        false
++    }
++
+     /// sel: arrayLength
+     fn array_length(&self) -> u64;
+ 
+@@ -653,6 +671,18 @@ pub enum RenderFunction {
+ 
+ /// `MTLRenderPipelineState` (with `MTLRenderPipelineStateSPI`).
+ pub trait RenderPipeline: Handle {
++    /// Conservative pixel bounds using independently validated index and
++    /// shader inputs. The platform must refuse an unsupported pipeline.
++    fn indexed_geometry_bounds(
++        &self,
++        _viewport: [i32; 4],
++        _count: u32,
++        _index: &mut dyn FnMut(u32) -> Option<u32>,
++        _word: &mut dyn FnMut(u32, u32) -> Option<u32>,
++    ) -> Option<[u32; 4]> {
++        None
++    }
++
+     /// sel: gpuResourceID
+     /// `MTLResourceID._impl` (runtime `{MTLResourceID=Q}`).
+     fn gpu_resource_id(&self) -> u64;
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform.rs b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+index 5752bcbd051b5659f2b5b3e52f8714d51659ecd0..e4527a8ac03890a05edc31ef304f38184dfb2aa4 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+@@ -129,6 +129,8 @@ pub use function_table::{RtFunctionHandle, RtFunctionTable};
+ pub use heap::RtHeap;
+ pub use icb::{RtIcb, RtIndirectComputeCommand, RtIndirectRenderCommand};
+ pub use library::{RtFunction, RtLibrary};
++#[cfg(feature = "testkit")]
++pub use library::fixture_library;
+ pub use pipeline::RtComputePipeline;
+ pub use queue::RtQueue;
+ pub use render::RtRenderEncoder;
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 9d7f8320293f39f1186ad7b9ae86188f5e7963ed..36c06b2a9776b4f1c99701a5544bc48470f79b26 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -4035,6 +4035,28 @@ impl GpuResource<RtPlatform> for RtObj<RtBuffer> {
+ }
+ 
+ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
++    fn geometry_word(
++        &self,
++        command: &<RtPlatform as crate::core::platform::Platform>::CommandBuffer,
++        host: usize,
++        offset: u64,
++        width: u64,
++    ) -> Option<u32> {
++        let rt = self.made_rt()?;
++        let copy = self.copied()?;
++        if ((self.options >> 4) & 15) != 0
++            || self.escaped_import.is_some()
++            || self.exported.get().is_some()
++            || self.gpu_copy_apart()
++            || offset.checked_add(width)? > rt.length()
++            || copy.block()?.id != rt.block()
++            || !command.rt().can_read_geometry_block(rt.block())
++        {
++            return None;
++        }
++        copy.geometry_word(rt.offset().checked_add(offset)?, width, host.checked_add(usize::try_from(offset).ok()?)?)
++    }
++
+     /// rt's: NULL for a Private buffer, as Metal's. A buffer in a dma-buf's block, which rt maps
+     /// no bytes of, answers the host's mapping of its pages (`KnownBlocks::contents_of`, interim
+     /// until rt takes that mapping), and one in a copy's block the pages it copies.
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 3e34b0de59e39f1292c2907306ed9ebd9b084819..6fb29df831a9cc0afb0449028bec110aa6225614 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -2084,6 +2084,13 @@ mod base {
+     #[cfg(test)]
+     const UNGIVEN: u64 = 0x5a5a_5a5a_5a5a_5a5a;
+ 
++    #[derive(Clone, Copy, PartialEq, Eq)]
++    enum ChunkState {
++        Empty,
++        CachedRead,
++        MayWrite,
++    }
++
+     /// For each chunk of a copy's pages, the bytes the pages and the copy last agreed on, where a
+     /// use that can write the copy has reached the chunk.
+     pub(super) struct Base {
+@@ -2093,7 +2100,7 @@ mod base {
+         /// [`WORDS`] written as it is given its base and never read before.
+         words: Box<[MaybeUninit<u64>]>,
+         /// By chunk, whether it was given its base: none until [`Self::room`].
+-        given: Box<[bool]>,
++        given: Box<[ChunkState]>,
+         /// How many chunks were given theirs.
+         made: usize,
+     }
+@@ -2136,7 +2143,7 @@ mod base {
+             if given.try_reserve_exact(self.chunks).is_err() {
+                 return false;
+             }
+-            given.resize(self.chunks, false);
++            given.resize(self.chunks, ChunkState::Empty);
+             self.words = words.into_boxed_slice();
+             self.given = given.into_boxed_slice();
+             true
+@@ -2161,7 +2168,19 @@ mod base {
+ 
+         /// Whether `chunk` was given its base.
+         pub(super) fn is_given(&self, chunk: usize) -> bool {
+-            self.given.get(chunk) == Some(&true)
++            self.given.get(chunk).is_some_and(|state| *state != ChunkState::Empty)
++        }
++
++        /// A CPU-only cache page has never been published to a writer.
++        pub(super) fn may_have_writer(&self, chunk: usize) -> bool {
++            self.given.get(chunk) == Some(&ChunkState::MayWrite)
++        }
++
++        /// Preserve write history even after completion merges the page.
++        pub(super) fn mark_writer(&mut self, chunk: usize) {
++            if let Some(state @ ChunkState::CachedRead) = self.given.get_mut(chunk) {
++                *state = ChunkState::MayWrite;
++            }
+         }
+ 
+         /// `chunk`'s base, where it was given one.
+@@ -2177,7 +2196,7 @@ mod base {
+ 
+         /// Gives `chunk` its base, `bytes`, where it has none: whether it did. Its memory was taken
+         /// before ([`Self::room`]).
+-        pub(super) fn give(&mut self, chunk: usize, bytes: &[u64; WORDS]) -> bool {
++        pub(super) fn give(&mut self, chunk: usize, bytes: &[u64; WORDS], writer: bool) -> bool {
+             if chunk >= self.chunks || self.is_given(chunk) {
+                 return false;
+             }
+@@ -2188,7 +2207,11 @@ mod base {
+                 *word = MaybeUninit::new(value);
+             }
+             if let Some(given) = self.given.get_mut(chunk) {
+-                *given = true;
++                *given = if writer {
++                    ChunkState::MayWrite
++                } else {
++                    ChunkState::CachedRead
++                };
+                 self.made += 1;
+             }
+             true
+@@ -2284,6 +2307,45 @@ impl Drop for Copied {
+ }
+ 
+ impl Copied {
++    /// Read a field from the published CPU pages without waiting. A GPU or
++    /// runtime CPU writer leaves permanent history on the affected chunk.
++    /// The caller must check the grant, the byte span and command order.
++    pub(super) fn geometry_word(&self, at: u64, width: u64, home: usize) -> Option<u32> {
++        if self.kind != Kind::Merges || !matches!(width, 2 | 4) || at % width != 0 {
++            return None;
++        }
++        let byte = usize::try_from(at).ok()?;
++        let Home::Contiguous(first) = &self.home else {
++            return None;
++        };
++        let aligned = byte & !7;
++        if aligned.checked_add(8)? > self.len
++            || first.as_ptr().align_offset(8) != 0
++            || first.as_ptr().addr().checked_add(byte)? != home
++        {
++            return None;
++        }
++        let chunk = byte / CHUNK;
++        let mut base = self.base.try_lock()?;
++        if base.may_have_writer(chunk) {
++            return None;
++        }
++        let shift = ((byte & 7) * 8) as u32;
++        let field = |value: u64| {
++            let word = (value >> shift) as u32;
++            if width == 2 { word & 0xffff } else { word }
++        };
++        // SAFETY: the held copy keeps these aligned host pages alive. The
++        // atom lies inside the copy and the base lock is held.
++        let word = field(unsafe { read_word(first.as_ptr().add(aligned)) });
++        if let Some(saved) = base.of(chunk)
++            && field(saved[(byte % CHUNK) / 8]) != word
++        {
++            return None;
++        }
++        Some(word)
++    }
++
+     /// The block of rt's that holds the copy; `None` in the tests, whose memory is their own.
+     pub(super) fn block(&self) -> Option<&rt::Block> {
+         self.block.as_ref()
+@@ -2411,8 +2473,11 @@ impl Copied {
+             // An unchanged chunk still needs its first writable snapshot (or a CPU-cached baseline
+             // when `self.shadow_reads` is set because `self.copy` is uncached/WC). Give it
+             // exactly the bytes this compare reads, even if the guest writes again.
+-            let give = !base.is_given(chunk)
+-                && (cache_reads || writes.as_mut().is_some_and(|runs| reaches(runs, chunk)));
++            let writer = writes.as_mut().is_some_and(|runs| reaches(runs, chunk));
++            if writer {
++                base.mark_writer(chunk);
++            }
++            let give = !base.is_given(chunk) && (cache_reads || writer);
+             // SAFETY: the chunk lies in the pages and in their copy, both live for the sync.
+             let home = unsafe { self.home.chunk_ptr(chunk) };
+             let copy = unsafe { self.copy.as_ptr().add(at) };
+@@ -2468,7 +2533,7 @@ impl Copied {
+                             hook(chunk);
+                         }
+                     });
+-                    made += usize::from(base.give(chunk, &now));
++                    made += usize::from(base.give(chunk, &now, writer));
+                 }
+             }
+             if written != before {
+@@ -2909,6 +2974,43 @@ mod tests {
+         unsafe { Copied::new(home, len, kind, (copy, cap, None)) }
+     }
+ 
++    #[test]
++    fn geometry_never_reads_a_page_that_has_been_given_to_a_writer() {
++        let mut pages = vec![0x1122_3344_u64; 2 * WORDS];
++        let home = NonNull::new(pages.as_mut_ptr().cast::<u8>()).unwrap();
++        // SAFETY: both aligned pages stay alive for the copy.
++        let mut copied = unsafe { copy_of(home, 2 * CHUNK, Kind::Merges) }.unwrap();
++        copied.shadow_reads = true;
++        let copied = Arc::new(copied);
++        let address = home.as_ptr().addr();
++        let word = |at| copied.geometry_word(at, 4, address + at as usize);
++        assert_eq!(word(0), Some(0x1122_3344));
++        assert_eq!(copied.geometry_word(0, 2, address), Some(0x3344));
++        assert_eq!(copied.geometry_word(0, 4, address + 8), None);
++        let used = Used::default();
++        used.add_ranges(&copied, false, 0, std::iter::once(0..(2 * CHUNK) as u64));
++        let reads = used.take();
++        copy_in(&reads).unwrap();
++        assert_eq!(word(0), Some(0x1122_3344), "a CPU-only cached page");
++        // SAFETY: the first CPU word is aligned, remains alive, and all
++        // accesses to it during this test are atomic.
++        let first = unsafe { std::sync::atomic::AtomicU64::from_ptr(home.as_ptr().cast()) };
++        first.store(0x5566_7788, std::sync::atomic::Ordering::Relaxed);
++        assert_eq!(word(0), None, "CPU bytes no longer match the read cache");
++        first.store(0x1122_3344, std::sync::atomic::Ordering::Relaxed);
++
++        used.add_ranges(&copied, true, 0, std::iter::once(0..4));
++        let writes = used.take();
++        copy_in(&writes).unwrap();
++        assert_eq!(word(0), None, "a submitted writer before it runs");
++        assert_eq!(word(CHUNK as u64), Some(0x1122_3344), "the adjacent page");
++        merge_back(&writes, false);
++        assert_eq!(word(0), None, "retirement does not erase write history");
++        let locked = copied.base.lock();
++        assert_eq!(word(CHUNK as u64), None, "a busy copy never waits");
++        drop(locked);
++    }
++
+     /// 96 rows of 15 RGBA8 texels at a pitch of 64 take two chunks. The table
+     /// would overflow counting the rows by their bytes, syncing all 64 chunks.
+     #[test]
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/library.rs b/crates/reims-vgpu-vulkan/src/rt_platform/library.rs
+index 530e3f47bcf7d755df23de1cab0fd17dbf8c15f0..e95227033b7a6f059ddf2e12b50c33bd43443c69 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/library.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/library.rs
+@@ -82,6 +82,14 @@ impl RtFunction {
+     }
+ }
+ 
++/// An authored AIR fixture, for integration tests without a Metal toolchain.
++#[cfg(feature = "testkit")]
++pub fn fixture_library(bytes: &[u8]) -> RtObj<RtLibrary> {
++    RtObj::new(RtLibrary {
++        rt: rt::Library::from_air(bytes).expect("the fixture library"),
++    })
++}
++
+ /// The library of `bytes` (`newLibraryWithData:error:`, the module's docs): `Err` is the
+ /// `NSError` of bytes the translator reads no metallib of, counted.
+ pub fn new_library(bytes: &[u8]) -> Result<RtObj<RtLibrary>, NsErrorText> {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+index 2cc58f085b8810810f966f3992346d7043f779ce..8d6c0d424ce5bf05d03d7887e17c0cc685af7c66 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/render_pipeline.rs
+@@ -821,6 +821,19 @@ fn state(
+ }
+ 
+ impl RenderPipeline for RtObj<RtRenderPipeline> {
++    fn indexed_geometry_bounds(
++        &self,
++        viewport: [i32; 4],
++        count: u32,
++        index: &mut dyn FnMut(u32) -> Option<u32>,
++        word: &mut dyn FnMut(u32, u32) -> Option<u32>,
++    ) -> Option<[u32; 4]> {
++        if !self.rt.only_attachment_writes() {
++            return None;
++        }
++        self.rt.indexed_position_bounds(viewport, count, index, word).ok()
++    }
++
+     /// 0: rt's indirect commands set no pipeline state of their own (`super::icb`), so no shader
+     /// reaches a state through it.
+     fn gpu_resource_id(&self) -> u64 {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+index 5ecb548e0ffedc79a46401a0608de91d8106356e..024a70baca8af84f8445cac56bd083a8fe21f761 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+@@ -1687,6 +1687,10 @@ impl GpuResource<RtPlatform> for RtObj<RtTexture> {
+ }
+ 
+ impl Texture<RtPlatform> for RtObj<RtTexture> {
++    fn isolated_geometry_image(&self) -> bool {
++        self.rt().isolated_geometry_image()
++    }
++
+     fn array_length(&self) -> u64 {
+         u64::from(self.rt().descriptor().array_length)
+     }
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 9601dfc6db5b18173543bdb9557e13b00b11f8ce..9fe0ad6bc1c4aaf7969605065e31d2c654ee526f 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -244,6 +244,10 @@ use super::super::standstill::{Committed, Standstill};
+ use super::super::{present, rt_now};
+ use super::commit_order::Until;
+ use super::completions::{CompletionTurn, Completions};
++mod mode8;
++#[cfg(test)]
++mod mode8_vulkan;
++
+ use super::early::{Early, Recording};
+ use super::early_copy::EarlyCopy;
+ use super::helpers::{Hand, Slots};
+@@ -308,6 +312,8 @@ fn posted_behind(
+ /// waits for, and the decodes of its video encoders, whose sessions' events it waits for too.
+ #[derive(Default)]
+ pub(super) struct EventOps {
++    /// The resumed-load experiment is confined to this ordered owner walk.
++    mode8: bool,
+     /// Each (shared event, value) the buffer signals, in stream order.
+     signals: Finisher,
+     /// Each (event, value) the buffer waits for, in stream order.
+@@ -1116,6 +1122,8 @@ pub(crate) struct Begun<P: Platform> {
+     read: Option<ReadAhead<P>>,
+     /// Its stream may be cut into chunks dealt to two threads ([`Take::may_deal`]).
+     may_deal: bool,
++    /// A recurring indexed load selected for owner-side geometry checks.
++    mode8: bool,
+     /// The names of its work, which the platform keeps for the line of a lost device that loses
+     /// it in flight ([`WorkNames`]), its walk noting the firsts of them.
+     work_names: Arc<WorkNames>,
+@@ -1463,6 +1471,8 @@ fn work_after(ops: &[u8]) -> bool {
+ /// submitted at once.
+ #[derive(Default)]
+ struct Take {
++    /// The mode 8 scheduling shape, with no authority to read memory.
++    mode8: bool,
+     /// The `SURFACE_USE` ops, in stream order.
+     uses: Vec<RgfxOpSurfaceUse>,
+     /// The stream holds a `WAIT_EVENT`, of an event the host holds or not.
+@@ -1523,7 +1533,12 @@ impl Take {
+ /// `ran` the compute states it sets until the first that never ran.
+ fn take(ops: &[u8], reached: impl Fn(RgfxOpEvent) -> bool, ran: impl Fn(u64) -> bool) -> Take {
+     let mut out = Take::default();
++    let mut geometry = (ops.len() <= 1024 * 1024 && mode8::enabled())
++        .then(mode8::Pattern::default);
+     for (tag, body) in op_bodies(ops) {
++        if !out.mode8 && let Some(pattern) = &mut geometry {
++            out.mode8 = pattern.feed(tag, body);
++        }
+         match tag {
+             RGFX_OP_SURFACE_USE => out.uses.extend(read::<RgfxOpSurfaceUse>(body)),
+             RGFX_OP_WAIT_EVENT => {
+@@ -2773,6 +2788,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+             computes: take.computes,
+             read: dispatches,
+             may_deal: take.may_deal(),
++            mode8: take.mode8 && !take.waits && !take.video && !waits_for_order,
+             work_names,
+             early_copy,
+             filled: !take.uses.is_empty() || waits_for_order || !self.seeds.is_empty(),
+@@ -2830,6 +2846,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+             completions,
+             ahead,
+             may_deal,
++            mode8,
+             work_names,
+             early_copy,
+             filled,
+@@ -2928,7 +2945,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+         // buffer of each chunk but its first ([`super::split`], "Two threads at once"); in two
+         // chunks, one a thread, where work its queue committed before is not yet complete
+         // ([`DEALT_BEHIND_WORK`]). A stream its take found no deal cuts is not read for one.
+-        let dealt = (split.as_ref().filter(|_| may_deal))
++        events.mode8 = mode8 && recorded.is_none() && !self.pieces_held.get()
++            && !behind && !whole && failure == Failure::None && self.mode8_order_ready();
++        let dealt = (split.as_ref().filter(|_| may_deal && !events.mode8))
+             .map(|s| {
+                 let room = TAKE_IN_FLIGHT_MAX.saturating_sub(s.in_flight.load(Ordering::Acquire));
+                 let most = if self.behind_work(&s.out) {
+@@ -4072,14 +4091,20 @@ impl<P: Platform> GraphicsDecoder<P> {
+             || self.shared.sequencer.holds_up(context)
+     }
+ 
+-    /// Whether the command buffer could be committed now, waiting for nothing: its turn is next,
+-    /// every ticket before its begin is given back, its context's range messages before it are
+-    /// carried out, and the buffers its `COMMIT_ORDER` names are committed
+-    /// ([`Self::wait_to_commit`]). Waits for nothing: a lock found busy answers false.
++    /// Whether this command buffer's turn and published dependencies permit commit.
+     pub(crate) fn may_commit_now(&self) -> bool {
+-        if !self.turn_is_next() {
+-            return false;
+-        }
++        self.turn_is_next() && self.commit_dependencies_ready()
++    }
++
++    /// An optional bounds check falls back even when merely querying the lane would wait.
++    fn mode8_order_ready(&self) -> bool {
++        self.turn.borrow().as_ref().is_some_and(Turn::try_is_next)
++            && self.mark.get().is_some()
++            && self.commit_dependencies_ready()
++    }
++
++    /// Checks published tickets, range messages and COMMIT_ORDER without waiting.
++    fn commit_dependencies_ready(&self) -> bool {
+         let sequencer = &self.shared.sequencer;
+         // An order that is busy now counts as not reached: the buffer waits for its next
+         // encoder's end, or its commit.
+@@ -5177,6 +5202,13 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     }
+                 });
+                 pass.render_area_hint = hints.render_area;
++                if events.mode8 && let Some([0, 0, w, h]) = hints.render_area {
++                    let local = self.mode8_geometry_hint(cb, body, rest, [0, 0, w, h]);
++                    mode8::observed(local);
++                    if local.is_some() {
++                        pass.render_area_hint = local;
++                    }
++                }
+                 pass.prefer_own_inputs = hints.prefer_own_inputs;
+                 pass.used_color_attachments = hints.used_colors;
+                 // A pass the platform makes no encoder of is skipped whole ([`unmade`]).
+@@ -12907,7 +12939,7 @@ pub(super) mod tests {
+ 
+     /// A `COMMAND_BUFFER` message for queue `queue_obj_id`, command buffer `cb_obj_id`, carrying
+     /// `ops`.
+-    fn command_buffer_on(queue_obj_id: u64, cb_obj_id: u64, ops: &[u8]) -> Vec<u8> {
++    pub(super) fn command_buffer_on(queue_obj_id: u64, cb_obj_id: u64, ops: &[u8]) -> Vec<u8> {
+         let mut msg = command_buffer_message(cb_obj_id, cb_obj_id, ops);
+         let (mut m, _) = RgfxCommandBuffer::read_from_prefix(&msg).unwrap();
+         m.queue_obj_id = queue_obj_id;
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf/mode8.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf/mode8.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5583abebcb012e1977aeaabe39c60d97a8441249
+--- /dev/null
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf/mode8.rs
+@@ -0,0 +1,486 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Owner-side S12 bounds inference. The take chooses scheduling; only the
++//! live recording may prove the source bytes.
++
++use super::*;
++use reims_vgpu_graphics::ops::render::*;
++
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
++pub(super) static HINTS: AtomicUsize = AtomicUsize::new(0);
++
++pub(super) fn observed(area: Option<[u32; 4]>) {
++    if let Some([_, _, width, height]) = area {
++        let hits = HINTS.fetch_add(1, Ordering::Relaxed) + 1;
++        if hits.is_power_of_two() {
++            log::info!("mode8 accepted hint {hits}: {width}x{height}");
++        }
++    }
++    let attempts = ATTEMPTS.fetch_add(1, Ordering::Relaxed) + 1;
++    if attempts.is_power_of_two() {
++        let hits = HINTS.load(Ordering::Relaxed);
++        log::info!("mode8 examined {attempts} passes, accepted {hits}");
++    }
++}
++
++#[cfg(test)]
++thread_local! {
++    pub(super) static ENABLE_FOR_TEST: std::cell::Cell<Option<bool>> =
++        const { std::cell::Cell::new(None) };
++}
++
++pub(super) fn enabled() -> bool {
++    #[cfg(test)]
++    if let Some(on) = ENABLE_FOR_TEST.get() {
++        return on;
++    }
++    static ENABLE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
++        std::env::var("IDROID_MODE8_GEOMETRY").ok().as_deref() == Some("1")
++    });
++    *ENABLE
++}
++
++#[derive(Default)]
++pub(super) struct Pattern {
++    indexed: IndexedUpdates,
++    resumed: ResumedLoads,
++}
++
++impl Pattern {
++    pub(super) fn feed(&mut self, tag: u16, body: &[u8]) -> bool {
++        self.indexed.feed(tag, body) || self.resumed.feed(tag, body)
++    }
++}
++
++/// A scheduling hint collected in the existing take, with no resource lookup.
++/// Look for the same Load/Store attachment and index buffer across passes
++/// starting with an origin scissor and then narrowing it. All correctness
++/// checks still happen in the normal walk, even if this guess is wrong.
++#[derive(Default)]
++struct IndexedUpdates {
++    target: u64,
++    rect: Option<[u32; 4]>,
++    first: Option<(u64, [u32; 4])>,
++    previous: Option<(u64, u64)>,
++}
++
++impl IndexedUpdates {
++    fn feed(&mut self, tag: u16, body: &[u8]) -> bool {
++        match tag {
++            RGFX_OP_ENCODER_BEGIN_RENDER => {
++                self.target = indexed_attachment(body).unwrap_or(0);
++                self.first = None;
++                self.rect = None;
++            }
++            RGFX_OP_ENCODER_END => self.target = 0,
++            RGFX_OP_RENDER_SET_SCISSOR_RECT if self.target != 0 => {
++                if let render::PassOp::SetScissor(rect) = render::classify_pass_op(tag, body) {
++                    self.rect = rect;
++                }
++            }
++            RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES if self.target != 0 => {
++                if let Some((index, [0, 0, w, h])) = self.first
++                    && let Some([x, y, r, b]) = self.rect
++                    && x < r
++                    && y < b
++                    && r <= w
++                    && b <= h
++                    && (r - x < w || b - y < h)
++                {
++                    let key = (self.target, index);
++                    self.target = 0;
++                    return self.previous.replace(key) == Some(key);
++                }
++                if self.first.is_none()
++                    && let Some(draw) = read::<RgfxOpDrawIndexedPrimitives>(body)
++                    && draw.index_buffer_obj_id != 0
++                    && let Some(rect) = self.rect
++                {
++                    self.first = Some((draw.index_buffer_obj_id, rect));
++                }
++            }
++            _ => {}
++        }
++        false
++    }
++}
++
++/// A loaded attachment may be revisited after a different attachment has
++/// produced an intermediate image. Track just the two previous encoders
++/// and the first draw of the current one in the existing take. This is
++/// scheduling information only. It is not proof of a sampling dependency,
++/// of coverage, or of an image or buffer's identity across command buffers.
++#[derive(Default)]
++struct ResumedLoads {
++    attachment: Option<(u64, u32)>,
++    rect: Option<[u32; 4]>,
++    first: Option<(u64, [u32; 4])>,
++    origin: Option<(u64, u64, u32, u32)>,
++    intermediate: Option<(u32, u32)>,
++    previous: Option<(u64, u64, u32, u32)>,
++}
++
++impl ResumedLoads {
++    fn feed(&mut self, tag: u16, body: &[u8]) -> bool {
++        use render::PassOp;
++        match tag {
++            RGFX_OP_ENCODER_BEGIN_RENDER => {
++                self.attachment = stored_color(body);
++                self.rect = None;
++                self.first = None;
++            }
++            RGFX_OP_ENCODER_BEGIN_COMPUTE
++            | RGFX_OP_ENCODER_BEGIN_BLIT
++            | RGFX_OP_ENCODER_BEGIN_VIDEO => {
++                self.attachment = None;
++                self.origin = None;
++                self.intermediate = None;
++            }
++            RGFX_OP_ENCODER_END => {
++                // Both the origin draw and the intermediate must be
++                // single draws. Multiple draws on the return are normal.
++                let pass = self.attachment.take();
++                if let (Some((target, load)), Some((index, [0, 0, w, h]))) =
++                    (pass, self.first.take())
++                {
++                    if load == 1 {
++                        self.origin = Some((target, index, w, h));
++                        self.intermediate = None;
++                        return false;
++                    }
++                    if load == 2
++                        && self.intermediate.is_none()
++                        && let Some((source, _, width, height)) = self.origin
++                        && source != target
++                        && w < width
++                        && h < height
++                    {
++                        self.intermediate = Some((w, h));
++                        return false;
++                    }
++                }
++                self.origin = None;
++                self.intermediate = None;
++            }
++            _ if self.attachment.is_some() => match render::classify_pass_op(tag, body) {
++                PassOp::SetScissor(r) if tag == RGFX_OP_RENDER_SET_SCISSOR_RECT => self.rect = r,
++                PassOp::SetPipeline(_) | PassOp::Other => {}
++                PassOp::Draw
++                    if tag == RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES && self.first.is_none() =>
++                {
++                    if let Some(idx) = read::<RgfxOpDrawIndexedPrimitives>(body)
++                        && idx.index_buffer_obj_id != 0
++                        && idx.index_count != 0
++                        && let Some([x, y, r, b]) = self.rect
++                    {
++                        self.first = Some((idx.index_buffer_obj_id, [x, y, r, b]));
++                        if let (Some(key @ (source, _, width, height)), Some((w, h))) =
++                            (self.origin, self.intermediate)
++                            && self.attachment == Some((source, 1))
++                            && r <= width
++                            && b <= height
++                            && r.checked_sub(x) == Some(w)
++                            && b.checked_sub(y) == Some(h)
++                        {
++                            return self.previous.replace(key) == Some(key);
++                        }
++                    } else {
++                        self.attachment = None;
++                    }
++                }
++                _ => self.attachment = None,
++            },
++            _ => {}
++        }
++        false
++    }
++}
++
++fn indexed_attachment(body: &[u8]) -> Option<u64> {
++    stored_color(body)
++        .filter(|(_, load)| *load == 1)
++        .map(|(id, _)| id)
++}
++
++fn stored_color(body: &[u8]) -> Option<(u64, u32)> {
++    let pass = read::<RgfxRenderPassDesc>(body)?;
++    if pass.color_count != 1 || pass.depth.texture_obj_id != 0 || pass.stencil.texture_obj_id != 0 {
++        return None;
++    }
++    let color =
++        read::<RgfxRenderPassColorAttachment>(body.get(RGFX_RENDER_PASS_COLOR_OFFSET as usize..)?)?;
++    if color.texture_obj_id == 0 || color.store_action != 1 || color.resolve_texture_obj_id != 0 {
++        return None;
++    }
++    Some((color.texture_obj_id, color.load_action))
++}
++
++impl<P: Platform> GraphicsDecoder<P> {
++    /// Access a table view already pinned for this message, without forcing
++    /// a late resource or waiting for a concurrent table update.
++    fn geometry_entry(&self, id: u64) -> Option<&super::super::Entry<P>> {
++        if Some(context_of(id)) != self.context {
++            return None;
++        }
++        let views = self.views.try_borrow().ok()?;
++        let view = views
++            .iter()
++            .find(|view| view.context().id == context_of(id))?;
++        let entry = view.geometry_entry(id)?;
++        // SAFETY: the pinned view stays in the decoder until the message ends.
++        // It protects this entry even if another message removes the name.
++        Some(unsafe { &*std::ptr::from_ref(entry) })
++    }
++
++    fn geometry_word(
++        &self,
++        command: &P::CommandBuffer,
++        id: u64,
++        base: u64,
++        offset: u64,
++        width: u64,
++    ) -> Option<u32> {
++        use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
++        let context = self.context?;
++        let entry = self.geometry_entry(id)?;
++        let ObjHandle::Buffer(buffer) = &entry.handle else {
++            return None;
++        };
++        let bytes = entry.bytes?;
++        let (start, length) = entry.span?;
++        if bytes.ram.is_some()
++            || bytes.at < start
++            || bytes.at.checked_add(bytes.length)? > start.checked_add(length)?
++            || entry.managed.is_some()
++            || entry.managed_part.is_some()
++            || entry.escape.is_some()
++            || entry.over_view
++            || entry.over_cache
++            || entry.in_view_at.is_some()
++            || entry.geometry_grant? != self.region.grant_id(context, start, length, false)?
++        {
++            return None;
++        }
++        let word = base.checked_add(offset)?;
++        if word.checked_add(width)? > bytes.length {
++            return None;
++        }
++        let host = self
++            .region
++            .base()
++            .addr()
++            .checked_add(usize::try_from(bytes.at).ok()?)?;
++        buffer.geometry_word(command, host, word, width)
++    }
++
++    /// Refine a whole-surface hint only for the first indexed triangle draw.
++    /// Later draws contribute their ordinary scissors. There is no geometry
++    /// read after an unfinished predecessor or from a parallel walker.
++    pub(super) fn mode8_geometry_hint(
++        &self,
++        command: &P::CommandBuffer,
++        body: &[u8],
++        mut ops: &[u8],
++        full: [u32; 4],
++    ) -> Option<[u32; 4]> {
++        use reims_vgpu_vulkan::core::platform::resource::{RenderPipeline as _, Texture as _};
++        let [0, 0, w, h] = full else {
++            return None;
++        };
++        let context = self.context?;
++        if self.events_walked.get() != 0 || !self.mode8_order_ready() {
++            return None;
++        }
++        let reset = self.shared.commit_cancel.now();
++        let revision = self.region.grant_revision()?;
++        let pass = read::<RgfxRenderPassDesc>(body)?;
++        if pass.color_count != 1
++            || pass.depth.texture_obj_id != 0
++            || pass.stencil.texture_obj_id != 0
++            || pass.flags & !(RGFX_PASS_FLAG_RT_SIZE | RGFX_PASS_FLAG_RT_ARRAY_LENGTH) != 0
++            || pass.render_target_array_length > 1
++            || w == 0
++            || h == 0
++            || w > 32768
++            || h > 32768
++            || (pass.flags & RGFX_PASS_FLAG_RT_SIZE != 0
++                && [pass.render_target_width, pass.render_target_height] != [w, h])
++        {
++            return None;
++        }
++        let color = read::<RgfxRenderPassColorAttachment>(
++            body.get(RGFX_RENDER_PASS_COLOR_OFFSET as usize..)?,
++        )?;
++        if color.load_action != 1
++            || color.store_action != 1
++            || color.resolve_texture_obj_id != 0
++            || color.level != 0
++            || color.slice != 0
++            || color.depth_plane != 0
++            || color.store_action_options != 0
++        {
++            return None;
++        }
++        let entry = self.geometry_entry(color.texture_obj_id)?;
++        let ObjHandle::Texture(texture) = &entry.handle else {
++            return None;
++        };
++        let (block, length) = entry.span?;
++        if entry.shape.as_ref()?.block != block
++            || entry.geometry_grant? != self.region.grant_id(context, block, length, true)?
++            || !texture.isolated_geometry_image()
++            || [texture.width(), texture.height()] != [u64::from(w), u64::from(h)]
++            || texture.sample_count() != 1
++        {
++            return None;
++        }
++
++        let mut bindings = [None; 31];
++        let mut viewport = [0, 0, w as i32, h as i32];
++        let mut scissor = None;
++        let mut pipeline = None;
++        let mut refined = false;
++        let mut out = [w, h, 0, 0];
++        loop {
++            let (tag, data, len) = next_op(ops)?;
++            ops = &ops[len..];
++            match tag {
++                RGFX_OP_ENCODER_END => break,
++                RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE if !refined => {
++                    let id = read::<RgfxOpSetPipelineState>(data)?.pipeline_obj_id;
++                    let ObjHandle::RenderPipeline(state) = &self.geometry_entry(id)?.handle else {
++                        return None;
++                    };
++                    pipeline = Some(state);
++                }
++                RGFX_OP_RENDER_SET_SCISSOR_RECT => {
++                    let r = read::<RgfxOpScissorRect>(data)?;
++                    scissor = Some([
++                        u32::try_from(r.x).ok()?,
++                        u32::try_from(r.y).ok()?,
++                        u32::try_from(r.width).ok()?,
++                        u32::try_from(r.height).ok()?,
++                    ]);
++                }
++                RGFX_OP_RENDER_SET_VIEWPORT => {
++                    let v = render::viewport(&read::<RgfxOpViewport>(data)?);
++                    if v.znear != 0. || v.zfar != 1. {
++                        return None;
++                    }
++                    for (result, value) in viewport
++                        .iter_mut()
++                        .zip([v.origin_x, v.origin_y, v.width, v.height])
++                    {
++                        if !(0.0..=32768.).contains(&value) || value.fract() != 0. {
++                            return None;
++                        }
++                        *result = value as i32;
++                    }
++                }
++                RGFX_OP_RENDER_SET_VERTEX_BUFFER => {
++                    let b = read::<RgfxOpSetBuffer>(data)?;
++                    *bindings.get_mut(usize::try_from(b.index).ok()?)? =
++                        Some((b.buffer_obj_id, b.offset));
++                }
++                RGFX_OP_RENDER_SET_VERTEX_BUFFER_OFFSET => {
++                    let b = read::<RgfxOpSetBufferOffset>(data)?;
++                    bindings
++                        .get_mut(usize::try_from(b.index).ok()?)?
++                        .as_mut()?
++                        .1 = b.offset;
++                }
++                RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES if !refined => {
++                    if scissor? != full {
++                        return None;
++                    }
++                    let draw = read::<RgfxOpDrawIndexedPrimitives>(data)?;
++                    let count = u32::try_from(draw.index_count).ok()?;
++                    if draw.primitive_type != 3
++                        || count == 0
++                        || !count.is_multiple_of(3)
++                        || count > 1536
++                        || draw.index_type > 1
++                    {
++                        return None;
++                    }
++                    let stride = 2 << draw.index_type;
++                    let [x, y, width, height] = pipeline?.indexed_geometry_bounds(
++                        viewport,
++                        count,
++                        &mut |index| {
++                            self.geometry_word(
++                                command,
++                                draw.index_buffer_obj_id,
++                                draw.index_buffer_offset,
++                                u64::from(index) * stride,
++                                stride,
++                            )
++                        },
++                        &mut |slot, offset| {
++                            let (buffer, base) = (*bindings.get(slot as usize)?)?;
++                            self.geometry_word(command, buffer, base, u64::from(offset), 4)
++                        },
++                    )?;
++                    union(&mut out, [x, y, width, height], w, h)?;
++                    refined = true;
++                }
++                RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES
++                | RGFX_OP_RENDER_DRAW_PRIMITIVES
++                | RGFX_OP_RENDER_DRAW_PRIMITIVES_INSTANCES
++                    if refined =>
++                {
++                    let rect = scissor?;
++                    if rect == full {
++                        return None;
++                    }
++                    union(&mut out, rect, w, h)?;
++                }
++                RGFX_OP_RENDER_SET_FRAGMENT_BUFFER
++                | RGFX_OP_RENDER_SET_FRAGMENT_BUFFER_OFFSET
++                | RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE
++                | RGFX_OP_RENDER_SET_FRAGMENT_TEXTURES
++                | RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES
++                | RGFX_OP_RENDER_SET_FRAGMENT_BUFFERS
++                | RGFX_OP_RENDER_SET_CULL_MODE
++                | RGFX_OP_RENDER_SET_FRONT_FACING_WINDING
++                | RGFX_OP_RENDER_SET_BLEND_COLOR_RED
++                | RGFX_OP_RENDER_SET_DEPTH_STENCIL_STATE
++                | RGFX_OP_SURFACE_USE
++                | RGFX_OP_SUBMITTED
++                | RGFX_OP_SURFACE_ORDER
++                | RGFX_OP_COMMIT_ORDER
++                | RGFX_OP_GUEST_TIMES
++                | RGFX_OP_UPLOADS_WRITTEN => {}
++                _ => return None,
++            }
++        }
++        if !refined
++            || self.shared.commit_cancel.cut_since(reset)
++            || self.region.grant_revision() != Some(revision)
++        {
++            return None;
++        }
++        let area = [
++            out[0],
++            out[1],
++            out[2].checked_sub(out[0])?,
++            out[3].checked_sub(out[1])?,
++        ];
++        (area != full).then_some(area)
++    }
++}
++
++fn union(out: &mut [u32; 4], [x, y, width, height]: [u32; 4], w: u32, h: u32) -> Option<()> {
++    let (right, bottom) = (x.checked_add(width)?, y.checked_add(height)?);
++    if right > w || bottom > h || width == 0 || height == 0 {
++        return None;
++    }
++    *out = [
++        out[0].min(x),
++        out[1].min(y),
++        out[2].max(right),
++        out[3].max(bottom),
++    ];
++    Some(())
++}
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf/mode8_vulkan.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf/mode8_vulkan.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e8ae2e9259790a4a0da303b483b4f820c43278a
+--- /dev/null
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf/mode8_vulkan.rs
+@@ -0,0 +1,448 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++use super::tests::{command_buffer_on, op};
++use super::*;
++use crate::platform::ApiPlatform as _;
++use reims_vgpu_graphics::ops::RGFX_SURFACE_USE_WRITES;
++use reims_vgpu_graphics::ops::render::{
++    RgfxOpScissorRect, RgfxOpSetBuffer, RgfxOpSetPipelineState,
++};
++use reims_vgpu_graphics::wire::*;
++use reims_vgpu_vulkan::RtPlatform;
++use reims_vgpu_vulkan::core::platform::{
++    Handle,
++    resource::Library as _,
++    values::{
++        AttributeDesc, BufferLayoutDesc, ColorAttachmentDesc, FullRenderPipelineDesc, TextureDesc,
++        VertexDesc,
++    },
++};
++use std::sync::mpsc;
++use std::time::{Duration, Instant};
++use zerocopy::IntoBytes;
++
++const W: u32 = 3408;
++const H: u32 = 2272;
++const TILE: u32 = 128;
++const BLOCK: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x4000;
++const HEADER: u64 = 0x4000 + RGFX_SURFACE_HOLD_ROOM + 0x1000;
++const BASE: u64 = BLOCK + 0x10000;
++const CAP: u64 = 0x80000;
++const OFFSET: u64 = 0x10000;
++const INDEX: u64 = 0x1000;
++const DELTA: u64 = 0x2000;
++const LIMIT: Duration = Duration::from_secs(10);
++
++fn header<T>(kind: u32) -> RgfxMsgHeader {
++    RgfxMsgHeader::of(kind, size_of::<T>(), 0)
++}
++
++fn paint(target: u64, load: u32, clip: [u64; 4], draw: bool) -> Vec<u8> {
++    let pass = RgfxRenderPassDesc {
++        color_count: 1,
++        ..Default::default()
++    };
++    let color = RgfxRenderPassColorAttachment {
++        texture_obj_id: target,
++        load_action: load,
++        store_action: 1,
++        clear_color_bits: [0, 0, 1.0f64.to_bits(), 1.0f64.to_bits()],
++        ..Default::default()
++    };
++    let mut stream = op(
++        RGFX_OP_ENCODER_BEGIN_RENDER,
++        &[pass.as_bytes(), color.as_bytes()].concat(),
++    );
++    if draw {
++        stream.extend(op(
++            RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE,
++            RgfxOpSetPipelineState { pipeline_obj_id: 5 }.as_bytes(),
++        ));
++        let [x, y, width, height] = clip;
++        stream.extend(op(
++            RGFX_OP_RENDER_SET_SCISSOR_RECT,
++            RgfxOpScissorRect {
++                x,
++                y,
++                width,
++                height,
++            }
++            .as_bytes(),
++        ));
++        for (index, offset) in [(1, 0), (2, DELTA)] {
++            stream.extend(op(
++                RGFX_OP_RENDER_SET_VERTEX_BUFFER,
++                RgfxOpSetBuffer {
++                    buffer_obj_id: 2,
++                    offset,
++                    index,
++                }
++                .as_bytes(),
++            ));
++        }
++        stream.extend(op(
++            RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES,
++            RgfxOpDrawIndexedPrimitives {
++                primitive_type: 3,
++                index_count: 6,
++                index_type: 0,
++                index_buffer_obj_id: 2,
++                index_buffer_offset: INDEX,
++            }
++            .as_bytes(),
++        ));
++    }
++    stream.extend(op(RGFX_OP_ENCODER_END, &[]));
++    stream
++}
++
++#[test]
++#[ignore = "requires a local Vulkan device and the authored AIR fixture"]
++fn mode8_cached_surface_pixels_and_writer_refusal() {
++    use super::super::surface_pages::{guest_ram::RAM, tests::rt_pages_rig};
++    let pitch = u64::from(W) * 4;
++    let len = pitch * u64::from(H);
++    let (platform, device, ram, _lease, mut dec, page) = rt_pages_rig(len.div_ceil(4096) + 64);
++    let mapping = len.next_multiple_of(page);
++    let maker = platform.clone();
++    dec.set_surface_shapes(
++        Arc::new(move |device, desc, placed| {
++            if placed {
++                maker.placed_shape_image(device, desc)
++            } else {
++                maker.shape_image(device, desc)
++            }
++        }),
++        RtPlatform::PLACED_SHAPE_IMAGES,
++    );
++    dec.set_context(Some(0));
++    dec.region.share(0, BLOCK, HEADER);
++    dec.region.grant(0, BASE, CAP);
++    dec.hold_resource_ids(0, 1);
++    device.reserve_resource_indices(0, &[0x4b, 0x4c]);
++
++    let pages = RgfxSurfacePages {
++        header: header::<RgfxSurfacePages>(RGFX_CMD_SURFACE_PAGES),
++        context: 0,
++        run_count: 1,
++        block_offset: BLOCK,
++        block_size: HEADER,
++        runs_offset: BLOCK + 0x4000 + RGFX_SURFACE_HOLD_ROOM,
++        length: mapping,
++    };
++    let mut layout = RgfxSurfacePagesLayout {
++        plane_count: 1,
++        ..Default::default()
++    };
++    layout.planes[0] = RgfxSurfacePlaneLayout {
++        offset: 0,
++        bytes_per_row: pitch,
++        row_bytes: pitch,
++        rows: u64::from(H),
++    };
++    assert_eq!(
++        dec.surface_pages_laid_out(
++            &device,
++            &pages,
++            &[RgfxPageRun {
++                address: RAM,
++                length: mapping
++            }],
++            RGFX_SURFACE_PAGES_CACHED,
++            Some(layout)
++        ),
++        RGFX_STATUS_OK
++    );
++    let cache = RgfxBufferOverSurfacePages {
++        header: header::<RgfxBufferOverSurfacePages>(RGFX_CMD_BUFFER_OVER_SURFACE_PAGES),
++        obj_id: 10,
++        block_offset: BLOCK,
++        block_size: HEADER,
++        length: mapping,
++        ..Default::default()
++    };
++    assert_eq!(dec.decode(&device, cache.as_bytes()).unwrap(), Ok(()));
++    let facts = RgfxSurfaceFacts {
++        surface_pixel_format: u32::from_be_bytes(*b"BGRA"),
++        width: W,
++        height: H,
++        ..Default::default()
++    };
++    let surface = RgfxTextureFromIOSurface {
++        header: RgfxMsgHeader::of(
++            RGFX_CMD_TEXTURE_FROM_IOSURFACE,
++            RGFX_SURFACE_FACTS_OFFSET as usize + size_of::<RgfxSurfaceFacts>(),
++            0,
++        ),
++        obj_id: 4,
++        resource_id: 0x4b,
++        buffer_obj_id: 10,
++        offset: 0,
++        bytes_per_row: pitch,
++        iosurface_id: 33,
++        plane: 0,
++        writers_offset: RGFX_SURFACE_NO_WRITERS,
++        desc: RgfxTextureDescriptor {
++            texture_type: 2,
++            pixel_format: 80,
++            width: W,
++            height: H,
++            depth: 1,
++            mipmap_level_count: 1,
++            array_length: 1,
++            sample_count: 1,
++            usage: 5,
++            ..Default::default()
++        },
++    };
++    assert_eq!(
++        dec.decode(&device, &[surface.as_bytes(), facts.as_bytes()].concat())
++            .unwrap(),
++        Ok(())
++    );
++    assert!(dec.entry(4).unwrap().shape.is_some(), "a real cached view");
++
++    let pixels = TextureDesc {
++        width: TILE.into(),
++        height: TILE.into(),
++        usage: 5,
++        resource_index: Some((0x4c, false)),
++        pixel_format: 80,
++        resource_options: Some(0x20),
++        ..Default::default()
++    };
++    let tiny = device
++        .new_texture(&platform.texture_descriptor(&pixels))
++        .unwrap();
++    dec.insert(8, ObjHandle::Texture(tiny)).unwrap();
++
++    let air = std::fs::read(std::env::var_os("IDROID_MODE8_AIR").expect("fixture path")).unwrap();
++    let library = reims_vgpu_vulkan::rt_platform::fixture_library(&air);
++    let vertex = library.new_function("cover").unwrap();
++    let fragment = library.new_function("pixel").unwrap();
++    let mut desc = FullRenderPipelineDesc::<RtPlatform>::new(&vertex, Some(&fragment));
++    desc.fields.vertex_descriptor = Some(VertexDesc {
++        layouts: vec![BufferLayoutDesc {
++            buffer_index: 1,
++            stride: 48,
++            step_function: 1,
++            step_rate: 1,
++        }],
++        attributes: vec![AttributeDesc {
++            attribute_index: 0,
++            buffer_index: 1,
++            offset: 0,
++            format: 31,
++        }],
++    });
++    desc.fields.colors = vec![(
++        0,
++        ColorAttachmentDesc {
++            pixel_format: 80,
++            ..Default::default()
++        },
++    )];
++    let pipeline = device
++        .new_render_pipeline_state_full(&desc)
++        .unwrap()
++        .unwrap();
++    dec.insert(5, ObjHandle::RenderPipeline(pipeline)).unwrap();
++
++    // SAFETY: this test is the only owner of its granted heap before publication.
++    let memory = unsafe { dec.region.base().add((BASE + OFFSET) as usize) };
++    let (x, y) = (700u32, 384u32);
++    let end_x = x + 96;
++    let end_y = y + 96;
++    for (i, (px, py)) in [(x, y), (end_x, y), (x, end_y), (end_x, end_y)]
++        .into_iter()
++        .enumerate()
++    {
++        let position = [
++            px as f32 * 2. / W as f32 - 1.,
++            1. - py as f32 * 2. / H as f32,
++            0.,
++            1.,
++        ];
++        // SAFETY: each slot is inside the aligned unsubmitted heap buffer.
++        unsafe {
++            std::ptr::copy_nonoverlapping(position.as_ptr(), memory.add(i * 48).cast::<f32>(), 4)
++        };
++    }
++    // SAFETY: both nonoverlapping allocations lie inside the unsubmitted heap.
++    unsafe {
++        memory
++            .add(INDEX as usize)
++            .cast::<[u16; 6]>()
++            .write([0, 1, 2, 2, 1, 3]);
++        memory.add(DELTA as usize).cast::<[f32; 4]>().write([0.; 4]);
++    }
++    let heap = RgfxHeapOverHostMemory {
++        header: header::<RgfxHeapOverHostMemory>(RGFX_CMD_HEAP_OVER_HOST_MEMORY),
++        obj_id: 12,
++        size_bytes: CAP,
++        heap_type: 1,
++        region_offset: BASE,
++        ..Default::default()
++    };
++    assert_eq!(dec.decode(&device, heap.as_bytes()).unwrap(), Ok(()));
++    let buffer = RgfxBufferAtOffset {
++        header: header::<RgfxBufferAtOffset>(RGFX_CMD_BUFFER_AT_OFFSET),
++        obj_id: 2,
++        heap_obj_id: 12,
++        offset: OFFSET,
++        length: 0x10000,
++        ..Default::default()
++    };
++    assert_eq!(dec.decode(&device, buffer.as_bytes()).unwrap(), Ok(()));
++    assert!(
++        dec.entry(2).unwrap().geometry_grant.is_some(),
++        "private input grant"
++    );
++
++    let queue = RgfxQueueCreate {
++        header: header::<RgfxQueueCreate>(RGFX_CMD_QUEUE_CREATE),
++        obj_id: 1,
++        ..Default::default()
++    };
++    assert_eq!(dec.decode(&device, queue.as_bytes()).unwrap(), Ok(()));
++    let lane = Arc::clone(&dec.queue_counts(1).unwrap().lane);
++    let (sink, received) = mpsc::channel();
++    dec.set_completion_sink(Arc::new(move |msg| {
++        sink.send((msg, Instant::now())).unwrap();
++    }));
++    let use_surface = op(
++        RGFX_OP_SURFACE_USE,
++        RgfxOpSurfaceUse {
++            block_offset: BLOCK,
++            cpu_gen: 1,
++            flags: RGFX_SURFACE_USE_WRITES,
++            reserved_14: 0,
++        }
++        .as_bytes(),
++    );
++    let mut initial = use_surface.clone();
++    initial.extend(paint(4, 2, [0; 4], false));
++    let mut second = use_surface;
++    for _ in 0..4 {
++        second.extend(paint(4, 1, [0, 0, W.into(), H.into()], true));
++        second.extend(paint(8, 2, [0, 0, TILE.into(), TILE.into()], true));
++        second.extend(paint(
++            4,
++            1,
++            [x.into(), y.into(), TILE.into(), TILE.into()],
++            true,
++        ));
++    }
++    let mut seq = 100;
++    let mut submit = |ops: &[u8], optimize| {
++        seq += 1;
++        let msg = command_buffer_on(1, seq, ops);
++        let mut owner = dec.sender(Some(0), dec.sinks.clone());
++        mode8::ENABLE_FOR_TEST.set(Some(optimize));
++        let begun = owner
++            .begin_taken(&device, &msg, Some(1), false)
++            .unwrap()
++            .unwrap();
++        mode8::ENABLE_FOR_TEST.set(None);
++        let d = device.clone_ref();
++        let (ready, walked) = mpsc::channel();
++        lane.run(Box::new(move || {
++            crate::entry::run(|| {
++                let started = Instant::now();
++                assert_eq!(
++                    owner.finish_command_buffer(&d, &msg, begun).unwrap(),
++                    Ok(())
++                );
++                let turn = owner.take_turn();
++                drop(owner);
++                drop(turn);
++                ready.send((started.elapsed(), Instant::now())).unwrap();
++            })
++        }));
++        let (cpu, submitted) = walked.recv_timeout(LIMIT).unwrap();
++        let (done, finished) = received.recv_timeout(LIMIT).unwrap();
++        assert_eq!(done.cb_obj_id, seq);
++        assert_eq!(done.status, RGFX_CB_OK);
++        let gpu = done.gpu_end_ns.saturating_sub(done.gpu_start_ns);
++        (
++            cpu.as_nanos(),
++            gpu,
++            finished.saturating_duration_since(submitted).as_nanos(),
++        )
++    };
++    let pixels = || {
++        let (done, downloaded) = mpsc::channel();
++        let failed = done.clone();
++        dec.surface_download(
++            &device,
++            BLOCK,
++            Box::new(move || done.send(true).unwrap()),
++            Box::new(move |_| failed.send(false).unwrap()),
++        );
++        assert!(downloaded.recv_timeout(LIMIT).unwrap());
++        // SAFETY: the completed download wrote the fixture's RAM and no GPU job is in flight.
++        unsafe { std::slice::from_raw_parts(ram.at, len as usize).to_vec() }
++    };
++    submit(&initial, false);
++    submit(&second, false);
++    let reference = pixels();
++    assert_eq!(&reference[..4], &[255, 0, 0, 255]);
++    let at = ((y + 2) as usize * W as usize + x as usize + 2) * 4;
++    assert_eq!(&reference[at..at + 4], &[0, 0, 255, 255]);
++    let before = mode8::HINTS.load(Ordering::Relaxed);
++    submit(&initial, false);
++    submit(&second, true);
++    assert_eq!(
++        mode8::HINTS.load(Ordering::Relaxed) - before,
++        4,
++        "four checked bounds"
++    );
++    assert!(pixels() == reference, "whole-image difference");
++    let aa = std::env::var_os("IDROID_MODE8_AA").is_some();
++    for i in 0..40 {
++        let mut scores = [(0u128, 0u64, 0u128); 2];
++        for mode in [i % 2, (i + 1) % 2] {
++            submit(&initial, false);
++            scores[mode] = submit(&second, mode != 0 && !aa);
++            assert_ne!(
++                scores[mode].1, 0,
++                "expected a GPU timestamp for the render pass"
++            );
++        }
++        println!("MODE8 pair {i} {:?} {:?}", scores[0], scores[1]);
++    }
++
++    // A producer on the same page changes no sampled word. It must still
++    // poison a bounds read until the resource is recreated.
++    let mut writer = op(RGFX_OP_ENCODER_BEGIN_BLIT, &[]);
++    writer.extend(op(
++        reims_vgpu_graphics::ops::blit::RGFX_OP_BLIT_FILL_BUFFER,
++        reims_vgpu_graphics::ops::blit::RgfxBlitOpFillBuffer {
++            buffer_obj_id: 2,
++            range_location: DELTA + 64,
++            range_length: 4,
++            value: 0,
++            ..Default::default()
++        }
++        .as_bytes(),
++    ));
++    writer.extend(op(RGFX_OP_ENCODER_END, &[]));
++    let mut same_command = writer.clone();
++    same_command.extend(&second);
++    let before = mode8::HINTS.load(Ordering::Relaxed);
++    submit(&same_command, true);
++    assert_eq!(
++        mode8::HINTS.load(Ordering::Relaxed),
++        before,
++        "current recording has a writer"
++    );
++    submit(&writer, false);
++    submit(&initial, false);
++    let before = mode8::HINTS.load(Ordering::Relaxed);
++    submit(&second, true);
++    assert_eq!(
++        mode8::HINTS.load(Ordering::Relaxed),
++        before,
++        "written page retains whole fallback"
++    );
++    assert!(pixels() == reference, "fallback image changed");
++}
+diff --git a/crates/reims-vgpu/src/graphics/decode/lane.rs b/crates/reims-vgpu/src/graphics/decode/lane.rs
+index 6a80591416658f2bf249882302325f1f0a2d3c99..f197299cf30a19a8989e5d03dcc89a4ef0b39ff7 100644
+--- a/crates/reims-vgpu/src/graphics/decode/lane.rs
++++ b/crates/reims-vgpu/src/graphics/decode/lane.rs
+@@ -682,6 +682,11 @@ impl Turn {
+         self.lane.state.lock().passed == self.number
+     }
+ 
++    /// A busy lane is not enough evidence to use an optional fast path.
++    pub(crate) fn try_is_next(&self) -> bool {
++        self.lane.state.try_lock().is_some_and(|state| state.passed == self.number)
++    }
++
+     /// Waits, with no lock of the caller's held, for every turn before this one to pass: woken
+     /// once the last of them has.
+     pub(crate) fn wait(&self) {
+@@ -760,6 +765,12 @@ mod tests {
+         let second = lane.turn(false).unwrap();
+         let third = lane.turn(false).unwrap();
+         assert!(first.is_next() && !second.is_next() && !third.is_next());
++        {
++            let _busy = lane.state.lock();
++            assert!(!first.try_is_next(), "an optional check must never wait for the lane");
++        }
++        assert!(first.try_is_next() && !second.try_is_next());
++
+         drop(second);
+         assert!(!third.is_next(), "next with the first not passed");
+         drop(first);
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 41cb30c657023d0359c7f771fdeb74787fa6b401..4a19ab5bc8ddd5c743640b215950b3a6d3a82b87 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -5911,9 +5911,10 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     }
+                     (None, None) => None,
+                 };
+-                let entry = Entry::of(ObjHandle::Buffer(buffer))
++                let mut entry = Entry::of(ObjHandle::Buffer(buffer))
+                     .over(span)
+                     .with_bytes(bytes);
++                entry.geometry_grant = self.entry_unforced(m.heap_obj_id).and_then(|heap| heap.geometry_grant);
+                 self.store(m.obj_id, entry);
+                 Ok(())
+             }
+@@ -6110,6 +6111,11 @@ impl<P: Platform> GraphicsDecoder<P> {
+                             }
+                         }
+                         entry.shape = shape;
++                        if m.plane == 0 && entry.shape.is_some() {
++                            entry.geometry_grant = span.and_then(|(at, len)| {
++                                self.region.grant_id(context_of(m.obj_id), at, len, true)
++                            });
++                        }
+                         // A present shows the texture over plane 0: the display's view of it
+                         // lives with its entry (`ShownView`).
+                         entry.shown_view = (m.plane == 0).then(Arc::default);
+@@ -6353,6 +6359,11 @@ impl<P: Platform> GraphicsDecoder<P> {
+         let mut entry = Entry::of(ObjHandle::Heap(heap)).over(span).counted(live);
+         entry.listed = listed;
+         entry.ram = ram;
++        if ram.is_none() {
++            entry.geometry_grant = span.and_then(|(at, len)| {
++                self.region.grant_id(context_of(obj_id), at, len, false)
++            });
++        }
+         self.store(obj_id, entry);
+         Ok(())
+     }
+diff --git a/crates/reims-vgpu/src/graphics/decode/tables.rs b/crates/reims-vgpu/src/graphics/decode/tables.rs
+index 8eed2401f17311177731a65dd02e1994183ebafa..6c7a7fb8e924e4543a51bc5913bec47d8cf5259f 100644
+--- a/crates/reims-vgpu/src/graphics/decode/tables.rs
++++ b/crates/reims-vgpu/src/graphics/decode/tables.rs
+@@ -199,6 +199,8 @@ pub(crate) struct Entry<P: Platform> {
+     /// in the heap or over the buffer), with its parent's span. A block is not given out again
+     /// while an object lies in it.
+     pub(crate) span: Option<(u64, u64)>,
++    /// Generation of a private heap or cached colour target's BAR2 grant.
++    pub(super) geometry_grant: Option<u64>,
+     /// Where a texture over an IOSurface plane lies in its buffer: what a video encoder's picture
+     /// is written through.
+     pub(crate) place: Option<PlanePlace>,
+@@ -291,6 +293,7 @@ impl<P: Platform> Entry<P> {
+             handle,
+             own_block: None,
+             span: None,
++            geometry_grant: None,
+             place: None,
+             queue: None,
+             ram: None,
+@@ -1235,6 +1238,16 @@ impl<P: Platform> View<P> {
+         &self.context
+     }
+ 
++    /// A speculative lookup may populate the same pinned view, but won't wait.
++    pub(super) fn geometry_entry(&self, id: u64) -> Option<&Entry<P>> {
++        if !self.found(id) {
++            let tables = self.context.tables.try_read()?;
++            let found = tables.find(id, self.at)?;
++            self.seen.try_borrow_mut().ok()?.insert(id, Some(found));
++        }
++        self.get(id)
++    }
++
+     /// The entry of `id` the view sees: looked up in what the view found and changed with one
+     /// hash of `id`, which the table's answer then goes in at.
+     pub(crate) fn get(&self, id: u64) -> Option<&Entry<P>> {
