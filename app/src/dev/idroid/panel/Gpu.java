@@ -102,6 +102,15 @@ final class Gpu {
         return "SM6475".equalsIgnoreCase(soc);
     }
 
+    // The macOS cross-window drag comparison on this tablet showed fewer long
+    // frames with Reader on the stock driver (docs/gpu/xring-o3-reader-comparison.md).
+    // Leave the other guests and driver attempts on the library's automatic path.
+    static boolean preferReader(Device guest, Attempt attempt, String device, String model) {
+        return guest == Device.MAC && attempt.driver == Driver.SYSTEM
+                && attempt.probe == Probe.YES && !attempt.adapt && !attempt.small
+                && ("yingtian".equalsIgnoreCase(device) || "M367FC".equalsIgnoreCase(model));
+    }
+
     /**
      * Whether RenderBox GPU rendering (RB_DISABLE_GPU=0) is enabled by default for a boot attempt:
      * requires the full Vulkan runtime floor (not small-floor or the 1.3 adapter) on the device's
@@ -269,6 +278,8 @@ final class Gpu {
                 if (device == Device.VISION) Collections.addAll(cmd,
                         "--env", "IDROID_SHARED_TEXTURES=1",
                         "--env", "IDROID_VISION_MONO=1");
+                if (preferReader(device, a, android.os.Build.DEVICE, android.os.Build.MODEL))
+                    Collections.addAll(cmd, "--display-route", "reader");
                 cmd.addAll(hostFlags(home));
                 PhoneDisplay drawn = displayForAttempt(a, display, lighter, autoQuality);
                 // The pictures are the guest's panel (--mode): the app lays the panel out by

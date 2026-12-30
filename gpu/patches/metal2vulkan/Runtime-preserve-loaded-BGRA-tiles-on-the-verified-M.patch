@@ -1,0 +1,753 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Tue, 22 Dec 2026 05:24:50 +0800
+Subject: [PATCH] Runtime: preserve loaded BGRA tiles on the verified Mali
+ r56p0 build
+
+Reproduce with the WindowServer damage cases in docs/MALI-R56P0-LOAD.md. A paired transfer read found new zero pixels above the requested scissor on an uninterrupted LOAD/STORE pass. For those shared buffer-backed attachments, snapshot the aligned region to the texture shadow and seed the tile before the first user draw. This costs an extra copy and draw on the affected DDK.
+
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs     |   5 +
+ .../metal2vulkan-runtime/src/driver_bugs.rs   |   8 +
+ crates/metal2vulkan-runtime/src/floor.rs      |   2 +
+ crates/metal2vulkan-runtime/src/own.rs        |  58 ++++-
+ .../src/render_encoder.rs                     | 229 +++++++++++++++++-
+ .../metal2vulkan-runtime/src/render_pass.rs   |   9 +
+ .../src/tests/driver_bugs.rs                  |   7 +-
+ crates/metal2vulkan/src/pipeline/mod.rs       |   2 +-
+ crates/metal2vulkan/src/pipeline/own.rs       |  20 +-
+ .../metal2vulkan/src/pipeline/own/samples.rs  |  35 ++-
+ docs/MALI-R56P0-LOAD.md                       |  26 ++
+ 11 files changed, 366 insertions(+), 35 deletions(-)
+ create mode 100644 docs/MALI-R56P0-LOAD.md
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 74c7051f160bd21047dc32532fbe5e46aca58560..ef703361bdad1f1a41523a9fb4c2a82ed80cd575 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -317,6 +317,8 @@ pub(crate) struct Core {
+     /// The completion side's threads beside its two, each until one after it starts or the teardown
+     /// joins it ([`stand_by`]).
+     standbys: Mutex<Vec<Runner>>,
++    /// Reload shared BGRA8 tiles from their shadow before partial updates.
++    pub(crate) separate_bgra_load: bool,
+     /// Whether a command buffer binds sets 1 and 2 again before a draw or a dispatch recorded
+     /// after one of their elements was written (`Arrays::writes`): on Qualcomm's driver
+     /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`), whose commands read an update-after-bind set as it
+@@ -1263,6 +1265,9 @@ impl Device {
+             unified_memory,
+             standbys: Mutex::new(Vec::new()),
+             render_area_granularity,
++            separate_bgra_load: capabilities
++                .driver_bugs
++                .contains(&floor::DriverBug::SeparateBgraLoad),
+             rebinds_arrays,
+             adreno_drain_compute_bda,
+             counters,
+diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+index 1fc3c545be36552c7ffce6f1b0b9602d71e4bed3..8d695b593e1b17a5cecb0840e879fe6b35ceeed7 100644
+--- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
+@@ -529,6 +529,14 @@ const ROWS: &[Row] = rows! {
+         repro: "docs/MALI-R56P0-COMPRESSION.md",
+         dies: "mali_r56p0_compression_matches_the_tested_build",
+     },
++    DriverBug {
++        bug: DriverBug::SeparateBgraLoad,
++        driver: vk::DriverId::ARM_PROPRIETARY,
++        versions: 0x0e00_0000..0x0e00_0001,
++        driver_info_exact: "v1.r56p0-15bet0.62068c9e2b6dab93feff4ddf773d9a12",
++        repro: "docs/MALI-R56P0-LOAD.md",
++        dies: "mali_r56p0_compression_matches_the_tested_build",
++    },
+     // ARM Mali proprietary driver (reproduced on Xiaomi Pad 7S Pro / XRing O1 / Immortalis-G925,
+     // driverVersion 0x0c401000, Android 17): skipping cache maintenance on runtime-allocated Shared
+     // MTLHeaps declared via use_heap produces flashing black tiles during rapid System Settings
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 4e432d9c9e2f40a51da0588362c49ff3fefacdb6..391d0c1181fcc7f16e892c9bef361711682a57c6 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1733,6 +1733,8 @@ pub enum DriverBug {
+     /// EXTENDED_USAGE | STORAGE` via `ImageQuery` for formats that natively support
+     /// `STORAGE_IMAGE` to keep those images uncompressed without violating view usage rules.
+     OptimalColorAfbc,
++    /// Partial colour draws lose untouched pixels in loaded BGRA tiles.
++    SeparateBgraLoad,
+     /// Runtime-allocated non-coherent Shared heaps declared via `use_heap` require full cache
+     /// maintenance during rapid compositing/scrolling; direct host-pointer imports keep
+     /// declaration tracking unchanged.
+diff --git a/crates/metal2vulkan-runtime/src/own.rs b/crates/metal2vulkan-runtime/src/own.rs
+index b3ad8e4052ff07ad4de35e3aa4dcbf252a2c460a..d335c11b38284cc2011406d233315852dedb66b1 100644
+--- a/crates/metal2vulkan-runtime/src/own.rs
++++ b/crates/metal2vulkan-runtime/src/own.rs
+@@ -124,12 +124,19 @@ impl SampleRun {
+     }
+ }
+ 
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum ColorDraw {
++    Planes(YCbCrDraw),
++    // All eligible passes have the same compatible subpass on the device.
++    BgraLoad,
++}
++
+ /// A device's own kernels and draws made so far: each with its modules and its pipeline.
+ #[derive(Default)]
+ pub(crate) struct OwnKernels {
+     made: Mutex<Vec<(OwnKernel, vk::ShaderModule, vk::Pipeline)>>,
+     drawn: Mutex<Vec<(DrawKey, [vk::ShaderModule; 2], vk::Pipeline)>>,
+-    ycbcr: Mutex<Vec<(YCbCrDraw, [vk::ShaderModule; 2], vk::Pipeline)>>,
++    colors: Mutex<Vec<(ColorDraw, [vk::ShaderModule; 2], vk::Pipeline)>>,
+     levels: Mutex<Vec<(LevelKey, [vk::ShaderModule; 2], vk::Pipeline)>>,
+     /// Made at the first use ([`OwnKernels::reads`]).
+     reads: Mutex<Option<Reads>>,
+@@ -342,6 +349,7 @@ fn draw_pipeline(
+     core: &Core,
+     words: &OwnDrawModules,
+     states: DrawStates<'_>,
++    pass: Option<&crate::render_pass::Object>,
+ ) -> Result<([vk::ShaderModule; 2], vk::Pipeline), Error> {
+     let vertex = module(core, &words.vertex)?;
+     let fragment = match module(core, &words.fragment) {
+@@ -394,8 +402,11 @@ fn draw_pipeline(
+         .depth_stencil_state(&states.depth_stencil)
+         .color_blend_state(&blend)
+         .dynamic_state(&dynamic)
+-        .layout(states.layout)
+-        .push_next(&mut rendering);
++        .layout(states.layout);
++    let info = match pass {
++        Some(pass) => info.render_pass(pass.handle()).subpass(0),
++        None => info.push_next(&mut rendering),
++    };
+     let call = "vkCreateGraphicsPipelines";
+     let (format, samples) = states.of;
+     let key = (Key::of(&words.vertex).with(Key::of(&words.fragment)))
+@@ -521,7 +532,7 @@ impl OwnKernels {
+             },
+             layout: core.layout,
+         };
+-        let (modules, pipeline) = draw_pipeline(core, &words, states)?;
++        let (modules, pipeline) = draw_pipeline(core, &words, states, None)?;
+         drawn.push((key, modules, pipeline));
+         waited(core, began);
+         Ok(pipeline)
+@@ -530,13 +541,37 @@ impl OwnKernels {
+     /// Fullscreen helper pipeline for [`YCbCrDraw`] (`RGB8_444_2P` and `RGB8_420_2P` render target
+     /// load/store, and the converted formats' loads).
+     pub(crate) fn ycbcr_draw(&self, core: &Core, draw: YCbCrDraw) -> Result<vk::Pipeline, Error> {
+-        let mut list = lock(&self.ycbcr);
++        self.color_draw(core, ColorDraw::Planes(draw), None)
++    }
++
++    /// A single BGRA8 output, one sample, no depth or resolves, subpass zero.
++    pub(crate) fn bgra_load(
++        &self,
++        core: &Core,
++        pass: &crate::render_pass::Object,
++    ) -> Result<vk::Pipeline, Error> {
++        self.color_draw(core, ColorDraw::BgraLoad, Some(pass))
++    }
++
++    fn color_draw(
++        &self,
++        core: &Core,
++        draw: ColorDraw,
++        pass: Option<&crate::render_pass::Object>,
++    ) -> Result<vk::Pipeline, Error> {
++        let mut list = lock(&self.colors);
+         if let Some(&(_, _, pipeline)) = list.iter().find(|(held, ..)| *held == draw) {
+             return Ok(pipeline);
+         }
+         let began = host_time();
+-        let words = own_ycbcr_draw(draw, core.translator.profile()).map_err(Error::translation)?;
++        let profile = core.translator.profile();
++        let words = match draw {
++            ColorDraw::Planes(kind) => own_ycbcr_draw(kind, profile),
++            ColorDraw::BgraLoad => metal2vulkan::pipeline::own_color_load(profile),
++        }.map_err(Error::translation)?;
+         let (formats, layout): (&[vk::Format], _) = match draw {
++            ColorDraw::BgraLoad => (&[vk::Format::B8G8R8A8_UNORM], core.layout),
++            ColorDraw::Planes(draw) => match draw {
+             YCbCrDraw::StoreRgb84442p => {
+                 (&[vk::Format::R8_UNORM, vk::Format::R8G8_UNORM], core.layout)
+             }
+@@ -546,6 +581,7 @@ impl OwnKernels {
+                 &[vk::Format::R16G16B16A16_SFLOAT],
+                 core.planes_layout.unwrap_or(core.layout),
+             ),
++            },
+         };
+         let states = DrawStates {
+             of: (vk::Format::UNDEFINED, vk::SampleCountFlags::TYPE_1),
+@@ -556,7 +592,7 @@ impl OwnKernels {
+             dynamic: &[],
+             layout,
+         };
+-        let (modules, pipeline) = draw_pipeline(core, &words, states)?;
++        let (modules, pipeline) = draw_pipeline(core, &words, states, pass)?;
+         list.push((draw, modules, pipeline));
+         waited(core, began);
+         Ok(pipeline)
+@@ -587,7 +623,7 @@ impl OwnKernels {
+             dynamic: &[],
+             layout: core.layout,
+         };
+-        let (modules, pipeline) = draw_pipeline(core, &words, states)?;
++        let (modules, pipeline) = draw_pipeline(core, &words, states, None)?;
+         list.push((key, modules, pipeline));
+         waited(core, began);
+         Ok(pipeline)
+@@ -611,18 +647,18 @@ impl OwnKernels {
+             }
+             core.counters.fall(Gauge::Pipelines);
+         }
+-        let (mut drawn, mut ycbcr) = (lock(&self.drawn), lock(&self.ycbcr));
++        let (mut drawn, mut colors) = (lock(&self.drawn), lock(&self.colors));
+         let drawn = drawn
+             .drain(..)
+             .map(|(_, modules, pipeline)| (modules, pipeline));
+-        let ycbcr = ycbcr
++        let colors = colors
+             .drain(..)
+             .map(|(_, modules, pipeline)| (modules, pipeline));
+         let mut levels = lock(&self.levels);
+         let levels = levels
+             .drain(..)
+             .map(|(_, modules, pipeline)| (modules, pipeline));
+-        for (modules, pipeline) in drawn.chain(ycbcr).chain(levels) {
++        for (modules, pipeline) in drawn.chain(colors).chain(levels) {
+             // SAFETY: the caller's contract.
+             unsafe {
+                 core.device.destroy_pipeline(pipeline, None);
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index bf09c95c230a1d3b99117e64d8789661de164dfb..6c01a1a7f3dc6fafb0de94c6b236dd1d8beb3789 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -4537,7 +4537,7 @@ impl RenderCommandEncoder {
+         if mode == VisibilityResultMode::Disabled {
+             // A mode's query ends inside the rendering, begun for it where no draw began it.
+             if self.results.open() {
+-                self.rendering();
++                self.rendering()?;
+             }
+             // SAFETY: the command buffer is inside the pass's rendering where a segment is open,
+             // and keeps the query's pool until it retires.
+@@ -4568,7 +4568,7 @@ impl RenderCommandEncoder {
+         let query = self.building().take_query()?;
+         // The mode before ends inside the rendering, begun for it where no draw began it.
+         if self.results.open() {
+-            self.rendering();
++            self.rendering()?;
+         }
+         let building = recording(&mut self.building);
+         let counted = mode == VisibilityResultMode::Counting;
+@@ -5183,7 +5183,7 @@ impl RenderCommandEncoder {
+     /// many instances as its clip leaves, and where that is one the path went missing.
+     fn order_fetch_split(&mut self, hazards: u32) -> Result<u32, Error> {
+         // The first split must order the load even before the first draw has begun rendering.
+-        self.rendering();
++        self.rendering()?;
+         if self.drew {
+             self.shadowed.iter_mut().for_each(Shadowed::barrier);
+         }
+@@ -5374,7 +5374,7 @@ impl RenderCommandEncoder {
+         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+         // Before its attachments' layouts change below, which the next begin names.
+         if (moves.iter()).any(|m| m.to == looped && self.pass.clears(m.image)) {
+-            self.rendering();
++            self.rendering()?;
+         }
+         // Begin the primary with the original layouts before changing
+         // any of them for the rendering that follows the barrier.
+@@ -5566,7 +5566,7 @@ impl RenderCommandEncoder {
+             return Ok(());
+         }
+         if self.pass.clears_aspects(still & !was) {
+-            self.rendering();
++            self.rendering()?;
+         }
+         let place = |pass: &Pass| {
+             let target = (pass.depth.as_ref()).or(pass.stencil.as_ref());
+@@ -7338,7 +7338,7 @@ impl RenderCommandEncoder {
+                 self.secondary = true;
+             }
+         }
+-        self.rendering();
++        self.rendering()?;
+         // A read in place through input attachments pays its barrier inside the rendering, which
+         // the pass's first draw began here, where something wrote what it reads with no barrier
+         // since: a colour the load cleared, or a colour attachment's read (`[[color(n)]]`, or the
+@@ -10540,16 +10540,25 @@ impl RenderCommandEncoder {
+     /// what its load clears ([`interrupt`](Self::interrupt)), and at the encoder's end where it
+     /// owes one. Until then the encoder's work records ahead of it, and an encoder that owes none
+     /// records none (`Metrics::renderings_not_begun`).
+-    fn rendering(&mut self) {
+-        self.begin_rendering(false);
++    fn rendering(&mut self) -> Result<(), Error> {
++        if self.begun {
++            return Ok(());
++        }
++        self.flush_away();
++        let preload = self.stage_preload()?;
++        self.begin_rendering(false, preload);
++        Ok(())
+     }
+ 
+     /// Only the end of a drawless pass knows its final stores up front.
+-    fn begin_rendering(&mut self, final_store: bool) {
++    fn begin_rendering(
++        &mut self,
++        final_store: bool,
++        preload: Option<(vk::Pipeline, vk::Rect2D, u64)>,
++    ) {
+         if self.begun {
+             return;
+         }
+-        self.flush_away();
+         self.begun = true;
+         // A secondary inherits the rendering. Its primary begins it in execute_secondary.
+         if final_store && !self.discard.is_empty() {
+@@ -10588,6 +10597,9 @@ impl RenderCommandEncoder {
+                     building.depths_cleared.push(depth.texture.clone());
+                 }
+             }
++            if let Some((p, a, block)) = preload {
++                self.draw_preload(p, a, block);
++            }
+         }
+         // A clear writes its attachment as a colour attachment (vkspec 1.4.366, 8.5, Render Pass
+         // Load Operations). Vulkan orders it before the accesses of the sample "via that attachment
+@@ -10605,6 +10617,166 @@ impl RenderCommandEncoder {
+         }
+     }
+ 
++    /// A LOAD on an affected shared colour attachment can lose the untouched
++    /// part of a tile. Snapshot the exact current region into its existing
++    /// shadow before beginning the pass. No earlier frame is consulted.
++    fn stage_preload(&mut self) -> Result<Option<(vk::Pipeline, vk::Rect2D, u64)>, Error> {
++        let pass = &self.pass;
++        if !self.core.separate_bgra_load
++            || self.visibility.is_some()
++            || !pass.discard.is_empty()
++            || pass.colors.len() != 1
++            || pass.depth.is_some()
++            || pass.stencil.is_some()
++            || pass.resolving
++            || pass.layers != 1
++            || !pass.planes.is_empty()
++            || pass.samples != vk::SampleCountFlags::TYPE_1
++            || !self.own_inputs()
++        {
++            return Ok(None);
++        }
++        let Some(t) = pass.colors[0].as_ref() else {
++            return Ok(None);
++        };
++        let tex = &t.texture;
++        let a = &t.attachment;
++        if a.level != 0
++            || a.layer != 0
++            || a.extent != pass.reach
++            || a.format != vk::Format::B8G8R8A8_UNORM
++            || t.load != vk::AttachmentLoadOp::LOAD
++            || t.store != vk::AttachmentStoreOp::STORE
++            || tex.descriptor().storage_mode != crate::StorageMode::Shared
++            || tex.copied_over().is_none()
++            || tex.descriptor().pixel_format != crate::PixelFormat::BGRA8Unorm
++            || tex.swizzled()
++            || t.layout != vk::ImageLayout::GENERAL
++            || t.stand_in.is_some()
++            || t.ycbcr.is_some()
++            || tex.descriptor().texture_type != crate::TextureType::Type2D
++        {
++            return Ok(None);
++        }
++        let index = tex.second_resource_id().index;
++        if index == 0 {
++            return Ok(None);
++        }
++        let Some(shadow) = tex.shadow()? else {
++            return Ok(None);
++        };
++        let objects = pass
++            .objects
++            .as_ref()
++            .expect("own inputs have a render pass");
++        let (p, area) = objects.bgra_load(pass)?;
++        let block = self
++            .building
++            .as_mut()
++            .expect("recording an encoder")
++            .write_ring(&index.to_le_bytes())?;
++        let core = &self.core;
++        let src = core.home(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
++        let dst = core.home(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
++        let read = core.home(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
++        let range = t.range();
++        let pre = [
++            t.barrier(t.layout, src),
++            layout_barrier(shadow, range, read, dst),
++        ];
++        let post = [
++            t.barrier(src, t.layout),
++            layout_barrier(shadow, range, dst, read),
++        ];
++        let offset = vk::Offset3D {
++            x: area.offset.x,
++            y: area.offset.y,
++            z: 0,
++        };
++        let extent = vk::Extent3D {
++            width: area.extent.width,
++            height: area.extent.height,
++            depth: 1,
++        };
++        let layer = vk::ImageSubresourceLayers::default()
++            .aspect_mask(vk::ImageAspectFlags::COLOR)
++            .layer_count(1);
++        let copy = vk::ImageCopy::default()
++            .src_subresource(layer)
++            .dst_subresource(layer)
++            .src_offset(offset)
++            .dst_offset(offset)
++            .extent(extent);
++        let dev = &core.device;
++        // SAFETY: the command is outside rendering. The kept texture owns its
++        // shadow. Both cover this level and layer and return to their layouts
++        // before any draw reads them. The copied texels are identical, so
++        // existing clean ranges in the shadow tracker stay valid.
++        unsafe {
++            dev.cmd_pipeline_barrier2(
++                self.command,
++                &vk::DependencyInfo::default().image_memory_barriers(&pre),
++            );
++            dev.cmd_copy_image(self.command, a.image, src, shadow, dst, &[copy]);
++            dev.cmd_pipeline_barrier2(
++                self.command,
++                &vk::DependencyInfo::default().image_memory_barriers(&post),
++            );
++        }
++        Ok(Some((p, area, block)))
++    }
++
++    /// Seed the whole aligned area, even where the first real draw is clipped.
++    fn draw_preload(&mut self, p: vk::Pipeline, a: vk::Rect2D, block: u64) {
++        let core = &self.core;
++        let dev = &core.device;
++        let cmd = self.command;
++        let building = self.building.as_mut().expect("recording an encoder");
++        let (bind, first) = building.bind_graphics(core, p, (false, false));
++        let viewport = vk::Viewport {
++            x: a.offset.x as f32,
++            y: a.offset.y as f32,
++            width: a.extent.width as f32,
++            height: a.extent.height as f32,
++            min_depth: 0.,
++            max_depth: 1.,
++        };
++        let push = block.to_le_bytes();
++        // SAFETY: the current compatible pass has one BGRA8 colour. Set 1
++        // contains the shadow, the push word names its ring block, and the
++        // viewport and scissor are confined to the copied area.
++        unsafe {
++            if first {
++                dev.cmd_bind_descriptor_sets(
++                    cmd,
++                    vk::PipelineBindPoint::GRAPHICS,
++                    core.layout,
++                    1,
++                    &[core.arrays.set()],
++                    &[],
++                );
++            }
++            if bind {
++                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, p);
++            }
++            dev.cmd_set_viewport(cmd, 0, &[viewport]);
++            dev.cmd_set_scissor(cmd, 0, &[a]);
++            if building.push_needed(&push) {
++                dev.cmd_push_constants(cmd, core.layout, PUSH_STAGES, 0, &push);
++            }
++            dev.cmd_draw(cmd, 3, 1, 0, 0);
++        }
++        Self::finish_preload(building.dynamic(), &mut self.dirty);
++    }
++
++    // The internal pipeline sets a positive-height viewport and a scissor outside
++    // record_state. Rechecking the encoder alone could skip an application state
++    // identical to the previous encoder's, leaving the preload's draw area active.
++    fn finish_preload(held: &mut crate::dynamic::Dynamic, dirty: &mut u32) {
++        held.forget();
++        *dirty = ALL;
++    }
++
+     /// Whether `copies` and `sides`, before the rendering began, reach an image the rendering's
+     /// begin or end writes: an attachment its load clears, or a resolve texture.
+     fn copies_load(&self, copies: &over::Copies, sides: &over::Sides) -> bool {
+@@ -10802,7 +10974,7 @@ impl RenderCommandEncoder {
+             objects.resume(&self.core)?;
+         }
+         if !self.begun {
+-            self.rendering();
++            self.rendering()?;
+         }
+         self.execute_secondary(false);
+         let building = recording(&mut self.building);
+@@ -11180,7 +11352,8 @@ impl RenderCommandEncoder {
+         if !self.begun {
+             let owes = self.pass.clears_any() || self.pass.resolving || self.results.open();
+             if owes && !self.resolve_loaded() {
+-                self.begin_rendering(true);
++                self.flush_away();
++                self.begin_rendering(true, None);
+             }
+         }
+         // Ending the rendering or resolving the images writes the resolve textures.
+@@ -12845,4 +13018,36 @@ mod scissor_tests {
+             }
+         }
+     }
++
++    #[test]
++    fn preload_between_identical_draws_restores_dynamic_state() {
++        use super::{RenderCommandEncoder, ALL};
++        use ash::vk;
++
++        let mut held = crate::dynamic::Dynamic::default();
++        let mut dirty = 0;
++        let viewport = [vk::Viewport {
++            x: 0.0,
++            y: 600.0,
++            width: 960.0,
++            height: -600.0,
++            min_depth: 0.0,
++            max_depth: 1.0,
++        }];
++        let scissor = [vk::Rect2D::default().extent(vk::Extent2D {
++            width: 960,
++            height: 600,
++        })];
++        assert!(held.viewports_needed(&viewport));
++        assert!(held.scissors_needed(&scissor));
++        assert!(!held.viewports_needed(&viewport));
++        assert!(!held.scissors_needed(&scissor));
++
++        RenderCommandEncoder::finish_preload(&mut held, &mut dirty);
++        assert_eq!(dirty, ALL);
++        assert!(held.viewports_needed(&viewport));
++        assert!(held.scissors_needed(&scissor));
++        assert!(!held.viewports_needed(&viewport));
++        assert!(!held.scissors_needed(&scissor));
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 5348515c3121a58f740d34d832f1432d8a7abb3a..fbc9ca1514b58522616ec38cc807e0270e78f71f 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -942,6 +942,15 @@ pub(crate) struct BegunHeld {
+ }
+ 
+ impl Begun {
++    /// Use precisely the area handed to Vulkan, including the padding around a
++    /// partial update. The caller has excluded discard and resume variants.
++    pub(crate) fn bgra_load(&self, pass: &Pass) -> Result<(vk::Pipeline, vk::Rect2D), Error> {
++        let object = &self.held.begin;
++        let core = &object.core;
++        let area = crate::pass::align_render_area(pass.render_area, object.granularity, pass.reach);
++        Ok((core.own.bgra_load(core, object)?, area))
++    }
++
+     /// The objects its command buffer keeps until it retires.
+     pub(crate) fn held(&self) -> &Arc<BegunHeld> {
+         &self.held
+diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+index f3b6ae5f33388ef25d2ce5f0f1c7f2cc0bc8f960..26d89b5f814b48860ce09e69350e5e154056450e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
++++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
+@@ -178,6 +178,7 @@ fn rows_of(driver: vk::DriverId, version: u32, info: &[u8]) -> &'static [DriverB
+             &[
+                 DriverBug::ShaderTileImageColorRead,
+                 DriverBug::OptimalColorAfbc,
++                DriverBug::SeparateBgraLoad,
+                 DriverBug::RenderingPoolGrowth,
+             ]
+         }
+@@ -376,7 +377,10 @@ fn mali_r56p0_compression_matches_the_tested_build() {
+     let driver = vk::DriverId::ARM_PROPRIETARY;
+     let version = 0x0e00_0000;
+     let afbc = |driver, version, info| {
+-        applying_to(driver, version, info).contains(&DriverBug::OptimalColorAfbc)
++        let bugs = applying_to(driver, version, info);
++        let afbc = bugs.contains(&DriverBug::OptimalColorAfbc);
++        assert_eq!(bugs.contains(&DriverBug::SeparateBgraLoad), afbc);
++        afbc
+     };
+     assert!(afbc(driver, version, MALI_R56P0_XRING_O3));
+     assert!(!afbc(driver, version - 1, MALI_R56P0_XRING_O3));
+@@ -577,6 +581,7 @@ fn applying_reads_vulkan12_driver_info_exact() {
+         [
+             DriverBug::ShaderTileImageColorRead,
+             DriverBug::OptimalColorAfbc,
++            DriverBug::SeparateBgraLoad,
+             DriverBug::RenderingPoolGrowth
+         ]
+     );
+diff --git a/crates/metal2vulkan/src/pipeline/mod.rs b/crates/metal2vulkan/src/pipeline/mod.rs
+index 5319934f777cd54251fcfbbfcdc0cc8fb5bf998b..2c40067ca5b81a494e2466927cc85481687a8ddd 100644
+--- a/crates/metal2vulkan/src/pipeline/mod.rs
++++ b/crates/metal2vulkan/src/pipeline/mod.rs
+@@ -136,7 +136,7 @@ pub use lower_inputs::{
+     VertexFetch, VertexFetchProjection, XrSrgbSamplers, XrSrgbState,
+ };
+ pub use own::{
+-    own_draw, own_kernel, own_level_draw, own_ycbcr_draw, ConvertedLayout, ConvertedPlanes,
++    own_color_load, own_draw, own_kernel, own_level_draw, own_ycbcr_draw, ConvertedLayout, ConvertedPlanes,
+     ExecutionCounts, LevelBlock, LevelSource, LevelTexels, OwnDrawModules, OwnKernel,
+     RangeDispatches, SampleAspect, SampleBytes, SampleWrite, TexelBytes, VisibilityResults,
+     YCbCrDraw, YCbCrStoreBlock,
+diff --git a/crates/metal2vulkan/src/pipeline/own.rs b/crates/metal2vulkan/src/pipeline/own.rs
+index 80884ede29a65a594e8efd7f39d828c2ed1c8a8a..8eba256454d2a47ede1d501e39bad57b5ad902be 100644
+--- a/crates/metal2vulkan/src/pipeline/own.rs
++++ b/crates/metal2vulkan/src/pipeline/own.rs
+@@ -17,8 +17,8 @@ pub use converted::{ConvertedLayout, ConvertedPlanes, YCbCrStoreBlock};
+ pub use dispatches::RangeDispatches;
+ pub use levels::{own_level_draw, LevelBlock, LevelSource, LevelTexels};
+ pub use samples::{
+-    own_draw, own_ycbcr_draw, OwnDrawModules, SampleAspect, SampleBytes, SampleWrite, TexelBytes,
+-    YCbCrDraw,
++    own_color_load, own_draw, own_ycbcr_draw, OwnDrawModules, SampleAspect, SampleBytes,
++    SampleWrite, TexelBytes, YCbCrDraw,
+ };
+ pub use visibility::VisibilityResults;
+ 
+@@ -382,6 +382,22 @@ mod tests {
+         assert!(!profiles.is_empty(), "no committed profile");
+     }
+ 
++    #[test]
++    fn color_load_is_valid_on_every_committed_profile() {
++        let profiles = crate::spirv::testing::committed_profiles().expect("the profiles");
++        let frag = samples::color_fragment(None).expect("the load fragment");
++        for (stem, profile) in &profiles {
++            let modules = super::own_color_load(profile).unwrap_or_else(|e| panic!("{stem}: {e}"));
++            crate::spirv::testing::check_words_valid(
++                &modules.fragment,
++                crate::spirv::testing::requirements(&frag),
++                profile,
++            )
++            .unwrap_or_else(|e| panic!("{stem}: {e}"));
++        }
++        assert!(!profiles.is_empty(), "no committed profile");
++    }
++
+     /// The converted formats' loads, one of each layout, range and matrix.
+     fn converted_loads() -> Vec<YCbCrDraw> {
+         let mut loads = Vec::new();
+diff --git a/crates/metal2vulkan/src/pipeline/own/samples.rs b/crates/metal2vulkan/src/pipeline/own/samples.rs
+index 5275e20a1e65ae16635e8e9153ca8b14fff3fb2a..1645458037add52e66a2b40b6505f05348498a63 100644
+--- a/crates/metal2vulkan/src/pipeline/own/samples.rs
++++ b/crates/metal2vulkan/src/pipeline/own/samples.rs
+@@ -299,11 +299,25 @@ fn loaded(draw: YCbCrDraw) -> Option<(YCbCrFormat, (YCbCrRange, YCbCrMatrix))> {
+     }
+ }
+ 
++/// Full-screen load of one sampled BGRA colour image. The argument block holds
++/// its set 1 sampled-image index, as for the single-image plane stores.
++pub fn own_color_load(profile: &DeviceProfile) -> Result<OwnDrawModules, Error> {
++    Ok(OwnDrawModules {
++        vertex: verified(triangle()?, profile)?,
++        fragment: verified(color_fragment(None)?, profile)?,
++    })
++}
++
+ /// The fragment stage for [`YCbCrDraw`]: fetches at `ivec2(FragCoord.xy)` and maps between RGB
+ /// and the two planes (`Y = G`, `Cb = B`, `Cr = R`); a load reads the planes as a shader's own read
+ /// of such a texture does (`lower::texture::planes::texel`). The 4:2:0 chroma store runs over the
+ /// chroma plane, the other draws over the luma plane.
+ pub(super) fn ycbcr_fragment(draw: YCbCrDraw) -> BResult<TypedModule> {
++    color_fragment(Some(draw))
++}
++
++// None copies one ordinary sampled colour directly. It needs no second plane.
++pub(super) fn color_fragment(draw: Option<YCbCrDraw>) -> BResult<TypedModule> {
+     let mut mb = ModuleBuilder::new();
+     let t = types(&mut mb)?;
+     let vec4 = mb.ty(Type::Vector {
+@@ -346,7 +360,7 @@ pub(super) fn ycbcr_fragment(draw: YCbCrDraw) -> BResult<TypedModule> {
+         StorageClass::UniformConstant,
+         images,
+     )?;
+-    let load = loaded(draw);
++    let load = draw.and_then(loaded);
+     let planes_heap = match load {
+         Some(_) => Some(mb.resource(
+             ResourceSlot {
+@@ -363,13 +377,10 @@ pub(super) fn ycbcr_fragment(draw: YCbCrDraw) -> BResult<TypedModule> {
+     let push = mb.push_global()?;
+     let frag_coord = mb.builtin(crate::spv::BuiltIn::FragCoord, IoDir::Input, vec4)?;
+     let out0 = mb.fixed_io(0, IoDir::Output, vec4, false)?;
+-    let out1 = match draw {
+-        YCbCrDraw::StoreRgb84442p => Some(mb.fixed_io(1, IoDir::Output, vec4, false)?),
+-        YCbCrDraw::LoadRgb84442p
+-        | YCbCrDraw::StoreRgb84202pLuma
+-        | YCbCrDraw::StoreRgb84202pChroma
+-        | YCbCrDraw::LoadRgb84202p
+-        | YCbCrDraw::LoadConverted(_) => None,
++    let out1 = if matches!(draw, Some(YCbCrDraw::StoreRgb84442p)) {
++        Some(mb.fixed_io(1, IoDir::Output, vec4, false)?)
++    } else {
++        None
+     };
+     let mut fb = mb.function(void)?;
+     let push = fb.module().global_value(push)?;
+@@ -407,6 +418,14 @@ pub(super) fn ycbcr_fragment(draw: YCbCrDraw) -> BResult<TypedModule> {
+         fb.glsl(GlslOp::NMin, &[v, one_f])
+     };
+     let out0 = fb.module().global_value(out0)?;
++    let Some(draw) = draw else {
++        let rgba = fetch(&mut fb, img0, x, y)?;
++        fb.store(out0, rgba, MemAccess::default())?;
++        fb.ret(None)?;
++        let f = fb.finish()?;
++        mb.entry(ExecModel::Fragment, f, Vec::new())?;
++        return mb.finalize();
++    };
+     // A load's four `f32` lanes, which it rounds to the `half`s its image holds.
+     let lanes4 = Form {
+         held: Held::Float(FloatFmt::F32),
+diff --git a/docs/MALI-R56P0-LOAD.md b/docs/MALI-R56P0-LOAD.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3f2a7c6a3319e06ca6162ef3b776a759e3e464c
+--- /dev/null
++++ b/docs/MALI-R56P0-LOAD.md
+@@ -0,0 +1,26 @@
++<!-- SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later -->
++# Partial BGRA colour updates lose old pixels on r56p0
++
++On M367FC, Arm proprietary 0x0e000000, driverInfo
++v1.r56p0-15bet0.62068c9e2b6dab93feff4ddf773d9a12, use the iDroid macOS
++27.2.1 desktop, copied IOSurfaces, native Vulkan, 2560 by 1706.
++Keep the image pool and compression changes fixed. Drag Photos over another
++window and back repeatedly, then leave it idle. Inspect the two shared BGRA
++display images for transparent strips. The failure is intermittent.
++
++In the failing build sample the image with transfer reads immediately before
++and after the same LOAD/STORE render pass. For a damage hint at (1573,237),
++344 by 63, both rows 224 and 236 changed from no zero pixels to 352 zeros at
++x in [1568,1920). This pass had no interruption. Two more examples were a
++46 by 46 hint at (982,302) and a 58 by 63 hint at (1026,329), with 64 lost
++pixels starting at x=960 and x=1024 in the rows above each hint. Separate
++image barriers, a leading empty subpass and removing area narrowing all
++reproduced. A standalone scissor-only draw did not reproduce the desktop
++workload. The driver's internal cause is unknown.
++
++For eligible single shared buffer-backed BGRA8 targets, copy the aligned
++render area to the attachment's existing shadow and seed the tile from that
++snapshot before application draws. A first draw reading the same attachment
++as an input instead produced larger holes. Restrict this extra copy and draw
++to the observed build. They cost bandwidth, especially on full-area passes.
++Retest the original path before extending the match to any other driver.

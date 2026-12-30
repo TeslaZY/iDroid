@@ -11,16 +11,17 @@ from collections import Counter
 MAX_INT64 = (1 << 63) - 1
 
 
-def frames(lines):
+def frames(lines, *, allow_period_changes=False):
     """Keep the first presentation of each ready buffer and one frame per refresh."""
-    period, pairs = presentations(lines)
+    period, pairs = presentations(lines, allow_period_changes=allow_period_changes)
     return period, [shown for shown, _ in pairs]
 
 
-def presentations(lines):
-    """Pair each new presentation with its buffer's ready time, when unambiguous."""
+def presentations(lines, *, allow_period_changes=False):
+    """Pair presentations with SF's third timestamp. Mixed captures have no single period."""
     ready_at = {}
     period = None
+    mixed = False
     windows = []
     first = {}
     for number, line in enumerate(lines, 1):
@@ -37,7 +38,9 @@ def presentations(lines):
             if not 0 < fields[0] <= MAX_INT64:
                 raise ValueError(f"line {number}: display period must be a positive signed 64-bit integer")
             if period is not None and fields[0] != period:
-                raise ValueError(f"line {number}: display period changed from {period} to {fields[0]}")
+                if not allow_period_changes:
+                    raise ValueError(f"line {number}: display period changed from {period} to {fields[0]}")
+                mixed = True
             period = fields[0]
             windows.append(set())
             continue
@@ -63,7 +66,7 @@ def presentations(lines):
     times = sorted(set(first.values()))
     if len(times) < 2:
         raise ValueError("fewer than two frames")
-    return period, [(shown, ready_at[shown]) for shown in times]
+    return (None if mixed else period), [(shown, ready_at[shown]) for shown in times]
 
 
 def report(period, times):

@@ -201,8 +201,9 @@ extern bool (*g_path_of_id)(int32_t fsid, uint64_t ino, char* out, size_t cap);
 // no_link_anywhere, when true, applies the same restriction for explicit flags such as
 // FSOPT_NOFOLLOW_ANY. A path that begins "/.vol/FSID/OBJID" names that object, as XNU's namei
 // reads it (CONFIG_VOLFS); an id that names nothing in the process's root is left as it is.
+// beneath also confines lookup to its starting directory.
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out = nullptr,
-            const char* base_guest = nullptr, bool no_link_anywhere = false);
+            const char* base_guest = nullptr, bool no_link_anywhere = false, bool beneath = false);
 // Like resolve(), and also gives the final component's lstat metadata, where the walk took
 // one that is not a link, so the caller need not stat the same file again. have_st says
 // whether it did. missing says that the walk found nothing there, for the same reason (never
@@ -217,7 +218,7 @@ uint64_t cached_sealed_directory_inode(const char* guest);
 
 // Resolved host paths. After link fails, return the Linux errno or zero for
 // a shared WebKit cache body (NetworkCache on iOS, WebKitCache on macOS),
-// /private/var/jb backups, same-directory target-derived `.tmp`, `.<uuid>`, or `_partial` staged
+// /private/var/jb backups, same-directory target-derived `.tmp`, `.<uuid>`, `, `_partial`, or Kimi Work publishing suffixes staged
 // publication, or an app data container's tmp/ file published into a
 // Shared/AppGroup container or elsewhere under the same app data container's
 // tmp/. The staged `.tmp` and temporary-container copy fallbacks assume the

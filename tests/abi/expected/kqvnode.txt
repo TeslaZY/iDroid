@@ -1,0 +1,24 @@
+invalid descriptor: rc -1 errno 9
+directory create: ident 1 flags 0x21 notes 0x2
+clear drained: count 0
+directory rename: ident 1 flags 0x21 notes 0x2
+file extend: ident 1 flags 0x21 notes 0x6
+file overwrite: ident 1 flags 0x21 notes 0x2
+file truncate: ident 1 flags 0x21 notes 0x8
+file chmod: ident 1 flags 0x21 notes 0x8
+file rename: ident 1 flags 0x21 notes 0x20
+file disabled: count 0
+zero interest while disabled: count 0
+pending suppressed: count 0
+pending on enable: ident 1 flags 0x21 notes 0x6
+changes before mask update: ident 1 flags 0x21 notes 0x6
+replaced mask: count 0
+file unlink: ident 1 flags 0x21 notes 0x11
+file close: count 0
+first watch sees existing change: ident 1 flags 0x21 notes 0x2
+new watch does not replay changes: count 0
+first watch sees child change: ident 1 flags 0x21 notes 0x2
+alias watch sees child change: ident 1 flags 0x21 notes 0x2
+alias keeps watching after first delete: ident 1 flags 0x21 notes 0x2
+deleted watch remains quiet: count 0
+end: reached

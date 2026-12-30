@@ -22,6 +22,7 @@ import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.WindowInsets;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
@@ -63,11 +64,10 @@ final class MacControls extends FrameLayout {
     private static final int HID_LSHIFT = 0xE1;
     private static final int HID_LALT = 0xE2;
     private static final int HID_LGUI = MacKeyMap.HID_LGUI;
-    private static final int HID_RALT = MacKeyMap.HID_RALT;
-    private static final int HID_RGUI = MacKeyMap.HID_RGUI;
     static final String PREFS = "mac-controls", PREF_SWAP_ALT_CMD = "swap-alt-cmd";
     static final String PREF_KEYBOARD_BUTTON = "mac_keyboard_button";
     static final String PREF_TOP_HANDLE = "mac_top_handle";
+    static final String PREF_SHIFT_INPUT_SOURCE = "mac_shift_input_source";
     private static final long AUTO_CLOSE_MS = 180;
 
     private final Supplier<PanelLink> linkSupplier;
@@ -83,6 +83,10 @@ final class MacControls extends FrameLayout {
                     showTopHandle = prefs.getBoolean(PREF_TOP_HANDLE, true);
                     updateOverlayVisibility();
                 }
+                if (key == null || PREF_SHIFT_INPUT_SOURCE.equals(key)) {
+                    cancelShiftTap();
+                    shiftInputSource = prefs.getBoolean(PREF_SHIFT_INPUT_SOURCE, false);
+                }
             };
     private static final long EXTERNAL_BLACKOUT_MS = 15_000L;
     private final InputSink inputSink;
@@ -93,12 +97,14 @@ final class MacControls extends FrameLayout {
     private final TextView toggleBtn;
     private final TextView externalBtn;
     private ImageButton trackpadBtn;
-    private TextView barKeyboardBtn, unicodeBtn, swapAltCmdBtn;
+    private TextView barKeyboardBtn, unicodeBtn;
     private MacInputSource inputSource;
     private boolean unicode;
     private final UnicodeDrain unicodeDrain = new UnicodeDrain();
     private final SparseArray<TextView> latched = new SparseArray<>(4);
     private boolean swapAltCmd;
+    private final MacKeyMap.ShiftTap shiftTap = new MacKeyMap.ShiftTap();
+    private boolean shiftInputSource;
     private boolean showKeyboardButton, showTopHandle, externalDisplayAvailable, externalDisplayActive;
     private boolean barOpen, keyboardOpen, imeVisible;
     private boolean blackedOut, phoneTouchActive, wakingFromBlackout;
@@ -120,9 +126,11 @@ final class MacControls extends FrameLayout {
         this.panelPrefs = context.getSharedPreferences("panel", Context.MODE_PRIVATE);
         this.showKeyboardButton = panelPrefs.getBoolean(PREF_KEYBOARD_BUTTON, true);
         this.showTopHandle = panelPrefs.getBoolean(PREF_TOP_HANDLE, true);
+        this.shiftInputSource = panelPrefs.getBoolean(PREF_SHIFT_INPUT_SOURCE, false);
         this.swapAltCmd = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getBoolean(PREF_SWAP_ALT_CMD, false);
         this.hideOverlay = MacDesktop.effectiveHideOverlay(MacDesktopPrefs.load(context));
+        this.hardwareKeyboard = hardwareKeyboardPresent(getResources().getConfiguration());
 
         inputSink = new InputSink(context);
         addView(inputSink, new LayoutParams(1, 1, Gravity.TOP | Gravity.START));
@@ -264,9 +272,6 @@ final class MacControls extends FrameLayout {
             tapHid(HID_SPACE, false);
             if (press) sendHid(HID_LGUI, false);
         }));
-        swapAltCmdBtn = keyChip("⌥↔⌘", v -> toggleSwapAltCmd());
-        styleChip(swapAltCmdBtn, swapAltCmd);
-        bar.addView(swapAltCmdBtn);
         bar.addView(keyChip("✕", v -> closeBar()));
         barScroll.addView(bar);
 
@@ -545,6 +550,7 @@ final class MacControls extends FrameLayout {
 
     /** Android may deliver the matching key-up to a different window after focus moves. */
     void releaseAllKeys() {
+        shiftTap.cancel();
         stopUnicode();
         releaseLatchedModifiers();
         canceled.clear();
@@ -555,6 +561,7 @@ final class MacControls extends FrameLayout {
     void inputDeviceRemoved(int deviceId) {
         canceled.removeDevice(deviceId);
         recovered.removeDevice(deviceId);
+        shiftTap.cancelFromDevice(deviceId);
         java.util.BitSet released = pressedKeys.removeDevice(deviceId);
         releasePhysicalKeys(released);
         if (MacKeyMap.HeldKeys.consumesLatch(released)) releaseLatchedModifiers();
@@ -572,6 +579,7 @@ final class MacControls extends FrameLayout {
         panelPrefs.registerOnSharedPreferenceChangeListener(panelPrefChanged);
         showKeyboardButton = panelPrefs.getBoolean(PREF_KEYBOARD_BUTTON, true);
         showTopHandle = panelPrefs.getBoolean(PREF_TOP_HANDLE, true);
+        shiftInputSource = panelPrefs.getBoolean(PREF_SHIFT_INPUT_SOURCE, false);
         updateTrackpadChip();
         updateOverlayVisibility();
         scheduleBlackout();
@@ -580,6 +588,7 @@ final class MacControls extends FrameLayout {
 
     /** Called from MainActivity.dispatchTouchEvent so UP/CANCEL are always observed even when PanelView consumes the gesture. */
     boolean onPhoneTouchBeforeDispatch(MotionEvent ev) {
+        shiftTap.cancel();
         if (!externalDisplayActive || !ev.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
                 || PanelView.isExternalTouchscreen(ev)) return false;
         int action = ev.getActionMasked();
@@ -677,21 +686,30 @@ final class MacControls extends FrameLayout {
     }
 
     void reloadPrefs() {
+        shiftTap.cancel();
         swapAltCmd = getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getBoolean(PREF_SWAP_ALT_CMD, false);
         showKeyboardButton = panelPrefs.getBoolean(PREF_KEYBOARD_BUTTON, true);
         showTopHandle = panelPrefs.getBoolean(PREF_TOP_HANDLE, true);
+        shiftInputSource = panelPrefs.getBoolean(PREF_SHIFT_INPUT_SOURCE, false);
         hideOverlay = MacDesktop.effectiveHideOverlay(MacDesktopPrefs.load(getContext()));
-        styleChip(swapAltCmdBtn, swapAltCmd);
         updateTrackpadChip();
         updateOverlayVisibility();
     }
 
-    void updateHardwareKeyboard(Configuration cfg) {
-        hardwareKeyboard = cfg != null
+    private static boolean hardwareKeyboardPresent(Configuration cfg) {
+        return cfg != null
                 && cfg.keyboard == Configuration.KEYBOARD_QWERTY
                 && cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO;
-        updateOverlayVisibility();
+    }
+
+    void updateHardwareKeyboard(Configuration cfg) {
+        boolean present = hardwareKeyboardPresent(cfg);
+        if (hardwareKeyboard == present) return;
+        shiftTap.cancel();
+        hardwareKeyboard = present;
+        if (present && keyboardOpen) setKeyboardOpen(false);
+        else updateOverlayVisibility();
     }
 
     private void scheduleBlackout() {
@@ -771,23 +789,40 @@ final class MacControls extends FrameLayout {
             if (usage == 0) return;
         }
         if (page == PanelLink.PAGE_KEYBOARD) {
-            keyboardUsage(RAW_KEYBOARD, usage, down);
+            keyboardUsage(RAW_KEYBOARD, usage, down, android.os.SystemClock.uptimeMillis(), false, true);
         } else if (page == PanelLink.PAGE_CONSUMER) {
             PanelLink link = linkSupplier.get();
             if (link != null) link.hidKey(PanelLink.PAGE_CONSUMER, usage, down);
         }
     }
 
-    private void keyboardUsage(int deviceId, int usage, boolean down) {
+    private void keyboardUsage(int deviceId, int usage, boolean down, long eventTime,
+                               boolean canceled, boolean loneShift) {
         if (swapAltCmd) usage = MacKeyMap.swapAltCmdUsage(usage);
         boolean mod = MacKeyMap.isModifier(usage);
+        boolean shift = MacKeyMap.isShift(usage);
+        boolean canSwitch = shift && shiftInputSource && inputSource == null;
+        if (down && !shift) shiftTap.cancel();
+        boolean switchSource = false;
         if (down) {
+            boolean repeat = pressedKeys.pressedBy(deviceId, usage);
+            if (mod && repeat) return;
+            if (canSwitch)
+                shiftTap.press(usage, deviceId, eventTime,
+                        loneShift && !canceled && pressedKeys.isEmpty() && latched.size() == 0);
             if (!pressedKeys.pressOrRepeat(deviceId, usage)) return;
-        } else if (!pressedKeys.release(deviceId, usage)) {
-            return;
+        } else {
+            if (!pressedKeys.release(deviceId, usage)) return;
+            if (canSwitch)
+                switchSource = shiftTap.release(usage, deviceId, eventTime,
+                        ViewConfiguration.getLongPressTimeout(), canceled);
         }
         if (latched.get(usage) == null) sendHid(usage, down);
         if (mod) updateShortcuts();
+        if (switchSource) {
+            PanelLink link = linkSupplier.get();
+            if (link != null) link.tapKeyboardShortcut(HID_LCTRL, HID_SPACE);
+        }
         if (!down && !mod) releaseLatchedModifiers();
     }
 
@@ -817,10 +852,12 @@ final class MacControls extends FrameLayout {
         int code = e.getKeyCode();
         if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN
                 || code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_HOME) {
+            shiftTap.cancel();
             return false;
         }
         int action = e.getAction();
         if (action == KeyEvent.ACTION_MULTIPLE) {
+            shiftTap.cancel();
             String chars = e.getCharacters();
             if (chars != null) {
                 typeText(chars);
@@ -848,7 +885,9 @@ final class MacControls extends FrameLayout {
             // ("darwin" typed as "DARWIN"). Shift is held only around the key it changes.
             boolean soft = (e.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0
                     || e.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD;
-            if (soft && (usage == HID_LSHIFT || usage == MacKeyMap.HID_RSHIFT)) return true;
+            boolean shift = MacKeyMap.isShift(usage);
+            if (soft && shift) return true;
+            if (soft && down) shiftTap.cancel();
             // A soft key is a whole tap at once: held between its down and up (the finger's
             // time on the glass), macOS's own key repeat typed "dddddd" into password
             // fields. The soft keyboard repeats a held key itself (repeat count > 0).
@@ -856,10 +895,12 @@ final class MacControls extends FrameLayout {
                 if (down) tapHid(usage, e.isShiftPressed());
                 return true;
             }
-            keyboardUsage(e.getDeviceId(), usage, down);
+            boolean loneShift = e.getRepeatCount() == 0 && (e.getModifiers() & ~KeyEvent.META_SHIFT_MASK) == 0;
+            keyboardUsage(e.getDeviceId(), usage, down, e.getEventTime(), e.isCanceled(), loneShift);
             return true;
         }
         if (down) {
+            shiftTap.cancel();
             int ch = e.getUnicodeChar();
             if (ch >= 0x20 && ch <= 0x7E) {
                 typeChar((char) ch);
@@ -867,6 +908,10 @@ final class MacControls extends FrameLayout {
             }
         }
         return false;
+    }
+
+    void cancelShiftTap() {
+        shiftTap.cancel();
     }
 
     private TextView modifier(String label, int usage, String description) {
@@ -879,6 +924,7 @@ final class MacControls extends FrameLayout {
     // A one-shot key and a physical key can hold the same HID modifier.
     // Send a release only when neither source is holding it.
     private void setModifier(int usage, TextView button, boolean down) {
+        shiftTap.cancel();
         if (down) latched.put(usage, button);
         else latched.remove(usage);
         if (!pressedKeys.get(usage)) sendHid(usage, down);
@@ -908,20 +954,6 @@ final class MacControls extends FrameLayout {
         String chord = control ? "⌃⌘" : Character.isUpperCase(key) ? "⇧⌘" : "⌘";
         button.setTooltipText(chord + Character.toUpperCase(key));
         return button;
-    }
-
-    private void toggleSwapAltCmd() {
-        releaseLatchedModifiers();
-        canceled.clear();
-        recovered.clear();
-        for (int key : new int[]{HID_LALT, HID_LGUI, HID_RALT, HID_RGUI}) {
-            pressedKeys.clear(key);
-            sendHid(key, false);
-        }
-        swapAltCmd = !swapAltCmd;
-        getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putBoolean(PREF_SWAP_ALT_CMD, swapAltCmd).apply();
-        styleChip(swapAltCmdBtn, swapAltCmd);
     }
 
     private void releaseLatchedModifiers() {

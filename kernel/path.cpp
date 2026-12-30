@@ -428,7 +428,7 @@ bool volfs_name(const char* guest, int32_t* fsid, uint64_t* ino, const char** re
 static int resolve_impl(const char* guest, bool follow_last, char* host_out, char* guest_out,
                         const char* base, bool no_link_anywhere,
                         struct stat* st_out, bool* have_st, bool* missing,
-                        const std::string* croot, bool by_id = true) {
+                        const std::string* croot, bool by_id = true, bool beneath = false) {
   if (have_st) *have_st = false;
   if (missing) *missing = false;
   if (!guest) return darwin::EFAULT_;
@@ -437,9 +437,10 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   size_t plen = strlen(guest);
   if (plen >= kMax) return darwin::ENAMETOOLONG_;
   if (plen == 0) return darwin::ENOENT_;
+  if (beneath && guest[0] == '/') return darwin::ENOTCAPABLE_;
   memcpy(pending, guest, plen);
   pending[plen] = 0;
-  if (g_direct_lookup && !no_link_anywhere && !croot &&
+  if (g_direct_lookup && !no_link_anywhere && !croot && !beneath &&
       direct_lookup(pending, plen, follow_last, tmp, st_out, have_st)) {
     if (guest_out) memcpy(guest_out, pending, plen + 1);
     memcpy(host_out, tmp, g_root_len + plen + 1);
@@ -483,6 +484,9 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     olen = strlen(b);
     memcpy(out, b, olen + 1);
   }
+  // Beneath, the walk never leaves the starting directory (out from here on only descends
+  // from it, or comes back up to it), so a ".." met there is one out of it.
+  const size_t start_len = olen;
   int links = 0;
   size_t pos = 0;
   while (true) {
@@ -501,6 +505,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
       struct stat st;
       if (lstat(tmp, &st) != 0) return darwin::err(errno);
       if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
+      if (n == 2 && beneath && olen <= start_len) return darwin::ENOTCAPABLE_;
       // ".." of the chroot root is the root itself.
       if (n == 2 && !(croot && *croot == std::string_view(out, olen))) pop(out, &olen);
       pos = end;
@@ -603,6 +608,8 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
       if (last && !follow_last) break;
       if (prefixed || no_link_anywhere || ++links > 32) return darwin::ELOOP_;
     }
+  do_rewrite:
+    if (beneath && link[0] == '/') return darwin::ENOTCAPABLE_;
     // New pending = link target + rest of the old pending.
     size_t rest = strlen(pending + pos);
     if (static_cast<size_t>(ln) + rest + 1 >= kMax) return darwin::ENAMETOOLONG_;
@@ -746,9 +753,9 @@ int chroot(const char* guest) {
 }
 
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
-            const char* base, bool no_link_anywhere) {
+            const char* base, bool no_link_anywhere, bool beneath) {
   return resolve_impl(guest, follow_last, host_out, guest_out, base, no_link_anywhere,
-                      nullptr, nullptr, nullptr);
+                      nullptr, nullptr, nullptr, g_chroot.load(std::memory_order_acquire), true, beneath);
 }
 
 int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
@@ -856,6 +863,20 @@ bool is_uuid_suffix(std::string_view s) {
   return true;
 }
 
+// Kimi Work stages a lock as <dst>.publishing-<pid>-<Date.now()>-<uuid>.
+// Match the entire suffix. An arbitrary .publishing-* file may be an ordinary hard link.
+bool publishing_suffix(std::string_view suffix) {
+  constexpr std::string_view marker = ".publishing-";
+  if (!suffix.starts_with(marker)) return false;
+  suffix.remove_prefix(marker.size());
+  const size_t dash = suffix.find('-');
+  if (dash == 0 || dash > 10 || suffix.front() == '0' ||
+      suffix.find_first_not_of("0123456789") != dash) return false;
+  suffix.remove_prefix(dash + 1);
+  return suffix.size() == 13 + 1 + 36 && suffix.front() != '0' && suffix[13] == '-' &&
+         suffix.find_first_not_of("0123456789") == 13 && is_uuid_suffix(suffix.substr(14));
+}
+
 // Matches target-derived sibling temp filenames used for atomic no-clobber publication
 // (`<dst>.tmp`, `<dst>.<suffix>.tmp`, `.<dst>.tmp`, `.<dst>.<suffix>.tmp`, `<dst>.<uuid>`,
 // or `<dst>_partial` -> `<dst>`).
@@ -888,7 +909,7 @@ bool target_derived_tmp_name(std::string_view src_name, std::string_view dst_nam
       src_name.ends_with(kPartial)) {
     return true;
   }
-  return false;
+  return src_name.starts_with(dst_name) && publishing_suffix(src_name.substr(dst_name.size()));
 }
 
 bool staged_tmp_publish_link(const char* src, const char* dst) {

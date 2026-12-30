@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 JAVA = r"""
 class Resize {
-    final Object lock = new Object();
+    final Object lock = new Object(), drawLock = new Object();
     final Object vision = null;
     void cancelVisionInput() { throw new AssertionError("no vision input in this fixture"); }
     boolean surfaceReady = true, surfaceCleared, trackpadDrawn, failed, watch, mac;

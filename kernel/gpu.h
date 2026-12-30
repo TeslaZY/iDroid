@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "gpu_link.h"
+#include "gpu_activity.h"
 
 namespace idroid::gpu {
 
@@ -34,6 +35,11 @@ bool use_record(const char* host_path);
 bool use_host(const char* socket_path);
 // Whether there is a device: the registry has the accelerator only then.
 bool present();
+// Completed guest command buffers, timed by Vulkan. Zero with a recorded
+// device or an older GPU host that supplies no statistics.
+uint64_t utilization(uint64_t now_ns);
+uint64_t task_gpu_ns(int host_pid);
+const gpulink::Activity* activity();
 // The Vulkan vendor and device IDs parsed from the device info's architecture name, if present.
 bool pci_ids(uint32_t* vendor_id, uint32_t* device_id);
 // A recorded accelerator can be enumerated but cannot execute Metal blits.

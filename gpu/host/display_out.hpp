@@ -554,7 +554,7 @@ class DisplayOut {
 
   void record_sent_frame_locked(uint32_t seq, uint32_t swap, bool awaited, bool sure, uint64_t sent_ns,
                                 Route route) {
-    // An offered sink can fall back. Log the route once a frame has been sent.
+    // Only an accepted frame proves which path reached the app. An offered sink can fall back.
     if (last_route_ != route) {
       last_route_ = route;
       say_("the display: delivered seq=%u swap=%u via %s", seq, swap,

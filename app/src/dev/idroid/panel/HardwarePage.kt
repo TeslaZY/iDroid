@@ -3,9 +3,13 @@
 package dev.idroid.panel
 
 import android.Manifest
+import android.content.Intent
+import android.provider.Settings
 import android.content.pm.PackageManager
 import android.os.Build
+import dev.idroid.panel.ui.ChoiceItem
 import dev.idroid.panel.ui.Mark
+import dev.idroid.panel.ui.Option
 import dev.idroid.panel.ui.RowItem
 import dev.idroid.panel.ui.Section
 import dev.idroid.panel.ui.SwitchItem
@@ -24,6 +28,7 @@ internal class HardwarePage(a: SettingsActivity) : SettingsPage(a) {
     override fun sections(): List<Section> = buildList {
         val device = device
         if (device == Device.PHONE) phone()
+        if (device == Device.MAC) mac()
         if (device.ios()) {
             add(Section(
                 listOf(switch(
@@ -67,6 +72,42 @@ internal class HardwarePage(a: SettingsActivity) : SettingsPage(a) {
             ) { CellularLink.toggle(a, it); a.changed() }),
             footer = text(R.string.cellular_status_detail),
         ))
+    }
+
+    private fun MutableList<Section>.mac() {
+        add(Section(listOf(
+            link(R.string.settings_mac_host_wifi, keywords = "wifi 无线网络") {
+                a.openAndroid(Intent(Settings.ACTION_WIFI_SETTINGS))
+            },
+            link(R.string.settings_mac_host_bluetooth, keywords = "bluetooth 蓝牙") {
+                a.openAndroid(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+            },
+        )))
+        val enabled = MicLink.enabled(a)
+        val optedIn = MicLink.optedIn(a)
+        add(Section(buildList {
+            add(SwitchItem(text(R.string.mic_input), optedIn, "microphone audio 录音 麦克风") {
+                MicLink.toggle(a, it)
+                a.changed()
+            })
+            if (enabled && Build.VERSION.SDK_INT >= 31) {
+                val options = MacMicPolicy.Mode.entries
+                val labels = listOf(R.string.mic_system, R.string.mic_auto, R.string.mic_headset)
+                val selected = MicLink.inputMode(a).ordinal
+                add(ChoiceItem(
+                    text(R.string.mic_source), text(labels[selected]),
+                    { labels.map { Option(text(it)) } }, selected,
+                    keywords = "bluetooth microphone 蓝牙耳机 自动切换",
+                ) {
+                    panel.edit().putString(MicLink.INPUT_MODE, options[it].name).apply()
+                    a.changed()
+                })
+            }
+        }, footer = text(when {
+            enabled -> R.string.mic_mac_enabled
+            optedIn -> R.string.mic_revoked
+            else -> R.string.mic_mac_disabled
+        })))
     }
 
     private fun permissions(device: Device) = Section(buildList {

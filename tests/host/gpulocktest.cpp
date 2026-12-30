@@ -181,6 +181,7 @@ struct MockHost {
   std::atomic<bool> blocked_call_entered{false};
   std::atomic<bool> doorbell_seen_while_blocked{false};
   std::atomic<uint64_t> last_surface_flags{UINT64_MAX};
+  std::atomic<bool> waiting_copy{false}, released_copy{false};
   std::atomic<bool> stop{false};
   std::atomic<uint64_t> next_seqno{41};
   std::atomic<int> surface_hold_count{1};
@@ -317,6 +318,12 @@ struct MockHost {
             memcpy(&obj_id, buf.data() + sizeof(gpulink::Request) + 16, sizeof obj_id);
             rp.scalars_out = 1;
             rp.out[0] = (obj_id == ((7ull << 40) | 10ull)) ? 0 : next_seqno.fetch_add(1) + 1;
+          } else if (rq.selector == gpulink::kPrivateSurface && rq.scalars_in == 4 &&
+                     (rq.in[1] == gpulink::kPrivateRead || rq.in[1] == gpulink::kPrivateWriteBack)) {
+            waiting_copy = true;
+            const auto deadline = now_ms() + 2000;
+            while (!released_copy && !stop && now_ms() < deadline) usleep(1000);
+            if (!released_copy) rp.result = -1;
           } else if (rq.selector == 0x109 && rq.scalars_in == 8 && rq.in[4] == 11) {
             registering = true;
             const auto deadline = now_ms() + 3000;
@@ -449,6 +456,9 @@ struct MockHost {
               if (srq.op == gpulink::kMethod && head.seq != 0) {
                 gpulink::Reply srp{};
                 srp.scalars_out = srq.scalars_out;
+                if (srq.selector == gpulink::kPrivateSurface && srq.scalars_in == 4 &&
+                    srq.in[1] == gpulink::kPrivateRelease)
+                  released_copy = true;
                 if (srq.selector == 0x100 && srq.scalars_out >= 5) {
                   srp.out[0] = 7;
                   srp.out[1] = 7ull << 40;
@@ -1085,6 +1095,25 @@ int main() {
                 alloc_r == static_cast<int32_t>(0xE00002BD) && host.refused_allocs.load() == 1,
             "zero Alloc retry deadline refuses immediately without retrying despite live Frees");
     }
+  }
+  for (const auto op : {gpulink::kPrivateRead, gpulink::kPrivateWriteBack}) {
+    host.waiting_copy = false;
+    host.released_copy = false;
+    int32_t acquired = -1;
+    std::thread acquire([&] {
+      const uint64_t args[] = {42, op, 0, 0};
+      std::vector<uint8_t> bytes;
+      acquired = gpu::method(gpu::kBundleClient, gpulink::kPrivateSurface, args, "", 0, {}, bytes);
+    });
+    const auto deadline = now_ms() + 1000;
+    while (!host.waiting_copy && now_ms() < deadline) usleep(1000);
+    const bool waited = host.waiting_copy;
+    const uint64_t release[] = {42, gpulink::kPrivateRelease, 0, 0};
+    std::vector<uint8_t> bytes;
+    const auto result = gpu::method(gpu::kBundleClient, gpulink::kPrivateSurface, release, "", 0, {}, bytes);
+    acquire.join();
+    check(waited && !result && !acquired && host.released_copy,
+          "private IOSurface acquire leaves the ordered channel free for Release");
   }
   gpu::close(gpu::kBundleClient);
 

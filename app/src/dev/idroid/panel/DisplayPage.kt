@@ -218,12 +218,19 @@ internal class DisplayPage(a: SettingsActivity) : SettingsPage(a) {
         val cap = MacDesktop.selectedLocalResolutionIndex(caps, Device.MacResolutionCap.current(a).maxWidth, w, h, dpi)
         val sizes = caps.map {
             val (x, y) = MacDesktop.resolveLocalGeometry(it, w, h, dpi, turned == Device.MacOrientation.PORTRAIT)
-            Option(if (it == 0) text(R.string.settings_mac_resolution_auto_detail, "$x×$y") else "$x×$y")
+            val label = when {
+                it == MacDesktop.LOCAL_NATIVE && maxOf(x, y) > 2560 ->
+                    text(R.string.settings_mac_resolution_native_detail, "$x×$y")
+                it == 0 || it == MacDesktop.LOCAL_NATIVE ->
+                    text(R.string.settings_mac_resolution_auto_detail, "$x×$y")
+                else -> "$x×$y"
+            }
+            Option(label)
         }
         return Section(
             header = text(R.string.phone_display),
             footer = text(R.string.settings_mac_resolution_help),
-            items = listOf(
+            items = listOfNotNull(
                 ChoiceItem(
                     text(R.string.settings_mac_orientation), elsewhere ?: text(turned.label),
                     { orientations.map { Option(text(it.label)) } }, turned.ordinal, enabled = elsewhere == null,
@@ -233,6 +240,10 @@ internal class DisplayPage(a: SettingsActivity) : SettingsPage(a) {
                     text(R.string.settings_mac_resolution), elsewhere ?: sizes[cap].label, { sizes }, cap,
                     enabled = elsewhere == null, keywords = "display resolution scale dpi 分辨率 缩放 显示",
                 ) { Device.MacResolutionCap.fromMaxWidth(caps[it]).save(a); a.changed() },
+                if (ExternalDisplay.supportsIndependent(a)) switch(
+                    R.string.settings_mac_external_independent, ExternalDisplay.INDEPENDENT,
+                    unset = true, keywords = "independent external monitor 独立外屏",
+                ) else null,
             ),
         )
     }

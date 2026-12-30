@@ -92,6 +92,7 @@ internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
     private fun mac(): List<Section> {
         val touch = MacTouchMode.get(panel)
         val capture = KeyboardCapture.enabled(a)
+        val keyboardStatus = KeyboardCapture.status(a)
         return listOf(
             Section(
                 listOf(ChoiceItem(
@@ -105,6 +106,10 @@ internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
                 listOf(
                     switch(R.string.settings_mac_keyboard_button, MacControls.PREF_KEYBOARD_BUTTON, unset = true),
                     switch(R.string.settings_mac_top_handle, MacControls.PREF_TOP_HANDLE, unset = true),
+                    switch(
+                        R.string.settings_mac_shift_input_source, MacControls.PREF_SHIFT_INPUT_SOURCE,
+                        keywords = "shift language input source 中英文 输入法",
+                    ),
                 ),
                 footer = text(R.string.settings_mac_keyboard_ways),
             ),
@@ -115,7 +120,7 @@ internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
                         KeyboardCapture.setEnabled(a, it)
                         a.changed()
                     },
-                    privilege(when (KeyboardCapture.status(a)) {
+                    privilege(when (keyboardStatus) {
                         KeyboardCapture.Status.ROOT -> HostPrivilege.Tier.DIRECT_ROOT
                         KeyboardCapture.Status.SHIZUKU ->
                             if (HostPrivilege.shizukuUid() == 0) HostPrivilege.Tier.SHIZUKU_ROOT
@@ -124,8 +129,12 @@ internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
                     }),
                 ),
                 footer = text(
-                    if (capture && !KeyboardCapture.ready(a)) R.string.settings_mac_capture_keys_needs_bridge
-                    else R.string.settings_mac_capture_keys_on,
+                    when {
+                        capture && keyboardStatus == KeyboardCapture.Status.ADB ->
+                            R.string.settings_priv_status_keyboard_adb
+                        capture && !KeyboardCapture.ready(a) -> R.string.settings_mac_capture_keys_needs_bridge
+                        else -> R.string.settings_mac_capture_keys_on
+                    },
                 ),
             ),
         )

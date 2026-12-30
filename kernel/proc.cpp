@@ -1634,6 +1634,7 @@ void write_safe_mode_marker(const char* culprit, bool exact, uint32_t crashes) {
   char** envp = static_cast<char**>(calloc(nenv + 1, sizeof(char*)));
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
+  sandbox::exec_profile(path_buf, argv);  // sandbox-exec's profile, for its apply
   diskimage::ExecRequest request;
   const bool hdiutil = diskimage::plan_exec(path_buf, argv, request);
   if (hdiutil) snprintf(path_buf, sizeof path_buf, "/bin/sh");

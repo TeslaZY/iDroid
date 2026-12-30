@@ -3930,6 +3930,27 @@ Sys option_result(const uint64_t* a, const T& value) {
   return option_result(a, value, n);
 }
 
+Sys unicast_interface_option(int fd, int domain, int level, bool get, const uint64_t* a) {
+  const bool ipv4 = level == IPPROTO_IP;
+  if (domain != (ipv4 ? AF_INET : AF_INET6)) return Sys::fail(d::EINVAL_);
+  // Linux's unicast options use network byte order. Keep this selection separate
+  // from the listener's host interface binding.
+  const int opt = ipv4 ? IP_UNICAST_IF : IPV6_UNICAST_IF;
+  uint32_t index = 0;
+  if (get) {
+    socklen_t size = sizeof index;
+    if (getsockopt(fd, level, opt, &index, &size) < 0) return Sys::fail(d::err(errno));
+    return option_result(a, host_ifindex_to_guest(ntohl(index)));
+  }
+  if (a[4] < sizeof index) return Sys::fail(d::EINVAL_);
+  if (!copy_in(&index, a[3], sizeof index)) return Sys::fail(d::EFAULT_);
+  const uint32_t host_index = guest_ifindex_to_host(index);
+  if (index && !host_index) return Sys::fail(d::ENXIO_);
+  index = htonl(host_index);
+  if (setsockopt(fd, level, opt, &index, sizeof index) == 0) return Sys::ok();
+  return Sys::fail(errno == EADDRNOTAVAIL ? d::ENXIO_ : d::err(errno));
+}
+
 // XNU getsockopt / sogetoptlock: read the length before consuming SO_ERROR,
 // even though the value copyout may be short, empty or fail. Translate the
 // full host errno before returning its requested prefix.
@@ -4467,6 +4488,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     return Sys::ok();
   }
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
+  if (out_if && domain != AF_INET) return Sys::fail(d::EINVAL_);
   const int darwin_level = level, darwin_opt = opt;
   bool policy = false;       // advisory int Darwin options: set is accepted, get answers 0
   bool uuid_policy = false;  // NECP / delegation uuid_t (16-byte) options
@@ -4652,8 +4674,9 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         return recv_cmsg_option(fd, a, get, IPPROTO_IP, kLinuxIpPktInfo, bit,
                                 kRecvIpPktInfo | kRecvIpDstAddr | kRecvIpIf);
       }
-      case 23:  // Darwin IP_STRIPHDR
       case 25:  // Darwin IP_BOUND_IF (one interface)
+        return unicast_interface_option(fd, domain, level, get, a);
+      case 23:  // Darwin IP_STRIPHDR
       case 69:  // Darwin IP_NO_IFT_CELLULAR
         if (!get) return Sys::ok();
         policy = true;
@@ -4782,9 +4805,10 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 35: opt = kLinuxIpv6RecvTclass; break;  // Darwin IPV6_RECVTCLASS (35, XNU bsd/netinet6/in6.h)
       case kDarwinIpv6Tclass: opt = IPV6_TCLASS; break;
       case kDarwinIpv6HopLimit: opt = kLinuxIpv6HopLimit; break;
+      case 125:  // Darwin IPV6_BOUND_IF
+        return unicast_interface_option(fd, domain, level, get, a);
       case 42:  // Darwin IPV6_USE_MIN_MTU (XNU bsd/netinet6/in6.h)
       case 63:  // Darwin IPV6_PREFER_TEMPADDR
-      case 125: // Darwin IPV6_BOUND_IF
         if (!get) return Sys::ok();
         policy = true;
         break;
@@ -4920,7 +4944,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       // Network.framework associates a connected socket with its NECP path.
       sockaddr_storage peer{};
       socklen_t size = sizeof peer;
-      if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) value = kInterfaceIndex;
+      if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size))
+        value = loopback(peer) ? 1 : kInterfaceIndex;
       else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
     }
     len = sizeof value;
@@ -5359,6 +5384,78 @@ size_t format_dns_agent_plist(char* out, size_t cap) {
   return pos;
 }
 
+enum class LocalRoute { other, loopback, unavailable };
+enum class EndpointRoute { other, loopback, unspecified };
+
+// The address records in XNU's bsd/net/necp.h use Darwin sockaddr layouts.
+EndpointRoute endpoint_route(std::span<const uint8_t> endpoint) {
+  if (endpoint.size() < 2 || endpoint[0] > endpoint.size()) return EndpointRoute::other;
+  switch (endpoint[1]) {
+    case AF_INET:
+      if (endpoint[0] == 16) {
+        uint32_t address;
+        memcpy(&address, endpoint.data() + 4, sizeof address);
+        if (!address) return EndpointRoute::unspecified;
+        if ((ntohl(address) >> 24) == 127) return EndpointRoute::loopback;
+      }
+      break;
+    case 30:  // Darwin AF_INET6
+      if (endpoint[0] == 28) {
+        in6_addr address;
+        memcpy(&address, endpoint.data() + 8, sizeof address);
+        if (IN6_IS_ADDR_UNSPECIFIED(&address)) return EndpointRoute::unspecified;
+        if (IN6_IS_ADDR_LOOPBACK(&address) || (IN6_IS_ADDR_V4MAPPED(&address) && address.s6_addr[12] == 127))
+          return EndpointRoute::loopback;
+      }
+      break;
+  }
+  return EndpointRoute::other;
+}
+
+LocalRoute local_client_route(std::span<const uint8_t> params) {
+  // Client parameter tags from XNU bsd/net/necp.h. The older address record
+  // starts with a prefix byte, whereas an endpoint starts with the address.
+  std::span<const uint8_t> local, remote, local_legacy, remote_legacy;
+  bool allows_loopback = true;
+  while (params.size() >= 5) {
+    const uint8_t type = params[0];
+    uint32_t size;
+    memcpy(&size, params.data() + 1, sizeof size);
+    params = params.subspan(5);
+    if (size > params.size()) return LocalRoute::other;
+    const auto value = params.first(size);
+    params = params.subspan(size);
+    switch (type) {
+      case 9: case 100: {  // Bound interface / prohibited interface
+        const bool lo = (size == 3 || (size == 4 && value[3] == 0)) && !memcmp(value.data(), "lo0", 3);
+        if (lo == (type == 100)) allows_loopback = false;
+        break;
+      }
+      case 101:  // Prohibited interface type
+        if (size == 1 && value[0] == 1) allows_loopback = false;
+        break;
+      case 111:  // Required interface type
+        if (size != 1 || value[0] != 1) allows_loopback = false;
+        break;
+      case 112: case 113:  // Requires a network agent
+        return LocalRoute::other;
+      case 12:
+        if (size) local_legacy = value.subspan(1);
+        break;
+      case 13:
+        if (size) remote_legacy = value.subspan(1);
+        break;
+      case 200: local = value; break;
+      case 201: remote = value; break;
+    }
+  }
+  if (!params.empty()) return LocalRoute::other;
+  if (endpoint_route(remote.empty() ? remote_legacy : remote) != EndpointRoute::loopback) return LocalRoute::other;
+  if (local.empty()) local = local_legacy;
+  if (!local.empty() && endpoint_route(local) == EndpointRoute::other) allows_loopback = false;
+  return allows_loopback ? LocalRoute::loopback : LocalRoute::unavailable;
+}
+
 // What a client's parameters say about its route. A loopback address at either end, or lo0
 // asked for by name, goes through lo0; a listener needs no route.
 struct NecpDestination { bool loopback, listener; };
@@ -5397,7 +5494,14 @@ NecpDestination necp_destination(const uint8_t* params, size_t size) {
 // en0's DNS config netagent, and that interface again, as its generation and index.
 // TLVs have a one-byte type and a 32-bit length.
 size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* out) {
-  const NecpDestination to = necp_destination(c.params, c.nparams);
+  NecpDestination to = necp_destination(c.params, c.nparams);
+  const LocalRoute route = local_client_route({c.params, c.nparams});
+  if (route == LocalRoute::unavailable) {
+    to.loopback = false;
+    up = false;
+  } else if (route == LocalRoute::loopback) {
+    to.loopback = true;
+  }
   size_t n = 0;
   auto put = [&](uint8_t type, const void* value, uint32_t length) {
     out[n] = type;
@@ -5407,11 +5511,12 @@ size_t necp_result(const NecpClient& c, bool up, uint32_t generation, uint8_t* o
   };
   auto put32 = [&](uint8_t type, uint32_t value) { put(type, &value, 4); };
   // FLAGS: IS_LOCAL | IS_DIRECT | SATISFIED; HAS_IPV4 | SATISFIED | IS_GLOBAL_INTERNET; SATISFIED
-  put32(7, to.loopback ? 0x23u : up ? 0x100024u : to.listener ? 0x20u : 0u);
+  put32(7, to.loopback ? (route == LocalRoute::loopback ? 0x2fu : 0x23u) : up ? 0x100024u : to.listener ? 0x20u : 0u);
   put(1, c.id, 16);           // CLIENT_ID
   put32(2, 1);                // POLICY_RESULT: pass
   if (to.loopback) {          // whatever Android's network does
     put32(5, 1);                        // INTERFACE_INDEX: lo0
+    if (route == LocalRoute::loopback) put32(10, 16384);
     const uint32_t iface[2] = {1, 1};   // INTERFACE: generation, index
     put(8, iface, sizeof iface);
   } else if (up) {

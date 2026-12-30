@@ -904,6 +904,9 @@ var macCoreAgents = map[string]bool{
 	// WidgetKit's timeline daemon. Without it, desktop widgets have no entry to draw and
 	// stay blank white cards. Keep its original event triggers as well.
 	"com.apple.chronod": true,
+	// UserEventAgent wakes rcd on a media key via com.apple.rcdevent.matching.
+	// Its Mach services alone leave the first key without a listener.
+	"com.apple.rcd": true,
 }
 
 // Cloud, Siri/AI, and hardware-only agents that consume gigabytes of RAM or
@@ -1005,7 +1008,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-22\n"
+const macLaunchdPruneVersion = "mac-22-o3\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))
@@ -3204,6 +3207,9 @@ func macScaleResolutions(w, h uint32) [][2]uint32 {
 			candidates = append(candidates, [2]uint32{evenRound(w, f[0], f[1]), evenRound(h, f[0], f[1])})
 		}
 	}
+	// Include the exact panel raster even if its aspect matched a preset list.
+	// CoreDisplay can then offer the corresponding native 2× mode.
+	candidates = append(candidates, [2]uint32{w, h})
 	seen := map[[2]uint32]bool{}
 	out := make([][2]uint32, 0, len(candidates))
 	for _, r := range candidates {

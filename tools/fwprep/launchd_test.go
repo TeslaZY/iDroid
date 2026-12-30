@@ -2316,7 +2316,7 @@ func TestEnsureMacLinearWindowServerSurfacesPreservesPreferences(t *testing.T) {
 // airportd triggers, restores on-demand services, removes legacy desktop backdrop helper files
 // and jobs, stamps .launchd.pruned, and skips subsequent runs once current.
 func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
-	for _, previous := range []string{"mac-7", "mac-8", "mac-9", "mac-13"} {
+	for _, previous := range []string{"mac-7", "mac-8", "mac-9", "mac-13", "mac-19-settings-agent"} {
 		t.Run(previous, func(t *testing.T) { checkMacLaunchdUpgrade(t, previous) })
 	}
 }
@@ -2531,17 +2531,22 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	// mac-8 retained airportd. Development roots stamped mac-9 retained
 	// softwareupdated but predated the airportd change. mac-7 kept neither.
 	// mac-13 kept both, and disabled the Shortcuts agents siriactionsd and linkd, and replayd.
+	// An S11 TP4 root already has the Shortcuts agents but still lacks replayd.
+	pruned := previous == "mac-13" || previous == "mac-19-settings-agent"
 	jobs := origCache["LaunchDaemons"].(map[string]any)
-	if previous != "mac-8" && previous != "mac-13" {
+	if previous != "mac-8" && !pruned {
 		delete(jobs, airportPath)
 	}
-	if previous != "mac-9" && previous != "mac-13" {
+	if previous != "mac-9" && !pruned {
 		delete(jobs, updateKey)
 	}
 	cutAgents := map[string]bool{
 		"com.apple.siriactionsd.plist": true, "com.apple.linkd.plist": true, "com.apple.replayd.plist": true,
 	}
-	if previous == "mac-13" {
+	if previous == "mac-19-settings-agent" {
+		cutAgents = map[string]bool{"com.apple.replayd.plist": true}
+	}
+	if pruned {
 		for name := range cutAgents {
 			delete(jobs, "/System/Library/LaunchAgents/"+name)
 		}
@@ -2555,7 +2560,7 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	// A root pruned before keeps the firmware's agents in LaunchAgents.orig, and LaunchAgents
 	// without the ones that prune disabled. One never pruned has only LaunchAgents.
 	agentsDir := filepath.Join(root, "System/Library/LaunchAgents")
-	if previous == "mac-13" {
+	if pruned {
 		if err := os.MkdirAll(agentsDir+".orig", 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -2578,7 +2583,7 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if previous == "mac-13" {
+		if pruned {
 			if err := os.WriteFile(filepath.Join(agentsDir+".orig", name), b, 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -2820,6 +2825,56 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	}
 	if string(got) != string(sentinel) {
 		t.Errorf("second jobCmd rewrote launchd.plist despite current stamp")
+	}
+}
+
+func TestRefreshMacLaunchdRestoresMediaKeyTrigger(t *testing.T) {
+	root := t.TempDir()
+	for _, dir := range []string{"xpc", "LaunchAgents", "LaunchAgents.orig", "LaunchDaemons"} {
+		if err := os.MkdirAll(filepath.Join(root, "System/Library", dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const key = "/System/Library/LaunchAgents/com.apple.rcd.plist"
+	cache := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	agent := filepath.Join(root, key)
+	pruned := map[string]any{"Label": "com.apple.rcd"}
+	original := map[string]any{
+		"Label":        "com.apple.rcd",
+		"LaunchEvents": map[string]any{"com.apple.rcdevent.matching": map[string]any{"test": true}},
+	}
+	for path, job := range map[string]any{
+		agent: pruned,
+		filepath.Join(root, "System/Library/LaunchAgents.orig/com.apple.rcd.plist"): original,
+		cache:           map[string]any{"LaunchDaemons": map[string]any{key: pruned}},
+		cache + ".orig": map[string]any{"LaunchDaemons": map[string]any{key: original}},
+	} {
+		if err := writePlist(path, job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(cache), ".launchd.pruned"), []byte("mac-15\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshMacLaunchd(root); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{cache, agent} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if path == cache {
+			jobs, _ := doc["LaunchDaemons"].(map[string]any)
+			doc, _ = jobs[key].(map[string]any)
+		}
+		if !reflect.DeepEqual(doc, original) {
+			t.Errorf("%s: expected the original event-driven media key job, got %v", path, doc)
+		}
 	}
 }
 
@@ -4294,6 +4349,10 @@ func TestEnsureMacDisplayOverride(t *testing.T) {
 		"machine=MacBookAir10,1\npanel_width=1920\npanel_height=1080\npanel_ppi=160\n", 12.6,
 		[][2]uint32{{1920, 1080}, {1600, 900}, {1440, 810}, {1280, 720}},
 		[][2]uint32{{1280, 800}, {2560, 1920}})
+	checkPanel("mac-panel native 3:2", "3408x2272@320", "", 12.6,
+		[][2]uint32{{3408, 2272}, {3000, 2000}, {2700, 1800}, {2400, 1600}, {2256, 1504}, {2160, 1440},
+			{1920, 1280}, {1800, 1200}, {1680, 1120}, {1536, 1024}, {1440, 960}},
+		[][2]uint32{{1920, 1080}, {2560, 1600}})
 
 	// Idempotent rewrite check (mtime must not change).
 	old := time.Now().Add(-time.Hour)
@@ -4334,6 +4393,8 @@ func TestMacDisplayOverrideStartupDefault(t *testing.T) {
 		{"WXGA 1440x900@144", 1440, 900, 144, 11.34, 1440, 900, 1440, 900},
 		{"HD 1280x720@120", 1280, 720, 120, 9.45, 1280, 720, 1280, 720},
 		{"QHD 2560x1440@220", 2560, 1440, 220, 8.66, 1280, 720, 2560, 1440},
+		{"UHD 3840x2160@224", 3840, 2160, 224, 8.82, 1920, 1080, 3840, 2160},
+		{"Native 3:2 3408x2272@320", 3408, 2272, 320, 12.6, 1704, 1136, 3408, 2272},
 		{"WQXGA 2560x1600@220", 2560, 1600, 220, 8.66, 1280, 800, 2560, 1600},
 		{"MacBookAir10,1 2560x1600@227", 2560, 1600, 227, 8.94, 1280, 800, 2560, 1600},
 		{"4:3 2560x1920@440", 2560, 1920, 440, 17.32, 1280, 960, 2560, 1920},

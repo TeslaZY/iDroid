@@ -338,6 +338,7 @@ extern int necp_client_action(int necp_fd, uint32_t action, uint8_t* client_id,
     __asm__("_necp_client_action");
 
 #define SERVICE_KEY "State:/Network/Service/dev.idroid.en0/"
+#define SERVICE_SETUP_KEY "Setup:/Network/Service/dev.idroid.en0/Interface"
 #define PROXY_KEY "State:/Network/Global/Proxies"
 
 enum {
@@ -540,8 +541,24 @@ static CFDictionaryRef dictionary(const void** keys, const void** values, CFInde
                             &kCFTypeDictionaryValueCallBacks);
 }
 
+static bool needs_supplemental_dns(SCDynamicStoreRef store, const struct Lease* lease) {
+  if (!lease->router.s_addr) return true;
+#if defined(IDROID_DNS_MAC)
+  // macOS only configures its native Wi-Fi service. After it re-evaluates the
+  // primary service on a link change, our dynamic service can be scoped to
+  // en0, even with a router. Publish a root-domain resolver for those requests.
+  CFPropertyListRef setup = store_copy(store, CFSTR(SERVICE_SETUP_KEY));
+  if (!setup) return true;
+  CFRelease(setup);
+#else
+  (void)store;
+#endif
+  return false;
+}
+
 // Sets en0's service (lease) or takes it away (NULL); 1 where the store took the change.
-static int publish(SCDynamicStoreRef store, const struct Lease* lease, const struct DnsServers* dns_list) {
+static int publish(SCDynamicStoreRef store, const struct Lease* lease, const struct DnsServers* dns_list,
+                   bool supplemental_dns) {
   CFStringRef ipv4_key = CFSTR(SERVICE_KEY "IPv4"), dns_key = CFSTR(SERVICE_KEY "DNS");
   Boolean done;
   if (!lease) {
@@ -562,7 +579,7 @@ static int publish(SCDynamicStoreRef store, const struct Lease* lease, const str
     const void* dns_keys[] = {CFSTR("ServerAddresses"), CFSTR("SupplementalMatchDomains")};
     const void* dns_values[] = {servers, domains};
     CFDictionaryRef ipv4 = dictionary(ipv4_keys, ipv4_values, lease->router.s_addr ? 4 : 3);
-    CFDictionaryRef dns = dictionary(dns_keys, dns_values, lease->router.s_addr ? 1 : 2);
+    CFDictionaryRef dns = dictionary(dns_keys, dns_values, supplemental_dns ? 2 : 1);
     CFRelease(domains);
     const void* keys[] = {ipv4_key, dns_key};
     const void* values[] = {ipv4, dns};
@@ -751,7 +768,8 @@ static int publish_proxy(SCDynamicStoreRef store) {
 #endif  // !defined(IDROID_DNS_MAC)
 
 // Whether the store still has en0's service with the expected DNS ServerAddresses.
-static int still_published(SCDynamicStoreRef store, const struct DnsServers* dns_list) {
+static int still_published(SCDynamicStoreRef store, const struct DnsServers* dns_list,
+                           bool supplemental_dns) {
   CFPropertyListRef dns = store_copy(store, CFSTR(SERVICE_KEY "DNS"));
   if (!dns) return 0;
   int ok = 0;
@@ -773,6 +791,12 @@ static int still_published(SCDynamicStoreRef store, const struct DnsServers* dns
           if (!ok) break;
         }
       }
+    }
+    if (ok && supplemental_dns) {
+      CFTypeRef domains = CFDictionaryGetValue((CFDictionaryRef)dns, CFSTR("SupplementalMatchDomains"));
+      ok = domains && CFGetTypeID(domains) == CFArrayGetTypeID() &&
+           CFArrayGetCount((CFArrayRef)domains) == 1 &&
+           CFEqual(CFArrayGetValueAtIndex((CFArrayRef)domains, 0), CFSTR(""));
     }
   }
   CFRelease(dns);
@@ -805,6 +829,7 @@ static void publish_service(void) {
   __block SCDynamicStoreRef store = NULL;
   __block struct Lease last;
   __block struct DnsServers last_dns;
+  __block bool last_supplemental_dns = false;
   memset(&last, 0, sizeof last);
   memset(&last_dns, 0, sizeof last_dns);
   __block int have = -1;  // what the store has: -1 unknown, 0 nothing, 1 the lease in last
@@ -833,13 +858,15 @@ static void publish_service(void) {
     struct DnsServers dns;
     memset(&dns, 0, sizeof dns);
     if (up) read_host_dns4(&dns);
+    bool supplemental_dns = up && needs_supplemental_dns(store, &now);
     if (up == have &&
         (!up || (!memcmp(&now, &last, sizeof now) && !memcmp(&dns, &last_dns, sizeof dns) &&
-                 still_published(store, &dns)))) {
+                 supplemental_dns == last_supplemental_dns &&
+                 still_published(store, &dns, supplemental_dns)))) {
       return;
     }
     // Remembered only once the store has it, so a refused change is made again next time.
-    if (!publish(store, up ? &now : NULL, &dns)) {
+    if (!publish(store, up ? &now : NULL, &dns, supplemental_dns)) {
       CFRelease(store);
       store = NULL;
       have = -1;
@@ -847,6 +874,7 @@ static void publish_service(void) {
     }
     last = now;
     last_dns = dns;
+    last_supplemental_dns = supplemental_dns;
     have = up;
   };
 

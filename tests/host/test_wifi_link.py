@@ -308,9 +308,7 @@ public class WifiReplay {
     static LocalSocket snapshot(boolean associated) throws Exception {
         LocalSocket s = take(LocalSocket.opened);
         report(s, associated);
-        ByteBuffer b = ByteBuffer.wrap(take(s.packets)).order(ByteOrder.LITTLE_ENDIAN);
-        if (b.getInt(0) != 0x53574449 || b.getInt(8) != 1 || b.getInt(12) != app.wm.level)
-            throw new AssertionError("wrong scan table");
+        scan(s, true);
         return s;
     }
 
@@ -360,6 +358,13 @@ public class WifiReplay {
             WifiLink.refresh();
         }
         identity(s, "Android Wi-Fi", fallback);
+    }
+
+    static void scan(LocalSocket socket, boolean hasResult) throws Exception {
+        ByteBuffer b = ByteBuffer.wrap(take(socket.packets)).order(ByteOrder.LITTLE_ENDIAN);
+        if (b.getInt(0) != 0x53574449 || b.getInt(8) != (hasResult ? 1 : 0)
+                || (hasResult && b.getInt(12) != app.wm.level))
+            throw new AssertionError("wrong scan table");
     }
 
     static void await(CountDownLatch latch) {
@@ -651,6 +656,30 @@ public class WifiReplay {
             WifiLink.refresh();
             if (report(s, true).getLong(80) != 0)
                 throw new AssertionError("cancelled request still on the wire");
+
+            // The permission can change while the old capabilities remain redacted.
+            // Returning to the guest refreshes both the connection and cached scan results.
+            app.wm.throwOnGetScanResults = true;
+            app.receiver.onReceive(app, new Intent());
+            scan(s, false);
+            app.wm.throwOnGetScanResults = false;
+            app.wm.level = -38;
+            app.fine = true;
+            WifiInfo foreground = new WifiInfo();
+            foreground.ssid = "foreground-ap";
+            foreground.bssid = "02:11:22:33:44:55";
+            app.wm.connectionInfo = foreground;
+            WifiLink.refreshInForeground();
+            identity(s, "foreground-ap", new byte[]{2, 0x11, 0x22, 0x33, 0x44, 0x55});
+            // A denied platform call arms the shared cooldown even across a foreground refresh.
+            scan(s, false);
+            android.os.SystemClock.elapsed += WifiScanGate.DENIED_BACKOFF_MS;
+            app.wm.level = -37;
+            WifiLink.refreshInForeground();
+            identity(s, "foreground-ap", new byte[]{2, 0x11, 0x22, 0x33, 0x44, 0x55});
+            scan(s, true);
+            app.wm.connectionInfo = null;
+            app.fine = false;
             old.onLost(wifi);
             WifiLink.refresh();
             report(s, true);
@@ -670,6 +699,7 @@ public class WifiReplay {
 
             // Associated networks reporting 00:00:00:00:00:00 must keep six zero bytes
             // as the kernel's unknown-BSSID sentinel rather than falling back to FALLBACK_BSSID.
+            app.fine = true;
             WifiInfo zeroBssid = new WifiInfo();
             zeroBssid.ssid = "\"zero-bssid-ap\"";
             zeroBssid.bssid = "00:00:00:00:00:00";

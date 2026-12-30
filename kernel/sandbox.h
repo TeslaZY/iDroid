@@ -660,6 +660,18 @@ inline bool profile_vault(const char* host_path, int fd) {
 bool profile_vault_denied(const char* host_path, int fd);
 bool host_path_denied(const char* host_path, bool need_write);
 bool guest_path_denied(const char* guest_path, bool need_write);
+// sandbox-exec's profiles: the file-write rules of the text it is given (sbpl.h), which the
+// process then applies (__mac_syscall "Sandbox": sandbox_init and the like) and keeps, with
+// any applied before (a nested sandbox), across fork and exec, as a sandbox is kept.
+// exec_profile at every exec: the profile of /usr/bin/sandbox-exec's -p TEXT or -f FILE
+// (with its -D NAME=VALUE) is held, any other exec's none. apply_profile: the one held is
+// enforced from now on. write_denied: whether one enforced denies a write to canonical guest
+// path `guest` (host_path_denied, guest_path_denied and sandbox_check ask it); a device node
+// by the guest's name of it (/dev/ttysNNN for the host's /dev/pts/N, /dev/fd/N for
+// /dev/stdout and the like), whichever of the two names it is given.
+void exec_profile(const char* guest_path, const char* const* argv);
+void apply_profile();
+bool write_denied(const char* guest);
 bool fd_denied(int fd, bool need_write);
 // On macOS, paths on the writable Data volume protected by System Integrity Protection
 // (/Library/Apple where XProtect.bundle lives, and /private/var/protected/xprotect where

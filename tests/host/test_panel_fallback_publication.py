@@ -64,7 +64,7 @@ public class PanelFrames {
   }
  }
  int getWidth(){return 1;} int getHeight(){return 1;}
- void layoutScreen(int w,int h){}
+ void layoutActiveSurface(){}
  void draw(){synchronized(drawLock) {alpha=shown(0);}}
  void keepMoving(){} // A completed boot has no animation to schedule another redraw.
  void syncColorTransform(){}

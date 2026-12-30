@@ -212,6 +212,10 @@
     <string name="settings_cat_controls">導航與輸入</string>
     <string name="settings_cat_apps">應用與檔案</string>
     <string name="settings_cat_hardware">硬體與權限</string>
+    <string name="settings_mac_host_wifi">Android Wi-Fi</string>
+    <string name="settings_mac_host_wifi_detail">在 Android 設定中選擇網路。macOS 隨平板的連線切換。</string>
+    <string name="settings_mac_host_bluetooth">Android 藍牙</string>
+    <string name="settings_mac_host_bluetooth_detail">在 Android 設定中配對耳機、鍵盤和滑鼠。macOS 透過 Android 接收音訊和輸入。</string>
     <string name="settings_cat_support">反饋與診斷</string>
     <string name="settings_cat_about">關於與更新</string>
     <string name="settings_advanced">進階</string>
@@ -409,6 +413,9 @@
     <string name="settings_gpu_driver_turnip">Turnip</string>
     <string name="settings_mac_resolution">顯示解析度</string>
     <string name="settings_mac_resolution_auto_detail">自動（%1$s）</string>
+    <string name="settings_mac_resolution_native_detail">內建螢幕原生（%1$s）</string>
+    <string name="settings_mac_external_independent">在外接螢幕獨立執行 macOS</string>
+    <string name="settings_mac_external_independent_detail">內建螢幕可使用其他 Android 應用程式。關閉後，內建螢幕可當作觸控板。重新連接外接螢幕後生效。</string>
     <string name="settings_mac_resolution_desktop_override">已被電腦桌面模式覆寫</string>
     <string name="settings_performance">效能覆蓋層</string>
     <string name="settings_priv_mode_auto">自動</string>

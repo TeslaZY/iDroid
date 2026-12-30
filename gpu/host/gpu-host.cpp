@@ -100,6 +100,7 @@
 #include "RgfxSubmitGate.hpp"
 #include "RgfxUserClientABI.hpp"
 
+#include "gpu_activity.h"
 #include "gpu_link.h"
 #include "gpu_shm_rpc.h"
 #include "mem_warm.hpp"
@@ -111,6 +112,7 @@
 #include "frame_trace.hpp"
 #include "gpu_perf.hpp"
 #include "peer_watch.hpp"
+#include "private_surface_writes.hpp"
 #include "surface_writes.hpp"
 #include "queue_waiters.hpp"
 
@@ -402,6 +404,7 @@ struct SurfaceBlock {
 
 // A guest process's client: its context, its blocks and its queues.
 struct Client {
+  unsigned activity_slot = gpulink::Activity::kSlots;
   uint64_t id = 0;
   uint64_t key = 0;
   std::string name;  // its process, for the log
@@ -466,6 +469,18 @@ class Host {
 
   bool start(DisplayOut* display, uint64_t surface_ram_bytes, bool reader_only) {
     display_out_ = display;
+    // Optional, boot-lifetime statistics shared read-only by ikernel.
+    const int stats = static_cast<int>(syscall(SYS_memfd_create, "idroid-gpu-times", MFD_CLOEXEC));
+    if (stats >= 0) {
+      if (ftruncate(stats, sizeof(gpulink::Activity)) == 0) {
+        void* at = mmap(nullptr, sizeof(gpulink::Activity), PROT_READ | PROT_WRITE, MAP_SHARED, stats, 0);
+        if (at != MAP_FAILED) {
+          activity_ = new (at) gpulink::Activity{};
+          activity_fd_ = stats;
+        }
+      }
+      if (!activity_) close(stats);
+    }
     if (display_out_) {
       display_out_->set_release_callback(
           [](void* ctx, uint64_t name, uint64_t value) {
@@ -713,6 +728,7 @@ class Host {
       bool close_pass_fd = false;
       switch (rq.op) {
         case gpulink::kHello: {
+          if (rq.scalars_in == 1 && rq.in[0] == gpulink::Activity::kVersion) pass_fd = activity_fd_;
           Record r = {};
           r.magic = kRecordMagic;
           r.wire_version = RGFX_VERSION;
@@ -1139,6 +1155,9 @@ class Host {
 
   // SIGUSR1: where every client's rings stand, for a guest that waits and is not answered.
   void dump() {
+    if (activity_)
+      say("guest GPU activity: %llu%% over the last second (completed work)",
+          (unsigned long long)activity_->percent(record_now_ns()));
     uint64_t raised = 0;
     {
       std::lock_guard<std::mutex> irq(irq_lock_);
@@ -1806,6 +1825,12 @@ class Host {
     std::lock_guard<std::mutex> hold(lock_);
     c->id = ++client_ids_;
     c->key = key ^ (c->id * 0x9e3779b97f4a7c15ull);
+    if (activity_) {
+      ucred cred{};
+      socklen_t len = sizeof cred;
+      if (getsockopt(peer, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0)
+        c->activity_slot = activity_->attach(cred.pid);
+    }
     c->connections = 1;
     Client* raw = c.get();
     clients_[c->id] = std::move(c);
@@ -1843,6 +1868,7 @@ class Host {
     if (closer) c->drained = true;
     if (--c->connections == 0) {
       VERBOSE("client %llu gone (%s)", (unsigned long long)c->id, c->name.c_str());
+      if (activity_) activity_->detach(c->activity_slot);
       clients_.erase(c->id);
     }
   }
@@ -1850,6 +1876,7 @@ class Host {
   // The context's close, as the kext's at a process's end: its queues no longer watched and
   // destroyed, its CONTEXT_CLOSE answered, then its id chunks and blocks free again.
   void close_context(Client& c) {
+    private_surface_writes_.disconnect(c.id);
     std::vector<Queue> queues;
     std::map<uint64_t, uint64_t> blocks;
     std::map<uint64_t, uint64_t> pool_blocks;
@@ -2293,6 +2320,7 @@ class Host {
         if (surfaces_in_place_) out[0] |= RGFX_FEATURE_SURFACE_CACHE_EVERY;
         out[1] = kRgfxKextFeatureZeroedBlocks | kRgfxKextFeatureContextSpan | batch_features_ |
                  kRgfxKextFeatureDeferredAnswers | kRgfxKextFeatureQueueCount |
+                 kRgfxKextFeaturePrivateSurfaceSync |
                  (taken_ & RGFX_FEATURE_PIPELINE_KEYS ? uint64_t{kRgfxKextFeatureSharedPipelines} : 0) |
                  (taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES ? uint64_t{kRgfxKextFeatureSharedEventTokens} : 0) |
                  (taken_ & RGFX_FEATURE_POOL ? uint64_t{kRgfxKextFeaturePool} : 0) |
@@ -3005,6 +3033,39 @@ class Host {
         note_surface_writes(words[0], words[1], struct_in + sizeof words, words[2]);
         return kIOReturnSuccess;
       }
+      case kRgfxAccelMethodPrivateSurface: {
+        static_assert(kRgfxAccelMethodPrivateSurface == gpulink::kPrivateSurface &&
+                      kRgfxPrivateSurfaceRead == gpulink::kPrivateRead &&
+                      kRgfxPrivateSurfaceWriteBack == gpulink::kPrivateWriteBack &&
+                      kRgfxPrivateSurfaceRelease == gpulink::kPrivateRelease);
+        if (n_in != 4 || n_out || rq.struct_in_size || !in[0] || in[0] > UINT32_MAX)
+          return kIOReturnBadArgument;
+        const uint32_t surface = static_cast<uint32_t>(in[0]);
+        switch (in[1]) {
+          case kRgfxPrivateSurfaceNote:
+          case kRgfxPrivateSurfaceRetire:
+            if (!in[3] || (in[2] >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context)
+              return kIOReturnBadArgument;
+            if (in[1] == kRgfxPrivateSurfaceNote)
+              private_surface_writes_.note(surface, c.id, in[2], in[3]);
+            else
+              private_surface_writes_.retire(surface, c.id, in[2], in[3]);
+            return kIOReturnSuccess;
+          case kRgfxPrivateSurfaceRead:
+          case kRgfxPrivateSurfaceWriteBack: {
+            auto result = private_surface_writes_.acquire(
+                surface, c.id, in[1] == kRgfxPrivateSurfaceRead,
+                PrivateSurfaceWrites::Clock::now() + std::chrono::seconds(2), gone);
+            if (result == PrivateSurfaceWrites::Result::Gone) return kIOReturnAborted;
+            if (result == PrivateSurfaceWrites::Result::Timeout) return kIOReturnTimeout;
+            return kIOReturnSuccess;
+          }
+          case kRgfxPrivateSurfaceRelease:
+            private_surface_writes_.release(surface, c.id);
+            return kIOReturnSuccess;
+        }
+        return kIOReturnBadArgument;
+      }
       case kRgfxAccelMethodSurfaceRetire: {
         if (n_in != 2) return kIOReturnBadArgument;
         // The guest took the completion of buffer in[1]. Where it was awake the device raised no
@@ -3399,10 +3460,14 @@ class Host {
                               offsetof(RgfxCbComplete, status), sizeof status);
         if (finished(q, status == RGFX_CB_OK ? h.seqno : 0, h.seqno)) moved = std::max(moved, h.seqno);
         RgfxCbComplete done;
-        if (g_verbose && words[1] >= sizeof done) {
+        if ((activity_ || g_verbose) && words[1] >= sizeof done) {
           memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
-          note_delivery(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
-          note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
+          if (activity_ && done.status == RGFX_CB_OK)
+            activity_->completed(c.activity_slot, done.gpu_start_ns, done.gpu_end_ns);
+          if (g_verbose) {
+            note_delivery(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
+            note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
+          }
           if (g_trace) {
             std::lock_guard<std::mutex> tracing(trace_lock_);
             if (!trace_base_ns_) trace_base_ns_ = done.gpu_start_ns;
@@ -5573,6 +5638,8 @@ class Host {
     if (notify) surface_changed_.notify_all();
   }
 
+  int activity_fd_ = -1;
+  gpulink::Activity* activity_ = nullptr;
   int ram_fd_ = -1;        // the surface RAM's file
   void* ram_base_ = nullptr;  // its permanent mmap in gpu-host
   uint64_t ram_size_ = 0;  // its bytes, 0 for none
@@ -5592,6 +5659,7 @@ class Host {
   std::unordered_set<uint32_t> cpu_written_surfaces_;
   bool cpu_written_overflow_ = false;
   SurfaceWrites surface_writes_;
+  PrivateSurfaceWrites private_surface_writes_;
   static constexpr size_t kMaxIdlePresentedBlocks = 6;
   static constexpr uint64_t kMaxIdlePresentedBytes = 80ull << 20;
   static constexpr auto kIdlePresentedTtl = std::chrono::seconds(3);
