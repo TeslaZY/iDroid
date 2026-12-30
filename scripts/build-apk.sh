@@ -30,6 +30,23 @@ D8="$(tool d8)"
 ZIPALIGN="$(tool zipalign)"
 APKSIGNER="$(tool apksigner)"
 O=build/apk
+DEFAULT_APPLICATION_ID=dev.idroid.panel
+APPLICATION_ID="${APK_APPLICATION_ID:-$DEFAULT_APPLICATION_ID}"
+KS="${APK_KEYSTORE:-build/debug.keystore}"
+if [ -n "${APK_KEYSTORE:-}" ] && [ ! -f "$KS" ]; then
+  echo "build-apk.sh: APK_KEYSTORE must point to an existing signing key" >&2
+  exit 1
+fi
+if [ "$APPLICATION_ID" != "$DEFAULT_APPLICATION_ID" ]; then
+  case "$APPLICATION_ID" in
+    *[!A-Za-z0-9_.]*) echo "build-apk.sh: invalid APK_APPLICATION_ID" >&2; exit 1 ;;
+  esac
+  if ! printf '%s\n' "$APPLICATION_ID" | grep -Eq '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$'; then
+    echo "build-apk.sh: invalid APK_APPLICATION_ID" >&2
+    exit 1
+  fi
+  O=build/apk-local
+fi
 # The version, from git: the name is the last tag's ("v0.3" makes 0.3), with what came after
 # it as git describe says it ("0.3-2-gabc1234", "-dirty" with uncommitted changes); the code
 # is the number of commits, which only grows. Without git (a source archive) VERSION_NAME and
@@ -45,8 +62,23 @@ fi
 # The zip of the APK's entries; without it nothing can be added to base.apk.
 command -v zip >/dev/null || { echo "build-apk.sh: no zip: it packs the APK (install zip, or zip.exe on Windows)"; exit 1; }
 rm -rf "$O" && mkdir -p "$O/classes" "$O/hidden-classes" "$O/dex" "$O/gen"
-"$AAPT2" compile --dir app/res -o "$O/res.zip"
-"$AAPT2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
+manifest=app/AndroidManifest.xml
+resources=app/res
+set --
+if [ "$APPLICATION_ID" != "$DEFAULT_APPLICATION_ID" ]; then
+  # Shizuku looks up the provider under the installed package. AAPT2's
+  # manifest rename does not rewrite provider authorities or shortcut targets.
+  manifest="$O/AndroidManifest.xml"
+  resources="$O/res"
+  sed "s|android:authorities=\"dev\\.idroid\\.panel\\.shizuku\"|android:authorities=\"$APPLICATION_ID.shizuku\"|" \
+    app/AndroidManifest.xml > "$manifest"
+  cp -R app/res "$resources"
+  sed "s|android:targetPackage=\"dev\\.idroid\\.panel\"|android:targetPackage=\"$APPLICATION_ID\"|" \
+    app/res/xml/shortcuts.xml > "$resources/xml/shortcuts.xml"
+  set -- --rename-manifest-package "$APPLICATION_ID"
+fi
+"$AAPT2" compile --dir "$resources" -o "$O/res.zip"
+"$AAPT2" link "$@" --debug-mode -o "$O/base.apk" -I "$JAR" --manifest "$manifest" --java "$O/gen" \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
 if [ -d app/hidden-api ]; then
   javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/hidden-classes" $(find app/hidden-api -name '*.java')
@@ -315,7 +347,6 @@ if [ -e .git ] && revision=$(git describe --always --exclude='*' --abbrev=64 --d
 fi
 "$ZIPALIGN" -f 4 "$O/base.apk" "$O/aligned.apk"
 # One signing key for every build, so a new build installs over the last one.
-KS=build/debug.keystore
 [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
   -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
 "$APKSIGNER" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"

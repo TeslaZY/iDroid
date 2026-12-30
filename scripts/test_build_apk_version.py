@@ -14,7 +14,12 @@ class ApkVersion(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
         (self.root / "scripts").mkdir()
-        shutil.copy(Path(__file__).with_name("build-apk.sh"), self.root / "scripts")
+        scripts = Path(__file__).resolve().parent
+        shutil.copy(scripts / "build-apk.sh", self.root / "scripts")
+        app = self.root / "app"
+        (app / "res/xml").mkdir(parents=True)
+        shutil.copy(scripts.parent / "app/AndroidManifest.xml", app)
+        shutil.copy(scripts.parent / "app/res/xml/shortcuts.xml", app / "res/xml")
         jar = self.root / "sdk/platforms/android-37/android.jar"
         jar.parent.mkdir(parents=True)
         jar.touch()
@@ -26,7 +31,7 @@ class ApkVersion(unittest.TestCase):
         aapt = tools / "aapt2"
         aapt.write_text('#!/bin/sh\n[ "$1" = link ] || exit 0\nprintf "%s\\n" "$@" > args\nexit 42\n')
         aapt.chmod(0o755)
-        for name in ("dirname", "ls", "sort", "tail", "sed", "rm", "mkdir", "git"):
+        for name in ("dirname", "ls", "sort", "tail", "sed", "rm", "mkdir", "git", "cp", "grep"):
             (tools / name).symlink_to(shutil.which(name))
         self.env = dict(PATH=str(tools), HOME=str(self.root), ANDROID_HOME=str(self.root / "sdk"),
                         GIT_CEILING_DIRECTORIES=str(self.root.parent), GIT_CONFIG_NOSYSTEM="1")
@@ -39,9 +44,25 @@ class ApkVersion(unittest.TestCase):
         args = (self.root / "args").read_text().splitlines()
         self.assertEqual(args[args.index("--version-name") + 1], name)
         self.assertEqual(args[args.index("--version-code") + 1], code)
+        return args
 
     def test_source_archive(self):
-        self.check_version("0.0-unknown", "1")
+        args = self.check_version("0.0-unknown", "1")
+        self.assertNotIn("--rename-manifest-package", args)
+        self.assertEqual(args[args.index("--manifest") + 1], "app/AndroidManifest.xml")
+
+    def test_local_package_metadata(self):
+        local_id = "local.xring.o3.idroid"
+        args = self.check_version("preview", "12", APK_APPLICATION_ID=local_id,
+                                  VERSION_NAME="preview", VERSION_CODE="12")
+        self.assertEqual(args[args.index("--rename-manifest-package") + 1], local_id)
+        manifest = (self.root / args[args.index("--manifest") + 1]).read_text()
+        self.assertIn(f'android:authorities="{local_id}.shizuku"', manifest)
+        self.assertIn('android:authorities="dev.idroid.panel.files"', manifest)
+        shortcut = (self.root / "build/apk-local/res/xml/shortcuts.xml").read_text()
+        self.assertIn(f'android:targetPackage="{local_id}"', shortcut)
+        self.assertIn('android:authorities="dev.idroid.panel.shizuku"',
+                      (self.root / "app/AndroidManifest.xml").read_text())
 
     def test_missing_git(self):
         (Path(self.env["PATH"]) / "git").unlink()

@@ -505,7 +505,9 @@
     <string name="settings_priv_status_off">Off · Standard Android SDK</string>
     <string name="settings_priv_status_root">Active (Direct Root)</string>
     <string name="settings_priv_status_shizuku_root">Active (Shizuku Root)</string>
-    <string name="mac_keyboard_grab_count">Keyboards captured by macOS: %1$d</string>
+    <string name="mac_keyboard_disconnected">No keyboard connected</string>
+    <string name="mac_keyboard_not_captured">Keyboard connected · Not captured</string>
+    <string name="mac_keyboard_captured">Keyboard connected · Captured</string>
     <string name="settings_priv_status_keyboard_adb">ADB keyboard session connected</string>
     <string name="settings_priv_status_shizuku_adb">Active (Shizuku ADB)</string>
     <string name="settings_priv_status_waiting">%1$s · Tap to connect or change mode</string>

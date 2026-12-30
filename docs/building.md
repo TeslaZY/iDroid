@@ -56,6 +56,19 @@ scripts/build-cellular.sh   # the mobile signal daemon  -> build/guest-cellular
 scripts/build-apk.sh        # the Android app           -> build/apk/idroid.apk
 ```
 
+For the XRING O3 daily build, use the existing local signing key so the APK can
+update the installed package in place.
+
+```sh
+APK_APPLICATION_ID=local.xring.o3.idroid \
+APK_KEYSTORE="$PWD/work/local-apk-inputs/debug.keystore" scripts/build-apk.sh
+```
+
+The local APK goes to `build/apk-local/idroid.apk`. The packaging step derives
+the Shizuku provider authority and launcher settings shortcut from the chosen
+application ID. The default build still uses `dev.idroid.panel` and writes to
+`build/apk/idroid.apk`.
+
 `scripts/build-apk.sh` also compiles `tools/fwprep` for Android (with Go) and packs whatever
 has been built of the other components; if a piece is missing, it prints what the APK will
 lack.

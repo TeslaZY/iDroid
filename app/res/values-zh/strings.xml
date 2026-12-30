@@ -500,7 +500,9 @@
     <string name="settings_priv_status_off">已关闭 · 标准 Android SDK</string>
     <string name="settings_priv_status_root">已就绪（直连 Root）</string>
     <string name="settings_priv_status_shizuku_root">已就绪（Shizuku Root）</string>
-    <string name="mac_keyboard_grab_count">macOS 已接管 %1$d 把键盘</string>
+    <string name="mac_keyboard_disconnected">未连接键盘</string>
+    <string name="mac_keyboard_not_captured">键盘已连接 · 未接管</string>
+    <string name="mac_keyboard_captured">键盘已连接 · 已接管</string>
     <string name="settings_priv_status_keyboard_adb">ADB 键盘桥接已连接</string>
     <string name="settings_priv_status_shizuku_adb">已就绪（Shizuku ADB）</string>
     <string name="settings_priv_status_waiting">%1$s · 点击连接或切换模式</string>
