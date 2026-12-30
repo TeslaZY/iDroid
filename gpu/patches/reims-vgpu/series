@@ -71,3 +71,4 @@ pool-compact-Shared-headroom-on-low-RAM-Android.patch
 Order-reads-of-private-IOSurface-copies-after-write-.patch
 Avoid-handing-off-a-lane-when-pacing-is-already-read.patch
 Keep-bounded-draws-when-no-draw-uses-a-scissor-array.patch
+Cover-arm64-guest-replies-in-the-Metal-family-wire-t.patch

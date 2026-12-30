@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Thu, 31 Dec 2026 02:19:14 +0800
+Subject: [PATCH] Cover arm64 guest replies in the Metal family wire test
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Exercise the macOS arm64 device-info path alongside x86-64. The guest must see the lane’s actual Apple-family floor and the platform’s Mac-family answers.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ crates/reims-vgpu/src/graphics/device_info.rs | 24 ++++++++++---------
+ 1 file changed, 13 insertions(+), 11 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/device_info.rs b/crates/reims-vgpu/src/graphics/device_info.rs
+index 2e4759a0e3226e8819bd051ab529f8c86a9a60b1..312c124e022b2f21d2397f4acb9d0c474fe48a02 100644
+--- a/crates/reims-vgpu/src/graphics/device_info.rs
++++ b/crates/reims-vgpu/src/graphics/device_info.rs
+@@ -928,18 +928,20 @@ mod tests {
+         let p = Arc::new(FakePlatform::new());
+         let mut caps = (*p.device().caps()).clone();
+         caps.families[6] = Ok(false);
+-        let info = device_info(&caps, p.device().identity_caps(), GuestArch::X86_64, None);
+-        assert_eq!(info.family_count, 21);
+-        for yes in [2001, 2002, 3001, 3002, 3003, 5001] {
+-            assert_eq!(family(&info, yes), Some(1), "family {yes}");
+-        }
+-        for no in [
+-            1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 4001, 4002, 5002,
+-            -1009,
+-        ] {
+-            assert_eq!(family(&info, no), Some(0), "family {no}");
++        for guest in [GuestArch::X86_64, GuestArch::Arm64] {
++            let info = device_info(&caps, p.device().identity_caps(), guest, None);
++            assert_eq!(info.family_count, 21);
++            for yes in [2001, 2002, 3001, 3002, 3003, 5001] {
++                assert_eq!(family(&info, yes), Some(1), "{guest:?} family {yes}");
++            }
++            for no in [
++                1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 4001, 4002, 5002,
++                -1009,
++            ] {
++                assert_eq!(family(&info, no), Some(0), "{guest:?} family {no}");
++            }
++            assert_eq!(family(&info, 7), None);
+         }
+-        assert_eq!(family(&info, 7), None);
+     }
+ 
+     /// The device makes rate maps where the platform answers a layer count of one or more (the
