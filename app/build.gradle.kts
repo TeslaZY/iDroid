@@ -12,7 +12,7 @@ plugins {
 
 // What scripts/build-apk.sh prepares: lib/, assets/ and the version it takes from git. A build
 // from an IDE packs what the script last put there.
-val prepared = rootDir.resolve("build/apk")
+val prepared = rootDir.resolve(providers.gradleProperty("idroidPreparedDir").getOrElse("build/apk"))
 val version = Properties().apply {
     providers.fileContents(layout.file(provider { prepared.resolve("version.properties") })).asText.orNull
         ?.let { load(it.reader()) }
@@ -28,7 +28,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "dev.idroid.panel"
+        applicationId = version.getProperty("applicationId", "dev.idroid.panel")
         minSdk = 26
         targetSdk = 37
         versionName = version.getProperty("name", "0.0-unknown")
@@ -44,6 +44,10 @@ android {
         jniLibs.directories.add("$prepared/lib")
     }
 
+    sourceSets.named("release") {
+        res.directories.add(prepared.resolve("overlay").path)
+    }
+
     // Written in Java 8, which the tests that compile single files of it take (.github/workflows).
     // Compiled to 11 as the Kotlin beside it is, which takes Compose's own code into its classes.
     compileOptions {
@@ -56,7 +60,7 @@ android {
 
     // One signing key for every build, so a new build installs over the last one.
     signingConfigs.named("debug") {
-        storeFile = rootDir.resolve("build/debug.keystore")
+        storeFile = rootDir.resolve(providers.gradleProperty("idroidKeystore").getOrElse("build/debug.keystore"))
         storePassword = "android"
         keyAlias = "debug"
         keyPassword = "android"

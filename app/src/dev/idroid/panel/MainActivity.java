@@ -354,11 +354,10 @@ public class MainActivity extends Activity {
         macControls = newMacControls();
         all.addView(macControls);
         keyCapture = new KeyboardCapture(this, (code, down) -> {
-            if (padFocus != null && padFocus.ctrl(code, down)) return;
             if (macControls != null) macControls.handleRawKey(code, down);
         });
         if (Build.VERSION.SDK_INT >= 37)
-            panel.absolutePad = padFocus = new PadFocus(this, all, panel, () -> link, this::syncKeyCapture);
+            panel.absolutePad = padFocus = new PadFocus(this, panel, () -> link);
         return all;
     }
 
@@ -957,7 +956,6 @@ public class MainActivity extends Activity {
         // look. A keyboard's, which Android makes of Command-Delete, has that key's scan code.)
         if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0
                 && (e.getKeyCode() != KeyEvent.KEYCODE_BACK || e.getScanCode() != 0)) touchTaken = false;
-        if (padFocus != null && padFocus.ctrl(e)) return true;
         if (tv) {
             int code = e.getKeyCode();
             // Apple TV outputs fixed-level HDMI; let Android handle volume/mute keys from both
@@ -1089,7 +1087,10 @@ public class MainActivity extends Activity {
             };
 
     private void inputDevicesChanged() {
-        if (mac) return;
+        if (mac) {
+            if (macControls != null) macControls.updateCaptureStatus();
+            return;
+        }
         panel.mouseDevicesChanged();
         link.keyboard.devicesChanged();
         gamepad.devicesChanged();
@@ -1101,8 +1102,7 @@ public class MainActivity extends Activity {
         if (padFocus != null)
             padFocus.update(resumed, external != null && external.activeDisplay() != null);
         if (keyCapture != null)
-            keyCapture.focus(resumed && panelHasFocus() && !isInPictureInPictureMode()
-                    && (padFocus == null || !padFocus.releaseKeys()));
+            keyCapture.focus(resumed && panelHasFocus() && !isInPictureInPictureMode());
     }
 
     private void inputFocus(boolean focused) {

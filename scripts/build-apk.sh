@@ -11,6 +11,23 @@ set -e
 cd "$(dirname "$0")/.."
 SDK="${ANDROID_HOME:-$HOME/dev/env/android-sdk}"
 O=build/apk
+DEFAULT_APPLICATION_ID=dev.idroid.panel
+APPLICATION_ID="${APK_APPLICATION_ID:-$DEFAULT_APPLICATION_ID}"
+KS="${APK_KEYSTORE:-build/debug.keystore}"
+if [ -n "${APK_KEYSTORE:-}" ] && [ ! -f "$KS" ]; then
+  echo "build-apk.sh: APK_KEYSTORE must point to an existing signing key" >&2
+  exit 1
+fi
+if [ "$APPLICATION_ID" != "$DEFAULT_APPLICATION_ID" ]; then
+  case "$APPLICATION_ID" in
+    *[!A-Za-z0-9_.]*) echo "build-apk.sh: invalid APK_APPLICATION_ID" >&2; exit 1 ;;
+  esac
+  if ! printf '%s\n' "$APPLICATION_ID" | grep -Eq '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$'; then
+    echo "build-apk.sh: invalid APK_APPLICATION_ID" >&2
+    exit 1
+  fi
+  O=build/apk-local
+fi
 # The version, from git: the name is the last tag's ("v0.3" makes 0.3), with what came after
 # it as git describe says it ("0.3-2-gabc1234", "-dirty" with uncommitted changes); the code
 # is the number of commits, which only grows. Without git (a source archive) VERSION_NAME and
@@ -25,6 +42,12 @@ if [ -z "$VERSION_CODE" ]; then
 fi
 rm -rf "$O" && mkdir -p "$O/assets"
 printf 'name=%s\ncode=%s\n' "$VERSION_NAME" "$VERSION_CODE" > "$O/version.properties"
+if [ "$APPLICATION_ID" != "$DEFAULT_APPLICATION_ID" ]; then
+  printf 'applicationId=%s\n' "$APPLICATION_ID" >> "$O/version.properties"
+  mkdir -p "$O/overlay/xml"
+  sed "s|android:targetPackage=\"dev\\.idroid\\.panel\"|android:targetPackage=\"$APPLICATION_ID\"|" \
+    app/res/xml/shortcuts.xml > "$O/overlay/xml/shortcuts.xml"
+fi
 mkdir -p "$O/lib/arm64-v8a"
 NDK="${ANDROID_NDK:-$SDK/ndk/30.0.16248370}"
 CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1)/bin/aarch64-linux-android29-clang"
@@ -127,7 +150,6 @@ fi
 # The Unicode data in ikernel (kernel/gen/unicode_names.inc).
 mkdir -p "$O/assets"
 { echo "== Unicode Character Database"; cat kernel/gen/UNICODE-LICENSE.txt; echo; } >> "$O/assets/NOTICES.txt"
-(cd "$O" && zip -q base.apk assets/NOTICES.txt)
 if [ -f build/camera/ISP.mediacapture ]; then
   mkdir -p "$O/assets/camera"
   cp build/camera/ISP.mediacapture "$O/assets/camera/"
@@ -232,11 +254,10 @@ if [ -e .git ] && revision=$(git describe --always --exclude='*' --abbrev=64 --d
   printf '%s\n' "$revision" > "$O/assets/revision.txt"
 fi
 # One signing key for every build, so a new build installs over the last one.
-KS=build/debug.keystore
 [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
   -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
 # Both names of the SDK's path: Gradle refuses two that differ.
-ANDROID_HOME="$SDK" ANDROID_SDK_ROOT="$SDK" ./gradlew :app:assembleRelease :app:hostClasses
+ANDROID_HOME="$SDK" ANDROID_SDK_ROOT="$SDK" ./gradlew -PidroidPreparedDir="$O" -PidroidKeystore="$KS" :app:assembleRelease :app:hostClasses
 APK=build/gradle/app/outputs/apk/release/app-release.apk
 # Gradle leaves out assets by their names (ignoreAssetsPattern in app/build.gradle.kts), without
 # a word: all that was prepared is in the package.

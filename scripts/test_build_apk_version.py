@@ -15,6 +15,8 @@ class ApkVersion(unittest.TestCase):
         self.root = Path(directory.name).resolve()
         (self.root / "scripts").mkdir()
         shutil.copy(Path(__file__).with_name("build-apk.sh"), self.root / "scripts")
+        (self.root / "app/res/xml").mkdir(parents=True)
+        shutil.copy(Path(__file__).parent.parent / "app/res/xml/shortcuts.xml", self.root / "app/res/xml")
         tools = self.root / "tools"
         tools.mkdir()
         # Stop after the versions are written, before the native build inputs are needed.
@@ -22,7 +24,7 @@ class ApkVersion(unittest.TestCase):
         ls.write_text("#!/bin/sh\nexit 0\n")
         ls.chmod(0o755)
         (self.root / "sdk").mkdir()
-        for name in ("dirname", "sed", "rm", "mkdir", "head", "git"):
+        for name in ("dirname", "sed", "rm", "mkdir", "head", "git", "grep"):
             (tools / name).symlink_to(shutil.which(name))
         self.env = dict(PATH=str(tools), HOME=str(self.root), ANDROID_HOME=str(self.root / "sdk"),
                         GIT_CEILING_DIRECTORIES=str(self.root.parent), GIT_CONFIG_NOSYSTEM="1")
@@ -32,8 +34,20 @@ class ApkVersion(unittest.TestCase):
                               env={**self.env, **overrides}, capture_output=True, text=True,
                               timeout=30)
         self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
-        written = (self.root / "build/apk/version.properties").read_text()
-        self.assertEqual(written, f"name={name}\ncode={code}\n")
+        local_id = overrides.get("APK_APPLICATION_ID")
+        out = self.root / ("build/apk-local" if local_id else "build/apk")
+        written = (out / "version.properties").read_text()
+        self.assertEqual(written, f"name={name}\ncode={code}\n" + (f"applicationId={local_id}\n" if local_id else ""))
+        return out
+
+    def test_local_package_metadata(self):
+        local_id = "local.xring.o3.idroid"
+        out = self.check_version("preview", "12", APK_APPLICATION_ID=local_id,
+                                 VERSION_NAME="preview", VERSION_CODE="12")
+        shortcut = (out / "overlay/xml/shortcuts.xml").read_text()
+        self.assertIn(f'android:targetPackage="{local_id}"', shortcut)
+        manifest = Path(__file__).parent.parent / "app/AndroidManifest.xml"
+        self.assertIn('android:authorities="${applicationId}.shizuku"', manifest.read_text())
 
     def test_source_archive(self):
         self.check_version("0.0-unknown", "1")

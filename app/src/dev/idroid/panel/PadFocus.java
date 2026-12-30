@@ -3,16 +3,10 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
-import android.content.SharedPreferences;
 import android.os.SystemClock;
-import android.view.Gravity;
 import android.view.InputDevice;
-import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
-import android.widget.Button;
-import android.widget.FrameLayout;
-import android.widget.Toast;
 
 import java.io.File;
 import java.io.IOException;
@@ -21,19 +15,17 @@ import java.util.concurrent.Executors;
 import java.util.function.Supplier;
 
 /**
- * Opt-in absolute touchpad capture for an Android 17+ Mac window.
- * Keep the touchscreen available for Android navigation and the release button.
+ * Automatic absolute touchpad capture for an Android 17+ Mac window.
+ * Keep the touchscreen available for Android navigation.
  */
 final class PadFocus implements FocusGate.Sink, PadMotion.Output {
     private final FocusGate gate = new FocusGate(this);
     private final PadMotion pad = new PadMotion(this);
     private final Activity activity;
     private final View panel;
-    private final Button button;
-    private final SharedPreferences settings;
     private final Supplier<PanelLink> current;
-    private final Runnable keys;
-    private boolean resumed, enabled, suspended, ignoreTouch, external, disposed;
+    private final boolean enabled;
+    private boolean foreground, external, disposed;
     private int device = -1;
     private int epoch;
     private final ExecutorService gestures =
@@ -41,108 +33,34 @@ final class PadFocus implements FocusGate.Sink, PadMotion.Output {
 
     // Keep the preference shared with the preview builds.
     private static final String OPT = "pad_focus_preview";
-    private static final int LEFT_CTRL = 29, RIGHT_CTRL = 97; // Linux input-event codes.
 
-    PadFocus(Activity a, FrameLayout parent, View p, Supplier<PanelLink> link, Runnable refresh) {
+    PadFocus(Activity a, View p, Supplier<PanelLink> link) {
         activity = a;
         panel = p;
         current = link;
-        keys = refresh;
-        settings = a.getSharedPreferences("pad_test", 0);
-        enabled = settings.getBoolean(OPT, false);
-        button = new Button(a);
-        button.setTextSize(12);
-        button.setAlpha(.84f);
-        button.setFocusable(false);
-        button.setOnClickListener(v -> {
-            if (gate.active())
-                leave();
-            else
-                enter();
-        });
-        button.setOnLongClickListener(v -> {
-            enabled = false;
-            suspended = false;
-            settings.edit().remove(OPT).apply();
-            gate.pauseCapture();
-            sync();
-            keys.run();
-            label();
-            Toast.makeText(a, R.string.mac_pad_restored, Toast.LENGTH_SHORT).show();
-            return true;
-        });
-        float d = a.getResources().getDisplayMetrics().density;
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                (int) (104 * d), (int) (49 * d), Gravity.RIGHT | Gravity.CENTER_VERTICAL);
-        lp.rightMargin = (int) (8 * d);
-        parent.addView(button, lp);
-        label();
+        enabled = "M367FC".equalsIgnoreCase(android.os.Build.MODEL)
+                || a.getSharedPreferences("pad_test", 0).getBoolean(OPT, false);
     }
 
-    private void label() {
-        button.setText(!enabled ? R.string.mac_pad_capture
-                : gate.active() ? R.string.mac_pad_release : R.string.mac_pad_resume);
-    }
-
-    private void enter() {
-        enabled = true;
-        suspended = false;
-        settings.edit().putBoolean(OPT, true).apply();
-        gate.resumeCapture();
-        sync();
-        keys.run();
-        label();
-    }
-
-    private void leave() {
-        if (!enabled) return;
-        suspended = true;
-        gate.pauseCapture();
-        keys.run();
-        label();
-    }
-
-    private void sync() {
-        gate.resumed(enabled && !disposed && !external && !activity.isInPictureInPictureMode()
-                && activity.hasWindowFocus() && resumed);
-        gate.focused(activity.hasWindowFocus() && !external);
-    }
-
-    void update(boolean foreground, boolean otherDisplay) {
-        resumed = foreground;
+    void update(boolean resumed, boolean otherDisplay) {
         external = otherDisplay;
-        sync();
+        boolean focused = enabled && !disposed && !external && !activity.isInPictureInPictureMode()
+                && activity.hasWindowFocus() && resumed;
+        if (foreground == focused) return;
+        foreground = focused;
+        gate.focused(focused);
+        if (focused) gate.resumeCapture();
+        gate.resumed(focused);
     }
 
-    boolean releaseKeys() { return enabled && suspended; }
     void dispose() {
         disposed = true;
-        sync();
+        update(false, external);
         gestures.shutdownNow();
     }
 
-    boolean ctrl(KeyEvent event) {
-        int key = event.getKeyCode();
-        if (key != KeyEvent.KEYCODE_CTRL_LEFT && key != KeyEvent.KEYCODE_CTRL_RIGHT)
-            return false;
-        return ctrl(key == KeyEvent.KEYCODE_CTRL_LEFT ? LEFT_CTRL : RIGHT_CTRL,
-                event.getAction() == KeyEvent.ACTION_DOWN);
-    }
-
-    boolean ctrl(int code, boolean down) {
-        if (!enabled || suspended || (code != LEFT_CTRL && code != RIGHT_CTRL)) return false;
-        if (!gate.ctrl(code == LEFT_CTRL, down)) return false;
-        suspended = true;
-        // Defer until the raw key callback has returned; focus(false) drains held keys.
-        panel.post(keys);
-        label();
-        return true;
-    }
-
     void capture(boolean on) {
-        if (!enabled && !gate.active()) return;
-        gate.captured(on);
-        label();
+        if (enabled) gate.captured(on);
     }
 
     @Override public void acquire(int ticket) {
@@ -150,33 +68,26 @@ final class PadFocus implements FocusGate.Sink, PadMotion.Output {
             if (!gate.requesting(ticket)) return;
             if (!panel.hasWindowFocus() || !panel.isAttachedToWindow()) {
                 gate.timeout(ticket);
-                label();
                 return;
             }
             panel.setFocusableInTouchMode(true);
             if (!panel.requestFocus()) {
                 gate.timeout(ticket);
-                label();
                 return;
             }
             panel.requestPointerCapture(View.POINTER_CAPTURE_MODE_ABSOLUTE);
-            panel.postDelayed(() -> {
-                gate.timeout(ticket);
-                label();
-            }, 1700);
+            panel.postDelayed(() -> gate.timeout(ticket), 1700);
         });
     }
 
     @Override public void release() {
         panel.releasePointerCapture();
-        label();
     }
 
     @Override public void reset() {
         epoch++;
         pad.cancel();
         device = -1;
-        ignoreTouch = false;
     }
 
     @Override public void pointer(float dx, float dy, int buttons) {
@@ -225,31 +136,12 @@ final class PadFocus implements FocusGate.Sink, PadMotion.Output {
 
     boolean event(MotionEvent e) {
         int a = e.getActionMasked();
-        if (!enabled) return false;
-        if (e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) {
-            if (a == MotionEvent.ACTION_DOWN && suspended && !external) {
-                int[] pos = new int[2];
-                button.getLocationOnScreen(pos);
-                float x = e.getRawX() - pos[0], y = e.getRawY() - pos[1];
-                if (x >= 0 && x < button.getWidth() && y >= 0 && y < button.getHeight()) return false;
-                // Keep edge navigation usable; consume the first tap that resumes.
-                float margin = 32 * activity.getResources().getDisplayMetrics().density;
-                if (e.getX() > margin && e.getX() < panel.getWidth() - margin && e.getY() > margin
-                        && e.getY() < panel.getHeight() - margin) {
-                    enter();
-                    ignoreTouch = true;
-                }
-            }
-            boolean consumed = ignoreTouch;
-            if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) ignoreTouch = false;
-            return consumed;
-        }
+        if (!enabled || e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) return false;
         if (!gate.active()) return false;
         if (e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) {
             // Android captures a mouse at the same time. Restore its original absolute path.
             gate.pauseCapture();
-            label();
-            return true;
+                return true;
         }
         if (!e.isFromSource(InputDevice.SOURCE_TOUCHPAD)) return false;
         if (a == MotionEvent.ACTION_CANCEL) {
@@ -262,8 +154,7 @@ final class PadFocus implements FocusGate.Sink, PadMotion.Output {
         float rx = resolution(d, MotionEvent.AXIS_X), ry = resolution(d, MotionEvent.AXIS_Y);
         if (!(rx > 0 && ry > 0)) {
             gate.pauseCapture();
-            label();
-            return true;
+                return true;
         }
         int n = e.getPointerCount();
         if (a == MotionEvent.ACTION_DOWN) {

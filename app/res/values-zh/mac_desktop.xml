@@ -1,9 +1,5 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
-    <string name="mac_pad_capture">接管触控板</string>
-    <string name="mac_pad_release">释放输入</string>
-    <string name="mac_pad_resume">重新接管</string>
-    <string name="mac_pad_restored">已恢复原输入模式</string>
     <string name="settings_mac_mouse">触屏模拟鼠标</string>
     <string name="settings_mac_mouse_detail">模拟鼠标时，单指点按或拖动，双指轻点右击、滑动滚动。长按键盘栏的指针按钮可切换触控方式。</string>
     <string name="settings_mac_shift_input_source">轻按 Shift 切换输入源</string>
