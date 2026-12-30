@@ -98,6 +98,15 @@ final class MacControls extends FrameLayout {
     private final TextView externalBtn;
     private ImageButton trackpadBtn;
     private TextView barKeyboardBtn, unicodeBtn;
+    private final Runnable captureChanged = this::updateCaptureCount;
+
+    private void updateCaptureCount() {
+        int count = KeyboardCapture.grabbedCount();
+        boolean enabled = KeyboardCapture.enabled(getContext());
+        barKeyboardBtn.setText(enabled ? "⌨ " + count : "⌨");
+        barKeyboardBtn.setTooltipText(enabled
+                ? getContext().getString(R.string.mac_keyboard_grab_count, count) : null);
+    }
     private MacInputSource inputSource;
     private boolean unicode;
     private final UnicodeDrain unicodeDrain = new UnicodeDrain();
@@ -576,6 +585,8 @@ final class MacControls extends FrameLayout {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        KeyboardCapture.addStatusListener(captureChanged);
+        updateCaptureCount();
         panelPrefs.registerOnSharedPreferenceChangeListener(panelPrefChanged);
         showKeyboardButton = panelPrefs.getBoolean(PREF_KEYBOARD_BUTTON, true);
         showTopHandle = panelPrefs.getBoolean(PREF_TOP_HANDLE, true);
@@ -676,6 +687,7 @@ final class MacControls extends FrameLayout {
     @Override
     protected void onDetachedFromWindow() {
         releaseAllKeys();
+        KeyboardCapture.removeStatusListener(captureChanged);
         panelPrefs.unregisterOnSharedPreferenceChangeListener(panelPrefChanged);
         removeCallbacks(autoCloseBar);
         phoneTouchActive = false;

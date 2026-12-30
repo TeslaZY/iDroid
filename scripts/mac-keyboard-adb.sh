@@ -40,7 +40,14 @@ case "$1" in
         echo "Session stopped"
         exit 0 ;;
 esac
-if session_live; then echo "Session $owner already running"; exit 0; fi
+if session_live; then
+    if ps -p "$owner" -o ARGS | grep -q 'idroid-keyboard-session-v3'; then
+        echo "Session $owner already running"
+        exit 0
+    fi
+    echo "Old session $owner. Run stop, then start to upgrade the coordinator." >&2
+    exit 1
+fi
 dumpsys window | grep 'mCurrentFocus=' | grep -F "$pkg/dev.idroid.panel.MainActivity" >/dev/null ||
     { echo "Bring the macOS desktop to the front first" >&2; exit 1; }
 app grep -q 'name="capture-keys" value="true"' shared_prefs/mac-controls.xml ||
@@ -57,11 +64,21 @@ if app test -d "$d"; then retire; fi
 # The coordinator waits for the app, not for adb. Only a live, focused guest
 # may start a worker. End its input stream on release, client death or EOF.
 session=$(cat <<'SESSION'
-# idroid-keyboard-session
+# idroid-keyboard-session-v3
 set -eu
 pkg=local.xring.o3.idroid
 d=cache/idroid-adb-keyboard
-lib=$1
+expected=$1
+# Package replacement changes the installation directory. Never run a changed
+# binary just because its new path came from PackageManager.
+resolve_worker() {
+    apk=$(pm path "$pkg") || return 1
+    case "$apk" in package:/data/app/*/base.apk) ;; *) return 1;; esac
+    apk=${apk#package:}
+    lib=${apk%/base.apk}/lib/arm64/libidroidkeygrab.so
+    digest=$(sha256sum "$lib") || return 1
+    [ "${digest%% *}" = "$expected" ]
+}
 app() { run-as "$pkg" "$@"; }
 owns() { [ "$(app cat "$d/owner" 2>/dev/null)" = "$$" ]; }
 enabled() { app grep -q 'name="capture-keys" value="true"' shared_prefs/mac-controls.xml; }
@@ -75,7 +92,7 @@ serve() {
         case "$command" in 'g '*) ;; *) continue;; esac
         number=${command#g }
         case "$number" in ''|0|*[!0-9]*) continue;; esac
-        owns && enabled && foreground || continue
+        owns && enabled && resolve_worker && foreground || continue
         # The worker's output goes straight to the private event pipe. Only
         # session commands flow through the shell. No worker runs between grabs.
         {
@@ -97,8 +114,24 @@ if ! app mv -T "$pre" "$d"; then
     app rmdir "$pre"
     exit 1
 fi
-while owns && enabled && test -x "$lib"; do
-    app cat "$d/commands" | serve | app sh -c "cat > $d/events" || break
+# During an in-place update run-as can briefly be unavailable. Keep no
+# keyboard open while waiting, and never attach to a replacement session.
+still_ours() {
+    for pause in 0.1 0.2 0.4 0.8 1.6 2; do
+        if owner=$(app cat "$d/owner" 2>/dev/null); then
+            [ "$owner" = "$$" ] || return 1
+            if enabled && app test -p "$d/commands" && app test -p "$d/events"; then return 0; fi
+            # Distinguish a confirmed opt-out from a failed run-as during replacement.
+            if app grep -q 'name="capture-keys" value="false"' shared_prefs/mac-controls.xml; then
+                return 1
+            fi
+        fi
+        sleep "$pause"
+    done
+    return 1
+}
+while still_ours; do
+    app cat "$d/commands" | serve | app sh -c "cat > $d/events" || :
     # A fresh pair of readers accepts the next Activity, even after its process changed.
     sleep .15
 done
@@ -109,7 +142,7 @@ fi
 SESSION
 )
 # Separate the local session's lifetime and standard descriptors from adb.
-setsid /system/bin/sh -c "$session" idroid-keyboard-session "$lib" </dev/null >/dev/null 2>&1 &
+setsid /system/bin/sh -c "$session" idroid-keyboard-session "${hash%% *}" </dev/null >/dev/null 2>&1 &
 for attempt in 1 2 3 4 5 6 7 8 9 10; do
     sleep .2
     if session_live && held; then echo "Session $owner, keyboard worker started"; exit 0; fi
