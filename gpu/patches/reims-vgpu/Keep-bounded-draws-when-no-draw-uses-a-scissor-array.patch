@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Thu, 31 Dec 2026 01:49:37 +0800
+Subject: [PATCH] Keep bounded draws when no draw uses a scissor array
+
+Port the S12 scissor-state fix to the current typed array parser. Treat a well-formed multi-viewport scissor as unknown state until replaced, and keep the conservative colour hint and malformed-array fallback.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ .../reims-vgpu/src/graphics/decode/cmdbuf.rs  | 21 +++++++++++++++++++
+ .../reims-vgpu/src/graphics/decode/render.rs  | 14 +++++++++----
+ 2 files changed, 31 insertions(+), 4 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index 06148e0758101d6dd4c15f05c8d196c127e1eae0..bb1cf37ce47fb75bd53e37a2b7be4bd31a7117dc 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -5662,6 +5662,12 @@ fn render_pass_hints(
+         }
+         match render::classify_pass_op(tag, body) {
+             render::PassOp::SetScissor(rect) => current_scissor = Some(rect),
++            render::PassOp::ScissorArray => {
++                // A following explicit scissor can establish the draw bounds again.
++                // Keep the existing conservative colour-attachment hint for arrays.
++                current_scissor = None;
++                colors_valid = false;
++            }
+             render::PassOp::SetPipeline(id) => {
+                 let (fetches, colors) = pipeline_info(id);
+                 pipeline_fetches = fetches;
+@@ -19752,6 +19758,21 @@ pub(super) mod tests {
+         .concat();
+         assert_eq!(render_scissor_bounds(&multi_vp), None);
+ 
++        let array = || op(RGFX_OP_RENDER_SET_SCISSOR_RECTS, &two_rects);
++        let a = || scissor(10, 20, 30, 40);
++        let b = || scissor(70, 80, 9, 17);
++        let restored = [array(), a(), draw(), end.clone()].concat();
++        assert_eq!(render_scissor_bounds(&restored), Some([10, 20, 30, 40]));
++        let unused = [a(), draw(), array(), end.clone()].concat();
++        assert_eq!(render_scissor_bounds(&unused), Some([10, 20, 30, 40]));
++        let disjoint = [a(), draw(), array(), b(), draw(), end.clone()].concat();
++        assert_eq!(render_scissor_bounds(&disjoint), Some([10, 20, 69, 77]));
++        let consumed = [a(), draw(), array(), draw(), b(), draw(), end.clone()].concat();
++        assert_eq!(render_scissor_bounds(&consumed), None);
++        let truncated = op(RGFX_OP_RENDER_SET_SCISSOR_RECTS, &two_rects[..two_rects.len() - 8]);
++        let malformed = [truncated, a(), draw(), end.clone()].concat();
++        assert_eq!(render_scissor_bounds(&malformed), None);
++
+         // Draw before any scissor uses default full pass -> None.
+         let default_draw = [draw(), scissor(10, 10, 20, 20), draw(), end.clone()].concat();
+         assert_eq!(render_scissor_bounds(&default_draw), None);
+diff --git a/crates/reims-vgpu/src/graphics/decode/render.rs b/crates/reims-vgpu/src/graphics/decode/render.rs
+index 2a51835e7adfd6476935575ccc79637a8e07ade1..9841bedc854bf7f1452bca9f1b63936fc9c0e152 100644
+--- a/crates/reims-vgpu/src/graphics/decode/render.rs
++++ b/crates/reims-vgpu/src/graphics/decode/render.rs
+@@ -276,6 +276,8 @@ tailed! {
+ pub(super) enum PassOp {
+     /// Sets the active scissor bounding box (`None` = empty scissor, `Some([x0, y0, x1, y1])`).
+     SetScissor(Option<[u32; 4]>),
++    /// Replaces the scissor state with an array whose acceptance depends on the device.
++    ScissorArray,
+     /// Binds a render pipeline state by object ID.
+     SetPipeline(u64),
+     /// A rasterized draw clipped to the active scissor rectangle(s).
+@@ -314,10 +316,14 @@ pub(super) fn classify_pass_op(tag: u16, payload: &[u8]) -> PassOp {
+                 return PassOp::Unbounded;
+             };
+             // A device without multiViewport can keep the previous scissor.
+-            let (Some(e), 1) = (rects.iter().next(), rects.len()) else {
+-                return PassOp::Unbounded;
+-            };
+-            PassOp::SetScissor(rect_bounds(e.x, e.y, e.width, e.height))
++            match rects.len() {
++                1 => {
++                    let e = rects.iter().next().expect("one decoded scissor");
++                    PassOp::SetScissor(rect_bounds(e.x, e.y, e.width, e.height))
++                }
++                2..=16 => PassOp::ScissorArray,
++                _ => PassOp::Unbounded,
++            }
+         }
+         RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE => {
+             let Ok(m) = body::<RgfxOpSetPipelineState>(tag, payload) else {
