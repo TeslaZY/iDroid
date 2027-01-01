@@ -866,7 +866,8 @@ final class MacControls extends FrameLayout {
     private final MacKeyMap.HeldKeys canceled = new MacKeyMap.HeldKeys();
     // Those of a keyboard whose chord did become a Back: held until their real release.
     private final MacKeyMap.HeldKeys recovered = new MacKeyMap.HeldKeys();
-    private final Runnable releaseCanceled = () -> canceled.drain((device, key) -> keyboardUsage(device, key, false));
+    private final Runnable releaseCanceled = () -> canceled.drain((device, key) ->
+            keyboardUsage(device, key, false, android.os.SystemClock.uptimeMillis(), false, false));
 
     /**
      * Android's input dispatcher turns Meta+Backspace into Back before any window sees it, and
