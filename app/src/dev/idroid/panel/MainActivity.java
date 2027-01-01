@@ -307,6 +307,7 @@ public class MainActivity extends Activity {
             @Override
             public void onExternalDisplayChanged(boolean available, boolean active, String label) {
                 if (macControls != null) macControls.setExternalDisplay(available, active, label);
+                if (padFocus != null) padFocus.update(resumed, active);
                 syncDisplayRefreshRate();
             }
 
@@ -339,6 +340,8 @@ public class MainActivity extends Activity {
         keyCapture = new KeyboardCapture(this, (code, down) -> {
             if (macControls != null) macControls.handleRawKey(code, down);
         });
+        if (Build.VERSION.SDK_INT >= 37)
+            panel.absolutePad = padFocus = new PadFocus(this, panel, () -> link);
         return all;
     }
 
@@ -765,6 +768,7 @@ public class MainActivity extends Activity {
 
     // Android took this window's last touch away, wherever it was, and no key came since: a gesture.
     private boolean touchTaken;
+    private PadFocus padFocus;
 
     /**
      * A back before Android 14, which says nothing of its gesture: the panel saw where the touch
@@ -1004,10 +1008,16 @@ public class MainActivity extends Activity {
         return true;
     }
 
+    @Override public void onPointerCaptureChanged(boolean captured) {
+        super.onPointerCaptureChanged(captured);
+        if (padFocus != null) padFocus.capture(captured);
+    }
+
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) touchTaken = false;
         else if (e.getActionMasked() == android.view.MotionEvent.ACTION_CANCEL) touchTaken = true;
+        if (padFocus != null && padFocus.event(e)) return true;
         if (!watch && !mac && e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e)) return true;
         boolean wakeAfter = macControls != null && macControls.onPhoneTouchBeforeDispatch(e);
         boolean handled = super.dispatchTouchEvent(e);
@@ -1017,6 +1027,7 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchGenericMotionEvent(android.view.MotionEvent e) {
+        if (padFocus != null && padFocus.event(e)) return true;
         if (!watch && !mac && ((e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && gamepad.touch(e))
                 || gamepad.motion(e))) return true;
         return super.dispatchGenericMotionEvent(e);
@@ -1048,6 +1059,8 @@ public class MainActivity extends Activity {
 
     /** The keyboard is macOS's while either of its windows, here or external, has the focus. */
     private void syncKeyCapture() {
+        if (padFocus != null)
+            padFocus.update(resumed, external != null && external.activeDisplay() != null);
         if (keyCapture != null)
             keyCapture.focus(resumed && panelHasFocus() && !isInPictureInPictureMode());
     }
@@ -2236,6 +2249,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (padFocus != null) padFocus.dispose();
         // A replacement activity owns the guest now: a settling lock or deferred
         // link stop from this one must not lock its guest or retire its link.
         volumeHandler.removeCallbacks(stopLinkWhenLockSettles);

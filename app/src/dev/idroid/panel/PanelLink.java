@@ -313,6 +313,14 @@ final class PanelLink {
         send(keys(page, first, firstDown, second, secondDown));
     }
 
+    void tapKeyboardShortcut(int modifier, int key) {
+        ByteBuffer pressed = keys(PAGE_KEYBOARD, modifier, true, key, true);
+        ByteBuffer released = keys(PAGE_KEYBOARD, key, false, modifier, false);
+        ByteBuffer chord = ByteBuffer.allocate(pressed.capacity() + released.capacity());
+        chord.put(pressed.array()).put(released.array());
+        send(chord);
+    }
+
     private static ByteBuffer keys(int page, int first, boolean firstDown, int second, boolean secondDown) {
         ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
         pair.putInt(KEY).putInt(page).putInt(first).putInt(firstDown ? 1 : 0).putInt(0);

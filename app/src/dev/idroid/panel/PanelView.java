@@ -110,6 +110,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private View visionHint;
     private long visionFirstFrame, visionChromeAt;
     private final Runnable visionCheck = this::checkVisionScene;
+    PadFocus absolutePad;
     /** What the pen means here: an Apple Pencil on an iPad, a mouse on an iPhone or a Mac (PenState). */
     private final PenState pen;
     /** pen.mouse() and pen.pencil(), read on every sample. */
@@ -3593,6 +3594,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     @Override public boolean onCapturedPointerEvent(MotionEvent e) {
+        if (mac && absolutePad != null && absolutePad.event(e)) {
+            DisplayLink.activity(this);
+            return true;
+        }
         if (watch || mac || vision != null) return false;
         if (e.isFromSource(android.view.InputDevice.SOURCE_TOUCHPAD) && link.gamepad.touch(e)) {
             DisplayLink.activity(this);
@@ -3668,6 +3673,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private void updateMouseCapture() {
+        // The Mac uses the absolute pad capture instead of the iOS mouse slots.
+        if (mac) return;
         if (!mice.shouldCapture() || iosDesktop()) {
             if (hasPointerCapture()) releasePointerCapture();
         } else if (!hasPointerCapture() && hasWindowFocus()) {
