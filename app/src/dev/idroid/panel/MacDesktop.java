@@ -22,6 +22,38 @@ final class MacDesktop {
 
     private MacDesktop() { }
 
+    /** UI-thread demand samples. Only the vote is read by other threads. */
+    static final class RefreshDemand {
+        static final int IDLE_HZ = 60;
+        private long sampledAt = -1, frames, activeAt;
+        private volatile boolean idle;
+
+        void reset() {
+            sampledAt = -1;
+            idle = false;
+        }
+
+        void input(long now) {
+            activeAt = now;
+            idle = false;
+        }
+
+        void sample(long now, long count) {
+            if (sampledAt < 0 || count < frames || (count - frames) * 1000 >= 38 * (now - sampledAt)) {
+                activeAt = now;
+            }
+            sampledAt = now;
+            frames = count;
+            idle = now - activeAt >= 1750;
+        }
+
+        boolean idle() { return idle; }
+
+        int vote(int requested, boolean external) {
+            return idle && !external ? Math.min(IDLE_HZ, requested) : requested;
+        }
+    }
+
     enum HostOs {
         MACOS("macOS", "scrcpy", "brew install scrcpy && brew install --cask android-platform-tools", "ralt"),
         WINDOWS("Windows", "scrcpy.exe", "winget install Genymobile.scrcpy", "rctrl"),
