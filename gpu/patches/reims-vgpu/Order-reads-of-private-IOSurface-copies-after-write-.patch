@@ -1,0 +1,455 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TeslaZY <TeslaZY@outlook.com>
+Date: Sat, 26 Dec 2026 01:45:53 +0800
+Subject: [PATCH] Order reads of private IOSurface copies after write-back
+
+Register each private write at publication or scheduling. Hold a surface-specific copy lease while uploading and writing back, then retire the exact write once the backing and seed are current.
+
+Upstream-Status: Pending
+Signed-off-by: TeslaZY <TeslaZY@outlook.com>
+---
+ guest/bundle/src/RgfxCommandObjects.mm | 58 +++++++++++------
+ guest/bundle/src/RgfxIOSurface.h       |  7 +-
+ guest/bundle/src/RgfxIOSurface.mm      | 88 ++++++++++++++++++++++----
+ guest/bundle/src/RgfxMetalDevice.mm    | 10 +++
+ guest/bundle/src/RgfxRegion.hpp        | 14 ++++
+ guest/kext/src/RgfxUserClientABI.hpp   | 12 ++++
+ 6 files changed, 158 insertions(+), 31 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 501112f45663dda5e428566d1bc79a6bd913048e..4cc782b06b7478ec324c52b206d13d648138dd9e 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -2107,8 +2107,8 @@ static NSError *rgfxCommandBufferError(NSInteger code);
+ @interface RgfxCmdBuffer () <RgfxTurnBuffer>
+ - (void)rgfxHostDone:(const RgfxCbComplete *)msg;
+ - (void)rgfxDeliverCompletion:(const RgfxCbComplete *)msg;
+-- (void)rgfxWriteBackAndRetire:(uint64_t)seqno;
+-- (void)rgfxWriteBackCopies;
++- (void)rgfxWriteBackAndRetire:(uint64_t)seqno success:(bool)success;
++- (void)rgfxWriteBackCopies:(uint64_t)seqno success:(bool)success;
+ - (void)rgfxReachScheduled;
+ - (void)rgfxReachSubmitted;
+ /// Lets its commitAndWaitUntilSubmitted return (rgfxReachSubmitted, or its post).
+@@ -3193,7 +3193,7 @@ RGFX_ANSWERS(uint32_t, rgfxPresentWaits, _presentWaits.load(std::memory_order_ac
+ 	std::vector<std::shared_ptr<void>> written = _surfaceWrites;
+ 	std::vector<std::shared_ptr<void>> read = _surfaceReads;
+ 	RgfxRegion *writesRegion = _surfaceWritesRegion;
+-	std::function<void(uint64_t)> expect;
++	std::function<void(uint64_t, bool)> expect;
+ 	std::function<void()> whileWaiting;
+ #if defined(__arm64__)
+ 	// The scheduled signals its queue's submission reaches now, before it goes on its ring and
+@@ -3206,14 +3206,23 @@ RGFX_ANSWERS(uint32_t, rgfxPresentWaits, _presentWaits.load(std::memory_order_ac
+ 		const bool asks = _asksSubmitted;
+ 		const bool whereSeen = _deliversWhereSeen;
+ 		const bool schedulesWhereSeen = _schedulesWhereSeen;
+-		expect = [reader, strongSelf, queue, asks, whereSeen, schedulesWhereSeen](uint64_t seqno) {
++		expect = [reader, strongSelf, queue, asks, whereSeen, schedulesWhereSeen](uint64_t seqno,
++		                                                                       bool held) {
++			// Match Metal's scheduling rule. An unheld buffer names a private write before
++			// publication; an event-held one names it only on its scheduled notification.
++			if (!held && !strongSelf->_eventsAlone)
++				rgfxIOSurfaceTrackPrivateWrites(strongSelf->_surfaceWrites, queue.rgfxObjId,
++				                                seqno, true);
+ 			if (asks) {
+ 				reader->expectSubmitted(seqno, [strongSelf](const RgfxCbSubmitted &) {
+ 					[strongSelf rgfxReachSubmitted];
+ 				});
+ 			}
+-			reader->expectScheduled(seqno, [strongSelf, queue, reader, schedulesWhereSeen](
+-			                                   const RgfxCbScheduled &) {
++			reader->expectScheduled(seqno, [strongSelf, queue, reader, schedulesWhereSeen, held,
++			                                  seqno](const RgfxCbScheduled &) {
++				if (held && !strongSelf->_eventsAlone)
++					rgfxIOSurfaceTrackPrivateWrites(strongSelf->_surfaceWrites, queue.rgfxObjId,
++					                                seqno, true);
+ 				[strongSelf rgfxReachSubmitted];
+ 				[strongSelf rgfxScheduledNamesAccesses];
+ 				[queue rgfxDeliver:^{
+@@ -3321,11 +3330,11 @@ RGFX_ANSWERS(uint32_t, rgfxPresentWaits, _presentWaits.load(std::memory_order_ac
+ 	}
+ 	// The seqno the buffer's completion was expected at, forgotten where it never went.
+ 	uint64_t expectedAt = 0;
+-	std::function<void(uint64_t)> expectAt = expect;
+-	if (expect && via.control != nullptr)
+-		expectAt = [&expect, &expectedAt](uint64_t seqno) {
++	std::function<void(uint64_t)> expectAt;
++	if (expect)
++		expectAt = [&expect, &expectedAt, held](uint64_t seqno) {
+ 			expectedAt = seqno;
+-			expect(seqno);
++			expect(seqno, held);
+ 		};
+ 	bool posted = heldPosted && writesPosted &&
+ 	              _encoder->finish(&_seqno, whileWaiting, expectAt, outOfLine ? &_body : nullptr,
+@@ -3339,6 +3348,8 @@ RGFX_ANSWERS(uint32_t, rgfxPresentWaits, _presentWaits.load(std::memory_order_ac
+ 		if (!via.refused)
+ 			return;
+ 		heldPosted = false;
++		if (expectedAt != 0)
++			rgfxIOSurfaceTrackPrivateWrites(written, queue.rgfxObjId, expectedAt, false);
+ 		if (expectedAt != 0 && _reader != nullptr)
+ 			_reader->forget(expectedAt);
+ 		expectedAt = 0;
+@@ -3367,6 +3378,7 @@ RGFX_ANSWERS(uint32_t, rgfxPresentWaits, _presentWaits.load(std::memory_order_ac
+ 			                    : @"an object made before it, or a write into one, never reached the "
+ 			                      @"device",
+ 			            noBlock ? @"OutOfMemory" : @"Internal");
++		rgfxIOSurfaceTrackPrivateWrites(written, queue.rgfxObjId, expectedAt, false);
+ 		_surfaceWritesRegion = nullptr;
+ 		writesRegion = nullptr;
+ 		written.clear();
+@@ -3416,8 +3428,10 @@ RGFX_ANSWERS(uint32_t, rgfxPresentWaits, _presentWaits.load(std::memory_order_ac
+ 	} else if (held) {
+ 		[queue rgfxNoteHeldGone];
+ 	}
+-	if (!posted)
++	if (!posted) {
++		rgfxIOSurfaceTrackPrivateWrites(written, queue.rgfxObjId, expectedAt, false);
+ 		_surfaceWritesRegion = nullptr;
++	}
+ 	// The CPU's part ends here, posted or not; the completion may already have come.
+ 	CFTimeInterval unset = 0;
+ 	_kernelEnd.compare_exchange_strong(unset, rgfxHostTime());
+@@ -3722,8 +3736,12 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
+ - (void)rgfxHostDone:(const RgfxCbComplete *)msg
+ {
+ 	// Failed at the device's stop (RgfxReplyReader::stop), or taken as it stopped.
+-	if (_reader != nullptr && _reader->stopped())
++	const uint64_t copySeqno = msg->header.seqno;
++	const bool copySucceeded = msg->status == RGFX_CB_OK;
++	if (_reader != nullptr && _reader->stopped()) {
++		rgfxIOSurfaceTrackPrivateWrites(_surfaceWrites, [_queue rgfxObjId], copySeqno, false);
+ 		[self rgfxLetRegionWorkGo];
++	}
+ 	if (!_isCpuRead)
+ 		[_queue rgfxNoteDone];
+ 	[self rgfxNoteStage:kRgfxStageCompletionInterrupt];
+@@ -3800,7 +3818,7 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
+ 			_writtenBack = dispatch_semaphore_create(0);
+ 			RgfxCmdBuffer *strongSelf = self;
+ 			dispatch_async([_queue rgfxWriteBackQueue], ^{
+-				[strongSelf rgfxWriteBackAndRetire:seqno];
++				[strongSelf rgfxWriteBackAndRetire:seqno success:copySucceeded];
+ 			});
+ 		}
+ 	}
+@@ -3816,7 +3834,7 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
+ 		_writtenBack = writtenBack;
+ 		RgfxCmdBuffer *strongSelf = self;
+ 		dispatch_async([_queue rgfxWriteBackQueue], ^{
+-			[strongSelf rgfxWriteBackCopies];
++			[strongSelf rgfxWriteBackCopies:copySeqno success:copySucceeded];
+ 			dispatch_semaphore_signal(writtenBack);
+ 		});
+ 	}
+@@ -3850,7 +3868,7 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
+ // held buffer whose CB_SCHEDULED did not come, named at its delivery's rgfxReachScheduled; one
+ // whose post's naming is still to come) are named to no one: a naming already under way holds
+ // `_namedLock`, which this waits for.
+-- (void)rgfxWriteBackAndRetire:(uint64_t)seqno
++- (void)rgfxWriteBackAndRetire:(uint64_t)seqno success:(bool)success
+ {
+ 	// Its accesses named from here would reach the kext after its retire: none are.
+ 	{
+@@ -3861,7 +3879,7 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
+ 		_namedRegion = nullptr;
+ 		_namedGone = true;
+ 	}
+-	[self rgfxWriteBackCopies];
++	[self rgfxWriteBackCopies:seqno success:success];
+ 	rgfxIOSurfaceRetire(_surfaceWritesRegion, [_queue rgfxObjId], seqno);
+ 	_surfaceWritesRegion = nullptr;
+ 	[_queue rgfxRetiredLate];
+@@ -3871,9 +3889,10 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
+ // Writes back what this buffer wrote of its copies, on its queue's write-back queue: its
+ // surfaces' copies, then the app memory under its no-copy buffers, and under those of the buffers
+ // in flight where it waited for an event; the resources it kept are then out of flight.
+-- (void)rgfxWriteBackCopies
++- (void)rgfxWriteBackCopies:(uint64_t)seqno success:(bool)success
+ {
+-	rgfxIOSurfaceWriteBack(_surfaceWrites);
++	rgfxIOSurfaceWriteBack(_surfaceWrites, success);
++	rgfxIOSurfaceTrackPrivateWrites(_surfaceWrites, [_queue rgfxObjId], seqno, false);
+ 	_surfaceWrites.clear();
+ 	if (_writesBackInFlight)
+ 		rgfxShadowsWriteBackInFlight();
+@@ -3897,7 +3916,8 @@ static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
+ 	// here where no take did.
+ 	if (_writtenBack != nil)
+ 		dispatch_semaphore_wait(_writtenBack, DISPATCH_TIME_FOREVER);
+-	rgfxIOSurfaceWriteBack(_surfaceWrites);
++	rgfxIOSurfaceWriteBack(_surfaceWrites, msg->status == RGFX_CB_OK);
++	rgfxIOSurfaceTrackPrivateWrites(_surfaceWrites, [_queue rgfxObjId], msg->header.seqno, false);
+ 	_surfaceWrites.clear();
+ 	_surfaceReads.clear();
+ 	{
+diff --git a/guest/bundle/src/RgfxIOSurface.h b/guest/bundle/src/RgfxIOSurface.h
+index c377d4652277dccafd89d381e3bb55d683c6d71f..f0001331104091d93527e4a6047ed7c2188410bd 100644
+--- a/guest/bundle/src/RgfxIOSurface.h
++++ b/guest/bundle/src/RgfxIOSurface.h
+@@ -518,7 +518,12 @@ void rgfxIOSurfaceNoteCommitted(const std::vector<std::shared_ptr<void>> &writes
+ /// encoder) back to its surface's pages, once each (a view in place needs none). It takes no
+ /// lock of the surface: a lock waits for this buffer's writes, which retire only after it, and
+ /// a GPU's write leaves the seed where the commit moved it.
+-void rgfxIOSurfaceWriteBack(const std::vector<std::shared_ptr<void>> &writes);
++void rgfxIOSurfaceWriteBack(const std::vector<std::shared_ptr<void>> &writes, bool success = true);
++
++/// Registers queued writes of process-private copies, or retires them after pixels and seed
++/// are published. Cancelled buffers retire without copying undefined pixels.
++bool rgfxIOSurfaceTrackPrivateWrites(const std::vector<std::shared_ptr<void>> &writes,
++                                   uint64_t queue, uint64_t seqno, bool note);
+ 
+ /// Whether every view in `writes` (taken from a command buffer's encoder) is in place, none a
+ /// copy rgfxIOSurfaceWriteBack writes back: the buffer's results are then in the surfaces' pages
+diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
+index faded8696586324aac84bfa31e8c3984fc2ed6a3..37586b53f5a1e20c9780ce3644ab234e9801e755 100644
+--- a/guest/bundle/src/RgfxIOSurface.mm
++++ b/guest/bundle/src/RgfxIOSurface.mm
+@@ -709,6 +709,29 @@ static_assert(sizeof(RgfxSurfaceHeader) == kRgfxSurfaceWritersOffset,
+ /// plane 0 reads plane 1's chroma) finds both in the one buffer, and every texture over the
+ /// surface reads and writes the same bytes, as Metal's over one surface do. In place, the shared
+ /// block holds only the header and the writers.
++class PrivateSurfaceCopy {
++public:
++	PrivateSurfaceCopy(RgfxRegion *region, uint32_t surface, unsigned op)
++	    : region(region), surface(surface),
++	      held(region == nullptr || region->privateSurface(surface, op))
++	{
++	}
++	~PrivateSurfaceCopy()
++	{
++		if (held && region != nullptr)
++			region->privateSurface(surface, kRgfxPrivateSurfaceRelease);
++	}
++	PrivateSurfaceCopy(const PrivateSurfaceCopy &) = delete;
++	PrivateSurfaceCopy &operator=(const PrivateSurfaceCopy &) = delete;
++
++	explicit operator bool() const { return held; }
++
++private:
++	RgfxRegion *region;
++	uint32_t surface;
++	bool held;
++};
++
+ struct RgfxSurfaceShadow {
+ 	IOSurfaceRef surface = nullptr; // retained
+ 	uint32_t surfaceId = 0;
+@@ -1082,16 +1105,23 @@ struct RgfxSurfaceShadow {
+ 	/// Pages -> copy, under a read lock of the surface taken before `lock` (the views' lock
+ 	/// order, ViewLock), where `always` or the seed moved (changed) as `lock` is taken; records
+ 	/// the seed. Caller holds neither. Nothing in place.
+-	void upload(bool always)
++	RgfxRegion *privateSync() const
+ 	{
+-		if (inPlace) {
+-			return;
+-		}
++		return !shared && region != nullptr && region->hasPrivateSurfaceSync() ? region : nullptr;
++	}
++
++	bool upload(bool always)
++	{
++		if (inPlace)
++			return true;
++		PrivateSurfaceCopy copyGuard(privateSync(), surfaceId, kRgfxPrivateSurfaceRead);
++		if (!copyGuard)
++			return false;
+ 		uint32_t s = 0;
+ 		uint64_t start = nowNs();
+ 		if (lockSurface(surface, kIOSurfaceLockReadOnly, &s,
+ 		                "its pages are not copied into its GPU view's copy") != kIOReturnSuccess) {
+-			return;
++			return false;
+ 		}
+ 		ViewLock g(lock);
+ 		const Change why = always ? Change::Seed : change();
+@@ -1116,6 +1146,7 @@ struct RgfxSurfaceShadow {
+ 			if (why == Change::Unlock)
+ 				gSyncsAtUnlock.fetch_add(1, std::memory_order_relaxed);
+ 		}
++		return true;
+ 	}
+ 
+ 	/// Copy -> pages. A GPU's write, at its buffer's completion, takes no lock: a lock would wait
+@@ -1153,11 +1184,12 @@ struct RgfxSurfaceShadow {
+ 		if (inPlace) {
+ 			return;
+ 		}
+-		{
++		// A private writer has not advanced the seed while its GPU work is pending.
++		// Get permission to copy before trusting an unchanged seed.
++		if (privateSync() == nullptr) {
+ 			ViewLock g(lock);
+-			if (!changed()) {
++			if (!changed())
+ 				return;
+-			}
+ 		}
+ 		upload(false);
+ 	}
+@@ -1542,8 +1574,11 @@ std::shared_ptr<RgfxSurfaceShadow> shadowFor(IOSurfaceRef surface, size_t viewed
+ 	}
+ 	if (shared) {
+ 		shadow->uploadIfChanged();
+-	} else {
+-		shadow->upload(true);
++	} else if (!shadow->upload(true)) {
++		logNoTexture(surface, "view", "its private copy could not read the IOSurface");
++		// A concurrent lookup must not publish the uninitialized view after making unlocks.
++		shadow->buffer = nil;
++		return nullptr;
+ 	}
+ 	return shadow;
+ }
+@@ -2168,7 +2203,13 @@ RGFX_ANSWERS(NSUInteger, allocatedSize,
+ 	// under which the copy's rows go into the pages: a buffer's write-back of the copy takes the
+ 	// view's lock before its writes retire, which the lock waits for.
+ 	CachedLock cpu(*_shadow, 0);
++	RgfxRegion *syncRegion = _shadow->privateSync();
++	PrivateSurfaceCopy copyGuard(syncRegion, _shadow->surfaceId, kRgfxPrivateSurfaceWriteBack);
++	if (!copyGuard)
++		return;
+ 	CopyWriteLock write(_shadow->surface, !_shadow->inPlace);
++	if (syncRegion != nullptr && !write.held())
++		return;
+ 	ViewLock g(_shadow->lock);
+ 	const ShadowPlane &p = _shadow->planes[_plane];
+ 	uint8_t *rows = _shadow->pixels() + p.offset;
+@@ -2717,7 +2758,24 @@ bool rgfxIOSurfaceWritesInPlace(const std::vector<std::shared_ptr<void>> &writes
+ 	return true;
+ }
+ 
+-void rgfxIOSurfaceWriteBack(const std::vector<std::shared_ptr<void>> &writes)
++bool rgfxIOSurfaceTrackPrivateWrites(const std::vector<std::shared_ptr<void>> &writes,
++                                   uint64_t queue, uint64_t seqno, bool note)
++{
++	if (seqno == 0)
++		return true;
++	bool ok = true;
++	for (const auto &w : writes) {
++		auto *s = static_cast<RgfxSurfaceShadow *>(w.get());
++		if (RgfxRegion *region = s->privateSync()) {
++			const unsigned op = note ? kRgfxPrivateSurfaceNote : kRgfxPrivateSurfaceRetire;
++			if (!region->privateSurface(s->surfaceId, op, queue, seqno))
++				ok = false;
++		}
++	}
++	return ok;
++}
++
++void rgfxIOSurfaceWriteBack(const std::vector<std::shared_ptr<void>> &writes, bool success)
+ {
+ 	std::vector<RgfxSurfaceShadow *> done;
+ 	for (const auto &w : writes) {
+@@ -2728,10 +2786,18 @@ void rgfxIOSurfaceWriteBack(const std::vector<std::shared_ptr<void>> &writes)
+ 		done.push_back(s);
+ 		if (s->inPlace)
+ 			continue;
++		RgfxRegion *region = s->privateSync();
++		if (region != nullptr && !success)
++			continue;
++		PrivateSurfaceCopy copyGuard(region, s->surfaceId, kRgfxPrivateSurfaceWriteBack);
++		if (!copyGuard)
++			continue;
+ 		// Neither a private copy nor a copy beside an in-place view names its
+ 		// writes to the kext. Unlocking advances the seed for other processes.
+ 		// Take the surface lock before the view lock.
+ 		CopyWriteLock cpu(s->surface, s->beside || !s->shared);
++		if (region != nullptr && !cpu.held())
++			continue;
+ 		ViewLock g(s->lock);
+ 		s->writeBack(s->beside || cpu.held() ? &cpu : nullptr);
+ 	}
+diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
+index 632ccd3c6cb3e004e061062efa542415dbea8ed1..c3c2bbb3937afa4146b171a15e2b0203d5937d48 100644
+--- a/guest/bundle/src/RgfxMetalDevice.mm
++++ b/guest/bundle/src/RgfxMetalDevice.mm
+@@ -861,6 +861,14 @@ void rgfxKextSurfaceWrites(void *context, uint64_t queue, uint64_t seqno, const
+ 		            count, (unsigned long long)queue, (unsigned long long)seqno, r);
+ }
+ 
++bool rgfxKextPrivateSurface(void *context, uint32_t surface, unsigned op, uint64_t queue,
++                           uint64_t seqno)
++{
++	const uint64_t in[] = {surface, op, queue, seqno};
++	return IOConnectCallScalarMethod(rgfxKextConn(context), kRgfxAccelMethodPrivateSurface,
++	                                 in, 4, nullptr, nullptr) == KERN_SUCCESS;
++}
++
+ void rgfxKextSurfaceRetire(void *context, uint64_t queue, uint64_t seqno)
+ {
+ 	io_connect_t conn = rgfxKextConn(context);
+@@ -1371,6 +1379,8 @@ RGFX_LOG_UNRECOGNIZED
+ 	_region->setSurfacePagesSource(&rgfxKextSurfacePages, _caps.linearTextureAlignment(),
+ 	                               connContext);
+ 	_region->setSurfaceWriteSource(&rgfxKextSurfaceWrites, &rgfxKextSurfaceRetire, connContext);
++	if ((_caps.kextFeatures() & kRgfxKextFeaturePrivateSurfaceSync) != 0)
++		_region->setPrivateSurfaceSource(&rgfxKextPrivateSurface, connContext);
+ 	// A copy synced while a CPU held its surface locked for writing syncs again at the unlock,
+ 	// where the kext reads IOSurface's unlock seed (RgfxIOSurface.h).
+ 	const bool seeds = (_caps.kextFeatures() & kRgfxKextFeatureSurfaceSeeds) != 0;
+diff --git a/guest/bundle/src/RgfxRegion.hpp b/guest/bundle/src/RgfxRegion.hpp
+index d06737aec3bfc8bba88ba62bd0eec898240283b0..73a9d4681465640a80b06a6df70510238605e841 100644
+--- a/guest/bundle/src/RgfxRegion.hpp
++++ b/guest/bundle/src/RgfxRegion.hpp
+@@ -229,6 +229,18 @@ public:
+ 	typedef void (*SurfaceWritesFn)(void *context, uint64_t queue, uint64_t seqno,
+ 	                                const uint64_t *writes, uint32_t count);
+ 	typedef void (*SurfaceRetireFn)(void *context, uint64_t queue, uint64_t seqno);
++	using PrivateSurfaceFn = bool (*)(void *, uint32_t, unsigned, uint64_t, uint64_t);
++	void setPrivateSurfaceSource(PrivateSurfaceFn fn, void *context)
++	{
++		m_privateSurface = fn;
++		m_privateSurfaceContext = context;
++	}
++	bool hasPrivateSurfaceSync() const { return m_privateSurface != nullptr; }
++	bool privateSurface(uint32_t id, unsigned op, uint64_t queue = 0, uint64_t seqno = 0)
++	{
++		return m_privateSurface == nullptr ||
++		       m_privateSurface(m_privateSurfaceContext, id, op, queue, seqno);
++	}
+ 	void setSurfaceWriteSource(SurfaceWritesFn note, SurfaceRetireFn retire, void *context);
+ 
+ 	/// Whether a surface write source is set.
+@@ -466,6 +478,8 @@ private:
+ 	uint64_t m_rejoinsRefused = 0; // pagesRejoinsRefused(), under m_pagesLock
+ 	mutable std::mutex m_pagesLock;
+ 	SurfaceWritesFn m_writesNote = nullptr; // the surface write source, where set (the kext)
++	PrivateSurfaceFn m_privateSurface = nullptr;
++	void *m_privateSurfaceContext = nullptr;
+ 	SurfaceRetireFn m_writesRetire = nullptr;
+ 	void *m_writesContext = nullptr;
+ 	SurfaceSeedsFn m_seeds = nullptr; // the surface seeds source, where set (the kext)
+diff --git a/guest/kext/src/RgfxUserClientABI.hpp b/guest/kext/src/RgfxUserClientABI.hpp
+index 58d9c351a4040571030b15b43ddfe16fba7dbe57..81abb820915a9a50da8c48b8e5596f1ae61e80dc 100644
+--- a/guest/kext/src/RgfxUserClientABI.hpp
++++ b/guest/kext/src/RgfxUserClientABI.hpp
+@@ -371,6 +371,17 @@ enum {
+ 	// completion of the buffer for a surface drawn in place). No output; a pair the kext cannot
+ 	// follow is logged and skipped.
+ 	kRgfxAccelMethodSurfaceWrites = 0x10c,
++	// iDroid host synchronization of process-private copies.
++	kRgfxAccelMethodPrivateSurface = 0x10d,
++};
++
++// PrivateSurface has four inputs: IOSurfaceID, operation, queue and sequence.
++enum {
++	kRgfxPrivateSurfaceNote,
++	kRgfxPrivateSurfaceRetire,
++	kRgfxPrivateSurfaceRead,
++	kRgfxPrivateSurfaceWriteBack,
++	kRgfxPrivateSurfaceRelease,
+ };
+ 
+ // Whether the 'RGFX' client routes `selector` to its context methods (RgfxAcceleratorContexts.cpp):
+@@ -623,6 +634,7 @@ enum {
+ 	// PrivateTake's (18) third output, whether the device's blocks hold anything whatever they are
+ 	// taken for (RGFX_PRIVATE_MIXES); the x86-64 and arm64e kexts.
+ 	kRgfxKextFeaturePrivateMixes = 1ull << 35,
++	kRgfxKextFeaturePrivateSurfaceSync = 1ull << 36,
+ };
+ 
+ // PoolTake's flags.
