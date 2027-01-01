@@ -1039,7 +1039,10 @@ public class MainActivity extends Activity {
             };
 
     private void inputDevicesChanged() {
-        if (mac) return;
+        if (mac) {
+            if (macControls != null) macControls.updateCaptureStatus();
+            return;
+        }
         panel.mouseDevicesChanged();
         link.keyboard.devicesChanged();
         gamepad.devicesChanged();

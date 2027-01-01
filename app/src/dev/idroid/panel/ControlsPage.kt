@@ -124,8 +124,12 @@ internal class ControlsPage(a: SettingsActivity) : SettingsPage(a) {
                     }),
                 ),
                 footer = text(
-                    if (capture && !KeyboardCapture.ready(a)) R.string.settings_mac_capture_keys_needs_bridge
-                    else R.string.settings_mac_capture_keys_on,
+                    when {
+                        capture && !KeyboardCapture.ready(a) -> R.string.settings_mac_capture_keys_needs_bridge
+                        capture && KeyboardCapture.status(a) == KeyboardCapture.Status.ADB ->
+                            R.string.settings_priv_status_keyboard_adb
+                        else -> R.string.settings_mac_capture_keys_on
+                    },
                 ),
             ),
         )

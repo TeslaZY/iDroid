@@ -94,6 +94,36 @@ final class MacControls extends FrameLayout {
     private final TextView externalBtn;
     private ImageButton trackpadBtn;
     private TextView barKeyboardBtn, unicodeBtn, swapAltCmdBtn;
+    private final Runnable captureChanged = this::updateCaptureStatus;
+    private int keyboardStatus;
+
+    void updateCaptureStatus() {
+        boolean connected = false;
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice device = InputDevice.getDevice(id);
+            if (device != null && !device.isVirtual()
+                    && device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                connected = true;
+                break;
+            }
+        }
+        boolean captured = connected && KeyboardCapture.grabbedCount() > 0;
+        int label = !connected ? R.string.mac_keyboard_disconnected
+                : captured ? R.string.mac_keyboard_captured : R.string.mac_keyboard_not_captured;
+        if (label == keyboardStatus) return;
+        keyboardStatus = label;
+        GradientDrawable dot = null;
+        if (connected) {
+            dot = pill(captured ? 0xFF3DDC84 : 0xFFFFB454, dp(3));
+            dot.setBounds(0, 0, dp(6), dp(6));
+        }
+        barKeyboardBtn.setCompoundDrawablesRelative(null, null, dot, null);
+        barKeyboardBtn.setCompoundDrawablePadding(connected ? dp(4) : 0);
+        String status = getContext().getString(label);
+        barKeyboardBtn.setTooltipText(status);
+        if (Build.VERSION.SDK_INT >= 30) barKeyboardBtn.setStateDescription(status);
+    }
+
     private MacInputSource inputSource;
     private boolean unicode;
     private final UnicodeDrain unicodeDrain = new UnicodeDrain();
@@ -569,6 +599,8 @@ final class MacControls extends FrameLayout {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        KeyboardCapture.addStatusListener(captureChanged);
+        updateCaptureStatus();
         panelPrefs.registerOnSharedPreferenceChangeListener(panelPrefChanged);
         showKeyboardButton = panelPrefs.getBoolean(PREF_KEYBOARD_BUTTON, true);
         showTopHandle = panelPrefs.getBoolean(PREF_TOP_HANDLE, true);
@@ -666,6 +698,7 @@ final class MacControls extends FrameLayout {
 
     @Override
     protected void onDetachedFromWindow() {
+        KeyboardCapture.removeStatusListener(captureChanged);
         releaseAllKeys();
         panelPrefs.unregisterOnSharedPreferenceChangeListener(panelPrefChanged);
         removeCallbacks(autoCloseBar);

@@ -449,4 +449,8 @@
     <string name="settings_mac_orientation">显示方向</string>
     <string name="settings_mac_orientation_landscape">横屏</string>
     <string name="settings_mac_orientation_portrait">竖屏</string>
+    <string name="mac_keyboard_disconnected">未连接键盘</string>
+    <string name="mac_keyboard_not_captured">键盘已连接 · 未接管</string>
+    <string name="mac_keyboard_captured">键盘已连接 · 已接管</string>
+    <string name="settings_priv_status_keyboard_adb">ADB 键盘桥接已连接</string>
 </resources>
