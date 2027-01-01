@@ -308,7 +308,7 @@ int main(void) {
 
   // Direct cellular lease (router == addr): Router present, no SupplementalMatchDomains.
   struct Lease direct = {.addr = {ip4("10.20.30.40")}, .mask = {ip4("255.255.255.255")}, .router = {ip4("10.20.30.40")}};
-  assert(publish(NULL, &direct, &dns) == 1 && g_last_set != NULL);
+  assert(publish(NULL, &direct, &dns, needs_supplemental_dns(NULL, &direct)) == 1 && g_last_set != NULL);
   CFDictionaryRef ipv4 = CFDictionaryGetValue(g_last_set, CFSTR(SERVICE_KEY "IPv4"));
   CFDictionaryRef dns_dict = CFDictionaryGetValue(g_last_set, CFSTR(SERVICE_KEY "DNS"));
   assert(ipv4 && dns_dict);
@@ -318,7 +318,7 @@ int main(void) {
 
   // Unrouted lease (router == 0): Router omitted, SupplementalMatchDomains retained.
   struct Lease unrouted = {.addr = {ip4("10.20.30.40")}, .mask = {ip4("255.255.255.0")}, .router = {0}};
-  assert(publish(NULL, &unrouted, &dns) == 1 && g_last_set != NULL);
+  assert(publish(NULL, &unrouted, &dns, needs_supplemental_dns(NULL, &unrouted)) == 1 && g_last_set != NULL);
   ipv4 = CFDictionaryGetValue(g_last_set, CFSTR(SERVICE_KEY "IPv4"));
   dns_dict = CFDictionaryGetValue(g_last_set, CFSTR(SERVICE_KEY "DNS"));
   assert(CFDictionaryGetValue(ipv4, CFSTR("Router")) == NULL);
