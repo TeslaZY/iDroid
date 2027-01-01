@@ -37,17 +37,17 @@ Signed-off-by: TeslaZY <TeslaZY@outlook.com>
  crates/metal2vulkan-runtime/README.md         |  18 +-
  crates/metal2vulkan-runtime/src/device.rs     |  12 +
  crates/metal2vulkan-runtime/src/memory.rs     |  19 +
- crates/metal2vulkan-runtime/src/places.rs     | 337 ++++++++++++++++--
+ crates/metal2vulkan-runtime/src/places.rs     | 340 ++++++++++++++++--
  crates/metal2vulkan-runtime/src/tests/heap.rs |  44 +--
  .../metal2vulkan-runtime/src/tests/places.rs  |  13 +-
- crates/metal2vulkan-runtime/src/texture.rs    | 299 ++++++++++++----
- 7 files changed, 611 insertions(+), 131 deletions(-)
+ crates/metal2vulkan-runtime/src/texture.rs    | 299 +++++++++++----
+ 7 files changed, 614 insertions(+), 131 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 1cbef8e714f3d537fe0fd9c5883108d9a409b79e..d9b16a7a555b96aa64086c9a064e37e7b66ecaf9 100644
+index e3e0cfd0cb63f4111960b389cf832416780eb310..049f8d9aacc517bdbf2d0c9257ef861004c2d859 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
-@@ -3274,19 +3274,11 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+@@ -3280,19 +3280,11 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
    alignment raised to its `nonCoherentAtomSize` too, so no two resources placed by the answers
    share a line of memory the CPU and the GPU may write at once (Known gaps of memory blocks). The
    answers differ by device, so the consumer places by this device's, and are the same for every
@@ -73,7 +73,7 @@ index 1cbef8e714f3d537fe0fd9c5883108d9a409b79e..d9b16a7a555b96aa64086c9a064e37e7
    which spills as a texture's does, it aliases no other resource of the heap, so of two such
    textures alive at one offset neither holds what the other was given, which Metal's documentation
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 78f434addccfcc63890c924742930c091c05311a..74c7051f160bd21047dc32532fbe5e46aca58560 100644
+index b14acdbf225315b31dc0291f999a2784af7a5698..97891ada539dbafe1b9a263232c9392391be1f41 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -305,6 +305,10 @@ pub(crate) struct Core {
@@ -87,7 +87,7 @@ index 78f434addccfcc63890c924742930c091c05311a..74c7051f160bd21047dc32532fbe5e46
      /// The `VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT` memory types without `HOST_VISIBLE` or
      /// `PROTECTED`, one bit each: a standalone transient `Memoryless` attachment takes a dedicated
      /// allocation from one of these, preferring `device_local`.
-@@ -1191,6 +1195,13 @@ impl Device {
+@@ -1194,6 +1198,13 @@ impl Device {
              memory::types_where(capabilities.memory.memory_types_as_slice(), |kind| {
                  (kind.property_flags).contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
              });
@@ -101,7 +101,7 @@ index 78f434addccfcc63890c924742930c091c05311a..74c7051f160bd21047dc32532fbe5e46
          let lazily_allocated = crate::texture::lazily_allocated_memory_types(&capabilities.memory);
  
          let buffer_memory = floor::uncompressed(&capabilities, memory_types);
-@@ -1247,6 +1258,7 @@ impl Device {
+@@ -1250,6 +1261,7 @@ impl Device {
              buffer_memory,
              coherence,
              device_local,
@@ -110,10 +110,10 @@ index 78f434addccfcc63890c924742930c091c05311a..74c7051f160bd21047dc32532fbe5e46
              unified_memory,
              standbys: Mutex::new(Vec::new()),
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index d0c5442daea6cf313354bbcdf8470e5b7eed1649..d8d034e58be78ba552fa2db58e99699345ec282a 100644
+index 710d0799018d9336eb1b3f25189403ca7cfa77cf..1a558d82967c49201f0328fabd7a964d821d6e2e 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -1888,6 +1888,12 @@ pub(crate) enum Loose {
+@@ -1938,6 +1938,12 @@ pub(crate) enum Loose {
      /// by how much: an idle preprocess region, parameter ring block or staging region, or a long
      /// write's own block after its command buffer, which no such gauge counts.
      Buffer(OwnBuffer, Option<(Gauge, u64)>),
@@ -126,7 +126,7 @@ index d0c5442daea6cf313354bbcdf8470e5b7eed1649..d8d034e58be78ba552fa2db58e996993
  }
  
  impl Loose {
-@@ -1898,6 +1904,7 @@ impl Loose {
+@@ -1948,6 +1954,7 @@ impl Loose {
              Loose::Texture { took, .. } => took.bytes,
              Loose::SurfaceImport { bytes, .. } => *bytes,
              Loose::Buffer(own, _) => own.bytes,
@@ -134,7 +134,7 @@ index d0c5442daea6cf313354bbcdf8470e5b7eed1649..d8d034e58be78ba552fa2db58e996993
              // Its pages are the dma-buf import's, counted there.
              Loose::OverImport { .. } => 0,
          }
-@@ -4896,6 +4903,10 @@ pub(crate) fn free_ahead_of_retry(core: &Core) {
+@@ -4959,6 +4966,10 @@ pub(crate) fn free_ahead_of_retry(core: &Core) {
  /// free, and its wait for the submit calls, runs with the pool's lock dropped ([`idle_step`]).
  fn free_idle_inline(core: &Core) {
      let _paced = Paced::here(core);
@@ -145,7 +145,7 @@ index d0c5442daea6cf313354bbcdf8470e5b7eed1649..d8d034e58be78ba552fa2db58e996993
      let mut state = core.pool.lock();
      let mut held = false;
      while !state.stop {
-@@ -6054,6 +6065,13 @@ pub(crate) unsafe fn free_loose(core: &Core, loose: Loose) {
+@@ -6267,6 +6278,13 @@ pub(crate) unsafe fn free_loose(core: &Core, loose: Loose) {
                  counters.fall_by(gauge, by);
              }
          }
@@ -159,7 +159,7 @@ index d0c5442daea6cf313354bbcdf8470e5b7eed1649..d8d034e58be78ba552fa2db58e996993
      }
  }
  
-@@ -6234,6 +6252,7 @@ pub(crate) fn free_all(core: &mut Core) {
+@@ -6447,6 +6465,7 @@ pub(crate) fn free_all(core: &mut Core) {
          core.counters.fall(Gauge::ReleasesWaiting);
          core.counters.fall_by(Gauge::UnfreedBytes, bytes);
      }
@@ -168,7 +168,7 @@ index d0c5442daea6cf313354bbcdf8470e5b7eed1649..d8d034e58be78ba552fa2db58e996993
      {
          let mut state = core.pool.lock();
 diff --git a/crates/metal2vulkan-runtime/src/places.rs b/crates/metal2vulkan-runtime/src/places.rs
-index 697e8aa381731400a94ca887fcbddedb18a6226c..97301593858a313bf6f329ec1e528bb0139f5251 100644
+index 5e67196f5a12c2e53c0c3cf8afc7d120a3c86c26..7aeb4d9f8f7539b2b6671e7349f1d65e79ebbaab 100644
 --- a/crates/metal2vulkan-runtime/src/places.rs
 +++ b/crates/metal2vulkan-runtime/src/places.rs
 @@ -25,10 +25,11 @@
@@ -179,13 +179,23 @@ index 697e8aa381731400a94ca887fcbddedb18a6226c..97301593858a313bf6f329ec1e528bb0
 +use crate::counters::{Counters, Gauge, Site};
  use crate::device::{lock, Core};
  use crate::error::{Error, Limit};
--use crate::memory::{BlockId, Memory, MemoryClass, Pool, SPARSE};
-+use crate::memory::{self, Loose, BlockId, Memory, MemoryClass, Pool, SPARSE};
+-use crate::memory::{BlockId, Memory, Pool, Store, SPARSE};
++use crate::memory::{self, BlockId, Loose, Memory, MemoryClass, Pool, SPARSE, Store};
 +use ash::vk;
  use std::sync::Mutex;
  
  /// What the length of an image's memory is a multiple of, on every device, in a texture block and in
-@@ -115,9 +116,17 @@ impl Sides {
+@@ -44,6 +45,9 @@ use std::sync::Mutex;
+ /// larger unit, with no such data has such a length already.
+ pub(crate) const IMAGE_UNIT: u64 = 256;
+ 
++/// The unit for image-only allocations on devices with disjoint memory types.
++const IMAGE_BLOCK_LEN: u64 = 16 << 20;
++
+ /// What an image asks of a texture block.
+ #[derive(Clone, Copy, Debug)]
+ pub(crate) struct Fits {
+@@ -112,9 +116,17 @@ impl Sides {
      }
  }
  
@@ -204,7 +214,7 @@ index 697e8aa381731400a94ca887fcbddedb18a6226c..97301593858a313bf6f329ec1e528bb0
  }
  
  struct PlaceBlock {
-@@ -131,6 +140,73 @@ struct PlaceBlock {
+@@ -128,6 +140,73 @@ struct PlaceBlock {
      placed: u64,
  }
  
@@ -278,16 +288,16 @@ index 697e8aa381731400a94ca887fcbddedb18a6226c..97301593858a313bf6f329ec1e528bb0
  impl PlaceBlock {
      /// Whether it is sparse: it holds a place, and its places' bytes are less than a sixteenth
      /// of its length
-@@ -151,7 +227,7 @@ impl PlaceBlock {
+@@ -148,7 +227,7 @@ impl PlaceBlock {
          sides.note(fits, offset);
-         self.count(counters, len, true);
+         self.count(counters, len, block_len, true);
          let block = self.memory.id;
 -        Some((Place { block, offset, len }, self.memory))
 +        Some((Place { kind: PlaceKind::Pool(block), offset, len }, self.memory))
      }
  
      /// Takes or frees a place of `len` bytes (`taken`), moving the sparse gauges with it.
-@@ -203,10 +279,26 @@ fn count_unit(counters: &Counters, len: u64, taken: bool) {
+@@ -206,10 +285,26 @@ fn count_unit(counters: &Counters, len: u64, block_len: u64, taken: bool) {
      }
  }
  
@@ -315,7 +325,7 @@ index 697e8aa381731400a94ca887fcbddedb18a6226c..97301593858a313bf6f329ec1e528bb0
      pub(crate) offset: u64,
      len: u64,
  }
-@@ -215,7 +307,10 @@ impl Place {
+@@ -218,7 +313,10 @@ impl Place {
      /// For the device tests: the block it is in.
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
      pub(crate) fn block(&self) -> BlockId {
@@ -327,7 +337,7 @@ index 697e8aa381731400a94ca887fcbddedb18a6226c..97301593858a313bf6f329ec1e528bb0
      }
  }
  
-@@ -223,6 +318,7 @@ impl Places {
+@@ -226,6 +324,7 @@ impl Places {
      pub(crate) fn new() -> Places {
          Places {
              blocks: Mutex::new(Vec::new()),
@@ -335,7 +345,7 @@ index 697e8aa381731400a94ca887fcbddedb18a6226c..97301593858a313bf6f329ec1e528bb0
          }
      }
  
-@@ -288,15 +384,11 @@ impl Places {
+@@ -292,16 +391,12 @@ impl Places {
          placed.ok_or_else(Error::out_of_device_memory)
      }
  
@@ -346,20 +356,21 @@ index 697e8aa381731400a94ca887fcbddedb18a6226c..97301593858a313bf6f329ec1e528bb0
 -
      /// As [`release`](Self::release), to `pool`.
      pub(crate) fn release_to(&self, counters: &Counters, pool: &Pool, place: Place) {
+         let block_len = pool.store_unit_len(Store::Private);
 +        let PlaceKind::Pool(id) = place.kind else { unreachable!() };
          let mut blocks = lock(&self.blocks);
 -        let Some(index) = (blocks.iter()).position(|block| block.memory.id == place.block) else {
 +        let Some(index) = (blocks.iter()).position(|block| block.memory.id == id) else {
              counters.fall_by(Gauge::TextureBlockBytes, place.len);
-             count_unit(counters, place.len, false);
+             count_unit(counters, place.len, block_len, false);
              return;
-@@ -312,23 +404,222 @@ impl Places {
+@@ -317,23 +412,222 @@ impl Places {
          }
      }
  
 +    /// A place of `len` bytes at a multiple of `align` in a pure `VkDeviceMemory` block of
 +    /// `memory_type` (with no `VkBuffer`), for images whose requirements exclude the buffer
-+    /// Private memory type. Uses 16 MiB blocks for placements up to `BLOCK_LEN`, or an empty
++    /// Private memory type. Uses 16 MiB blocks for placements up to `IMAGE_BLOCK_LEN`, or an empty
 +    /// block of at least `len` (allocating one of `len`) for larger placements.
 +    pub(crate) fn place_image(
 +        &self,
@@ -371,15 +382,15 @@ index 697e8aa381731400a94ca887fcbddedb18a6226c..97301593858a313bf6f329ec1e528bb0
 +        let fits = Fits {len, ..fits};
 +        let serves = |block: &ImagePlaceBlock| {
 +            block.memory_type == memory_type
-+                && match len <= BLOCK_LEN {
-+                    true => block.len == BLOCK_LEN,
++                && match len <= IMAGE_BLOCK_LEN {
++                    true => block.len == IMAGE_BLOCK_LEN,
 +                    false => block.live == 0 && block.len >= len,
 +                }
 +        };
 +        // A fresh allocation stays private until this thread has checked for a
 +        // placement again. Another thread can supply one while the lock is dropped.
 +        let mut fresh = None;
-+        let block_len = len.max(BLOCK_LEN);
++        let block_len = len.max(IMAGE_BLOCK_LEN);
 +        let mut state = lock(&self.image_blocks);
 +        loop {
 +            for block in state.blocks.iter_mut().filter(|block| serves(block)) {
@@ -476,12 +487,12 @@ index 697e8aa381731400a94ca887fcbddedb18a6226c..97301593858a313bf6f329ec1e528bb0
 +                block.count(core, place.len, false);
 +                if block.live == 0 {
 +                    let mem_type = block.memory_type;
-+                    let is_unit = block.len == BLOCK_LEN;
++                    let is_unit = block.len == IMAGE_BLOCK_LEN;
 +                    let has_other_idle_unit = is_unit
 +                        && state.blocks.iter().enumerate().any(|(i, other)| {
 +                            i != index
 +                                && other.memory_type == mem_type
-+                                && other.len == BLOCK_LEN
++                                && other.len == IMAGE_BLOCK_LEN
 +                                && other.live == 0
 +                        });
 +                    if is_unit && !has_other_idle_unit {
@@ -687,10 +698,10 @@ index d34d4b306d7188de11882cfeffda7190386f59dc..2ba08c0e15c578bbd427ae6d165f4ee9
                  }
                  within("the next unit", || core.pool.stocked(MemoryClass::Private));
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 39c181ef801a576f1ae192abacfdf95a26077416..23533e5db4f160fbf56fca732bac23b9ee7bcb0a 100644
+index 529bd971a4fb8e41f6e7f986efe994f987f0f680..c8f0b05671730af1463e9b906cfc3d56d70b7e64 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -2985,8 +2985,7 @@ impl Device {
+@@ -3011,8 +3011,7 @@ impl Device {
      ///
      /// Err: as [`Device::new_texture`], but for the index and allocation errors, and, for a
      /// texture buffer, as [`Buffer::new_texture`], but for the index and the buffer's layout;
@@ -700,7 +711,7 @@ index 39c181ef801a576f1ae192abacfdf95a26077416..23533e5db4f160fbf56fca732bac23b9
      pub fn heap_texture_size_and_align(
          &self,
          descriptor: &TextureDescriptor,
-@@ -2994,9 +2993,13 @@ impl Device {
+@@ -3020,9 +3019,13 @@ impl Device {
          if descriptor.texture_type == TextureType::TextureBuffer {
              return self.heap_texels_fit(descriptor);
          }
@@ -717,7 +728,7 @@ index 39c181ef801a576f1ae192abacfdf95a26077416..23533e5db4f160fbf56fca732bac23b9
      }
  
      /// The memory requirements of the device's image of `descriptor`, and whether the device
-@@ -3323,24 +3326,22 @@ impl Device {
+@@ -3418,24 +3421,22 @@ impl Device {
      /// holds the block.
      ///
      /// The heap's block is Private or Shared, as Metal's heap is: in either, the image is the
@@ -758,7 +769,7 @@ index 39c181ef801a576f1ae192abacfdf95a26077416..23533e5db4f160fbf56fca732bac23b9
      ///
      /// A texture buffer ([`TextureType::TextureBuffer`]) is made in place in the heap's bytes, as
      /// Metal's is: a buffer of its texels' bytes is placed at `offset` as
-@@ -3359,9 +3360,7 @@ impl Device {
+@@ -3454,9 +3455,7 @@ impl Device {
      /// ([`Device::import_host_memory`](crate::Device::import_host_memory), and on Unix
      /// `Device::import_dma_buf` and `Device::import_dma_bufs`; on a device without it, a texture in
      /// an imported block, a Shared one, is an image of its own as in any Shared heap), or an image
@@ -769,7 +780,7 @@ index 39c181ef801a576f1ae192abacfdf95a26077416..23533e5db4f160fbf56fca732bac23b9
      /// that leaves its block, or a texture that does not fit in the heap at `offset` or is not
      /// aligned there as the device requires ([`Device::heap_texture_size_and_align`]). A
      /// `Memoryless` descriptor's texture, an image of its own whose place is not checked, takes
-@@ -3408,9 +3407,9 @@ impl Device {
+@@ -3503,9 +3502,9 @@ impl Device {
      }
  
      /// The source of a texture placed at `offset` in `heap`: the heap's block, which the consumer
@@ -782,7 +793,7 @@ index 39c181ef801a576f1ae192abacfdf95a26077416..23533e5db4f160fbf56fca732bac23b9
      /// query's answers ([`Device::heap_texture_size_and_align`]) as an image in the heap's memory
      /// is against its own. So is a `Stencil8` one in any heap, on every device: one driver leaves
      /// in a stencil image, through a clear, values that come of what its bytes held before (the
-@@ -3441,35 +3440,34 @@ impl Device {
+@@ -3536,35 +3535,34 @@ impl Device {
              heap_place(heap, offset, fit, block.memory.base(), block.memory.len)?;
              return Ok(Source::HeapOwn(block, heap));
          }
@@ -840,7 +851,7 @@ index 39c181ef801a576f1ae192abacfdf95a26077416..23533e5db4f160fbf56fca732bac23b9
          Ok(Source::Heap(block, heap, offset))
      }
  
-@@ -8293,6 +8291,46 @@ fn image_info<'a, 'b: 'a>(
+@@ -8417,6 +8415,46 @@ fn image_info<'a, 'b: 'a>(
      }
  }
  
@@ -887,7 +898,7 @@ index 39c181ef801a576f1ae192abacfdf95a26077416..23533e5db4f160fbf56fca732bac23b9
  /// A heap texture's size and alignment from its image's `requirements`, in a heap of `class`:
  /// rounded to the device's buffer-image granularity, so that no buffer shares a granularity page
  /// with the image, the alignment at least the device's `nonCoherentAtomSize` ([`Core::atom`]).
-@@ -8307,18 +8345,16 @@ fn heap_fit(
+@@ -8431,18 +8469,16 @@ fn heap_fit(
      requirements: &vk::MemoryRequirements,
      dedicated: bool,
  ) -> Result<SizeAndAlign, Error> {
@@ -912,7 +923,7 @@ index 39c181ef801a576f1ae192abacfdf95a26077416..23533e5db4f160fbf56fca732bac23b9
  }
  
  /// The memory requirements of the device's image of `d`, `shape` and `plan`, and whether the device
-@@ -8524,6 +8560,7 @@ impl Parts {
+@@ -8648,6 +8684,7 @@ impl Parts {
          } = made;
          (core.counters).timed(Part::ImageCreate, requirements.size, created, false);
          let bits = requirements.memory_type_bits;
@@ -920,7 +931,7 @@ index 39c181ef801a576f1ae192abacfdf95a26077416..23533e5db4f160fbf56fca732bac23b9
          // A place in a texture block where the image takes the blocks' memory type and the device
          // does not require an allocation of its own for it (preferring one is no reason): one of
          // its own length where it is longer than a block.
-@@ -8534,14 +8571,35 @@ impl Parts {
+@@ -8658,14 +8695,35 @@ impl Parts {
              depth_stencil: (plan.aspects)
                  .intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL),
          };
@@ -960,7 +971,7 @@ index 39c181ef801a576f1ae192abacfdf95a26077416..23533e5db4f160fbf56fca732bac23b9
          };
          let (backing, memory, offset) = if let Bind::InPlace {
              explicit: Explicit::DmaBuf(fd),
-@@ -8580,12 +8638,8 @@ impl Parts {
+@@ -8704,12 +8762,8 @@ impl Parts {
              let fit = heap_fit(core, d, class, &requirements, own)?;
              let at = heap_place(heap, offset, fit, base, block_len)?;
              (Backing::InBlock, memory, at)
@@ -975,7 +986,7 @@ index 39c181ef801a576f1ae192abacfdf95a26077416..23533e5db4f160fbf56fca732bac23b9
          } else {
              let is_transient = matches!(bind, Bind::Transient);
              let (memory_type, allowed) = if is_transient {
-@@ -14026,7 +14080,7 @@ pub(crate) trait TextureObject {
+@@ -14150,7 +14204,7 @@ pub(crate) trait TextureObject {
      /// For the device tests: the memory its image is placed in, as the allocation and the offset
      /// there; `None` for an image of no place.
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -984,9 +995,9 @@ index 39c181ef801a576f1ae192abacfdf95a26077416..23533e5db4f160fbf56fca732bac23b9
          match &self.object().imaged().backing {
              Backing::Placed(place) => {
                  let memory = self.object().core.places.memory_of(*place);
-@@ -15885,4 +15939,107 @@ mod explicit_in_block_tests {
-             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE
-         ));
+@@ -16131,4 +16185,107 @@ mod explicit_in_block_tests {
+         let verified_span = rows + tail;
+         assert!(in_reach(&layout, required, Some(verified_span.min(taller_rest))));
      }
 +
 +    #[test]

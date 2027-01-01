@@ -2933,12 +2933,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 && e.getActionMasked() == MotionEvent.ACTION_MOVE
                 && e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) {
             for (int h = 0; h < e.getHistorySize(); ++h) {
+                float historyX, historyY;
                 synchronized (lock) {
                     if (!ExternalTrackpad.normalizeMouse(e.getHistoricalX(0, h), e.getHistoricalY(0, h),
                             viewW, viewH, externalHolder != null, fromExternal,
                             screen.left, screen.top, screen.width(), screen.height(), mousePosition)) continue;
-                    sendMousePosition(timeOf(e, h), mousePosition[0], mousePosition[1], buttons);
+                    historyX = mousePosition[0];
+                    historyY = mousePosition[1];
                 }
+                sendMousePosition(timeOf(e, h), historyX, historyY, buttons);
             }
         }
         sendMousePosition(timeOf(e), nx, ny, buttons);

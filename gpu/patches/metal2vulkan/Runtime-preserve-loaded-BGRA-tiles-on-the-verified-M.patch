@@ -25,7 +25,7 @@ Signed-off-by: TeslaZY <TeslaZY@outlook.com>
  create mode 100644 docs/MALI-R56P0-LOAD.md
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 74c7051f160bd21047dc32532fbe5e46aca58560..ef703361bdad1f1a41523a9fb4c2a82ed80cd575 100644
+index 97891ada539dbafe1b9a263232c9392391be1f41..4984d21eaa5f7a2c4a7e8388c6538b216a78e2ff 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -317,6 +317,8 @@ pub(crate) struct Core {
@@ -37,7 +37,7 @@ index 74c7051f160bd21047dc32532fbe5e46aca58560..ef703361bdad1f1a41523a9fb4c2a82e
      /// Whether a command buffer binds sets 1 and 2 again before a draw or a dispatch recorded
      /// after one of their elements was written (`Arrays::writes`): on Qualcomm's driver
      /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`), whose commands read an update-after-bind set as it
-@@ -1263,6 +1265,9 @@ impl Device {
+@@ -1266,6 +1268,9 @@ impl Device {
              unified_memory,
              standbys: Mutex::new(Vec::new()),
              render_area_granularity,
@@ -48,10 +48,10 @@ index 74c7051f160bd21047dc32532fbe5e46aca58560..ef703361bdad1f1a41523a9fb4c2a82e
              adreno_drain_compute_bda,
              counters,
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index 1fc3c545be36552c7ffce6f1b0b9602d71e4bed3..8d695b593e1b17a5cecb0840e879fe6b35ceeed7 100644
+index 7adcd9185c6836d9d30a22e4e60e45d25ffe70e2..31797fbde5a6e586e0b57998c6b60cccfd62cdfe 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-@@ -529,6 +529,14 @@ const ROWS: &[Row] = rows! {
+@@ -546,6 +546,14 @@ const ROWS: &[Row] = rows! {
          repro: "docs/MALI-R56P0-COMPRESSION.md",
          dies: "mali_r56p0_compression_matches_the_tested_build",
      },
@@ -67,10 +67,10 @@ index 1fc3c545be36552c7ffce6f1b0b9602d71e4bed3..8d695b593e1b17a5cecb0840e879fe6b
      // driverVersion 0x0c401000, Android 17): skipping cache maintenance on runtime-allocated Shared
      // MTLHeaps declared via use_heap produces flashing black tiles during rapid System Settings
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 4e432d9c9e2f40a51da0588362c49ff3fefacdb6..391d0c1181fcc7f16e892c9bef361711682a57c6 100644
+index 90dbcf1910ef116501dcdcbd5aef8e3a906e2473..71372ba3fa21bb4d8b4c311f21a87145b0af070c 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -1733,6 +1733,8 @@ pub enum DriverBug {
+@@ -1738,6 +1738,8 @@ pub enum DriverBug {
      /// EXTENDED_USAGE | STORAGE` via `ImageQuery` for formats that natively support
      /// `STORAGE_IMAGE` to keep those images uncompressed without violating view usage rules.
      OptimalColorAfbc,
@@ -80,7 +80,7 @@ index 4e432d9c9e2f40a51da0588362c49ff3fefacdb6..391d0c1181fcc7f16e892c9bef361711
      /// maintenance during rapid compositing/scrolling; direct host-pointer imports keep
      /// declaration tracking unchanged.
 diff --git a/crates/metal2vulkan-runtime/src/own.rs b/crates/metal2vulkan-runtime/src/own.rs
-index b3ad8e4052ff07ad4de35e3aa4dcbf252a2c460a..d335c11b38284cc2011406d233315852dedb66b1 100644
+index 6bd8e539f5057f0e34b8386d5464260d66d152f2..06174fd04ca0aa7ea1ae6a71c3c069c66b82758c 100644
 --- a/crates/metal2vulkan-runtime/src/own.rs
 +++ b/crates/metal2vulkan-runtime/src/own.rs
 @@ -124,12 +124,19 @@ impl SampleRun {
@@ -104,7 +104,7 @@ index b3ad8e4052ff07ad4de35e3aa4dcbf252a2c460a..d335c11b38284cc2011406d233315852
      levels: Mutex<Vec<(LevelKey, [vk::ShaderModule; 2], vk::Pipeline)>>,
      /// Made at the first use ([`OwnKernels::reads`]).
      reads: Mutex<Option<Reads>>,
-@@ -342,6 +349,7 @@ fn draw_pipeline(
+@@ -340,6 +347,7 @@ fn draw_pipeline(
      core: &Core,
      words: &OwnDrawModules,
      states: DrawStates<'_>,
@@ -112,7 +112,7 @@ index b3ad8e4052ff07ad4de35e3aa4dcbf252a2c460a..d335c11b38284cc2011406d233315852
  ) -> Result<([vk::ShaderModule; 2], vk::Pipeline), Error> {
      let vertex = module(core, &words.vertex)?;
      let fragment = match module(core, &words.fragment) {
-@@ -394,8 +402,11 @@ fn draw_pipeline(
+@@ -392,8 +400,11 @@ fn draw_pipeline(
          .depth_stencil_state(&states.depth_stencil)
          .color_blend_state(&blend)
          .dynamic_state(&dynamic)
@@ -126,7 +126,7 @@ index b3ad8e4052ff07ad4de35e3aa4dcbf252a2c460a..d335c11b38284cc2011406d233315852
      let call = "vkCreateGraphicsPipelines";
      let (format, samples) = states.of;
      let key = (Key::of(&words.vertex).with(Key::of(&words.fragment)))
-@@ -521,7 +532,7 @@ impl OwnKernels {
+@@ -519,7 +530,7 @@ impl OwnKernels {
              },
              layout: core.layout,
          };
@@ -135,7 +135,7 @@ index b3ad8e4052ff07ad4de35e3aa4dcbf252a2c460a..d335c11b38284cc2011406d233315852
          drawn.push((key, modules, pipeline));
          waited(core, began);
          Ok(pipeline)
-@@ -530,13 +541,37 @@ impl OwnKernels {
+@@ -528,13 +539,37 @@ impl OwnKernels {
      /// Fullscreen helper pipeline for [`YCbCrDraw`] (`RGB8_444_2P` and `RGB8_420_2P` render target
      /// load/store, and the converted formats' loads).
      pub(crate) fn ycbcr_draw(&self, core: &Core, draw: YCbCrDraw) -> Result<vk::Pipeline, Error> {
@@ -175,7 +175,7 @@ index b3ad8e4052ff07ad4de35e3aa4dcbf252a2c460a..d335c11b38284cc2011406d233315852
              YCbCrDraw::StoreRgb84442p => {
                  (&[vk::Format::R8_UNORM, vk::Format::R8G8_UNORM], core.layout)
              }
-@@ -546,6 +581,7 @@ impl OwnKernels {
+@@ -544,6 +579,7 @@ impl OwnKernels {
                  &[vk::Format::R16G16B16A16_SFLOAT],
                  core.planes_layout.unwrap_or(core.layout),
              ),
@@ -183,7 +183,7 @@ index b3ad8e4052ff07ad4de35e3aa4dcbf252a2c460a..d335c11b38284cc2011406d233315852
          };
          let states = DrawStates {
              of: (vk::Format::UNDEFINED, vk::SampleCountFlags::TYPE_1),
-@@ -556,7 +592,7 @@ impl OwnKernels {
+@@ -554,7 +590,7 @@ impl OwnKernels {
              dynamic: &[],
              layout,
          };
@@ -192,7 +192,7 @@ index b3ad8e4052ff07ad4de35e3aa4dcbf252a2c460a..d335c11b38284cc2011406d233315852
          list.push((draw, modules, pipeline));
          waited(core, began);
          Ok(pipeline)
-@@ -587,7 +623,7 @@ impl OwnKernels {
+@@ -585,7 +621,7 @@ impl OwnKernels {
              dynamic: &[],
              layout: core.layout,
          };
@@ -201,7 +201,7 @@ index b3ad8e4052ff07ad4de35e3aa4dcbf252a2c460a..d335c11b38284cc2011406d233315852
          list.push((key, modules, pipeline));
          waited(core, began);
          Ok(pipeline)
-@@ -611,18 +647,18 @@ impl OwnKernels {
+@@ -609,18 +645,18 @@ impl OwnKernels {
              }
              core.counters.fall(Gauge::Pipelines);
          }
@@ -224,7 +224,7 @@ index b3ad8e4052ff07ad4de35e3aa4dcbf252a2c460a..d335c11b38284cc2011406d233315852
              unsafe {
                  core.device.destroy_pipeline(pipeline, None);
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index bf09c95c230a1d3b99117e64d8789661de164dfb..6c01a1a7f3dc6fafb0de94c6b236dd1d8beb3789 100644
+index 11dee8b81fab9015036cfc8fd14201a7c563975e..cf76ef6a0a7d111e1f6ef35aff1abccef9837a41 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -4537,7 +4537,7 @@ impl RenderCommandEncoder {
@@ -545,10 +545,10 @@ index bf09c95c230a1d3b99117e64d8789661de164dfb..6c01a1a7f3dc6fafb0de94c6b236dd1d
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 5348515c3121a58f740d34d832f1432d8a7abb3a..fbc9ca1514b58522616ec38cc807e0270e78f71f 100644
+index cb74b0a10f9a2a9e735aba86f66aeb9c0f96daf9..ddb66ea717da17f835384abd7bc8bdb5a266599c 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
-@@ -942,6 +942,15 @@ pub(crate) struct BegunHeld {
+@@ -984,6 +984,15 @@ pub(crate) struct BegunHeld {
  }
  
  impl Begun {
@@ -565,18 +565,18 @@ index 5348515c3121a58f740d34d832f1432d8a7abb3a..fbc9ca1514b58522616ec38cc807e027
      pub(crate) fn held(&self) -> &Arc<BegunHeld> {
          &self.held
 diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-index f3b6ae5f33388ef25d2ce5f0f1c7f2cc0bc8f960..26d89b5f814b48860ce09e69350e5e154056450e 100644
+index 93149297335ba2e2b7e2fc09bd8f8f42a89dd0d0..a7312f60b9f30fd123157e284906ba57f6775809 100644
 --- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-@@ -178,6 +178,7 @@ fn rows_of(driver: vk::DriverId, version: u32, info: &[u8]) -> &'static [DriverB
+@@ -205,6 +205,7 @@ fn rows_of(driver: vk::DriverId, version: u32, info: &[u8]) -> &'static [DriverB
              &[
                  DriverBug::ShaderTileImageColorRead,
                  DriverBug::OptimalColorAfbc,
 +                DriverBug::SeparateBgraLoad,
                  DriverBug::RenderingPoolGrowth,
+                 DriverBug::MultiTargetDualSrc,
              ]
-         }
-@@ -376,7 +377,10 @@ fn mali_r56p0_compression_matches_the_tested_build() {
+@@ -409,7 +410,10 @@ fn mali_r56p0_compression_matches_the_tested_build() {
      let driver = vk::DriverId::ARM_PROPRIETARY;
      let version = 0x0e00_0000;
      let afbc = |driver, version, info| {
@@ -588,19 +588,19 @@ index f3b6ae5f33388ef25d2ce5f0f1c7f2cc0bc8f960..26d89b5f814b48860ce09e69350e5e15
      };
      assert!(afbc(driver, version, MALI_R56P0_XRING_O3));
      assert!(!afbc(driver, version - 1, MALI_R56P0_XRING_O3));
-@@ -577,6 +581,7 @@ fn applying_reads_vulkan12_driver_info_exact() {
+@@ -621,6 +625,7 @@ fn applying_reads_vulkan12_driver_info_exact() {
          [
              DriverBug::ShaderTileImageColorRead,
              DriverBug::OptimalColorAfbc,
 +            DriverBug::SeparateBgraLoad,
-             DriverBug::RenderingPoolGrowth
+             DriverBug::RenderingPoolGrowth,
+             DriverBug::MultiTargetDualSrc
          ]
-     );
 diff --git a/crates/metal2vulkan/src/pipeline/mod.rs b/crates/metal2vulkan/src/pipeline/mod.rs
-index 5319934f777cd54251fcfbbfcdc0cc8fb5bf998b..2c40067ca5b81a494e2466927cc85481687a8ddd 100644
+index 1f9f528db2c9ff91ce9517a41a65ff3222046065..1043a57516e3b02def82249da3605c582b6a2759 100644
 --- a/crates/metal2vulkan/src/pipeline/mod.rs
 +++ b/crates/metal2vulkan/src/pipeline/mod.rs
-@@ -136,7 +136,7 @@ pub use lower_inputs::{
+@@ -138,7 +138,7 @@ pub use lower_inputs::{
      VertexFetch, VertexFetchProjection, XrSrgbSamplers, XrSrgbState,
  };
  pub use own::{

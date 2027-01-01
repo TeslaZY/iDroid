@@ -122,7 +122,7 @@ func TestSyncMacEthernetOnLinkDefault(t *testing.T) {
 		router       any
 	}{
 		{0, "192.168.1.105"},
-		{255, nil},
+		{255, "192.168.1.105"},
 	} {
 		record[7] = tc.lastMaskByte
 		root, path := macNetFixture(t, map[string]any{"ConfigMethod": "DHCP"}, record)

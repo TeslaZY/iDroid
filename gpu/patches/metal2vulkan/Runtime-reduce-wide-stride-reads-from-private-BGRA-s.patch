@@ -15,10 +15,10 @@ Signed-off-by: TeslaZY <TeslaZY@outlook.com>
  1 file changed, 71 insertions(+), 11 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 1ac0a64257445e067ca2e5895907d821fc6a91c2..253f3d9074950b59e60815734a2f6bf1883ad0ff 100644
+index 23100738f424aa6d3f5753a8f8731a5576cb111a..d6396ca8379f2424739073dcf49f7862438c58fe 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -1651,17 +1651,75 @@ fn snapshot_compression(
+@@ -1677,17 +1677,75 @@ fn snapshot_compression(
          && storage == StorageMode::Private
  }
  
@@ -100,7 +100,7 @@ index 1ac0a64257445e067ca2e5895907d821fc6a91c2..253f3d9074950b59e60815734a2f6bf1
  }
  
  #[test]
-@@ -1671,7 +1729,8 @@ fn cached_color_requires_the_complete_tested_usage() {
+@@ -1697,7 +1755,8 @@ fn cached_color_requires_the_complete_tested_usage() {
          | vk::ImageUsageFlags::INPUT_ATTACHMENT
          | vk::ImageUsageFlags::TRANSFER_SRC;
      let test = |flags| {
@@ -110,7 +110,7 @@ index 1ac0a64257445e067ca2e5895907d821fc6a91c2..253f3d9074950b59e60815734a2f6bf1
              flags,
              vk::Format::B8G8R8A8_UNORM,
              [3840, 2160, 1],
-@@ -1682,7 +1741,8 @@ fn cached_color_requires_the_complete_tested_usage() {
+@@ -1708,7 +1767,8 @@ fn cached_color_requires_the_complete_tested_usage() {
      assert!(!test(usage | vk::ImageUsageFlags::STORAGE));
      assert!(!test(usage & !vk::ImageUsageFlags::INPUT_ATTACHMENT));
      assert!(!test(usage & !vk::ImageUsageFlags::TRANSFER_SRC));
@@ -120,7 +120,7 @@ index 1ac0a64257445e067ca2e5895907d821fc6a91c2..253f3d9074950b59e60815734a2f6bf1
          usage,
          vk::Format::B8G8R8A8_UNORM,
          [3840, 2160, 1],
-@@ -4241,12 +4301,11 @@ impl Device {
+@@ -4346,12 +4406,11 @@ impl Device {
                  Err(error) => Err(error),
              },
              None => fit_linear(&mut plan, bind, |plan, bind| {
@@ -134,7 +134,7 @@ index 1ac0a64257445e067ca2e5895907d821fc6a91c2..253f3d9074950b59e60815734a2f6bf1
                      && matches!(bind, Bind::Pooled)
                      && plan.attachment_reads
                      && !core.feedback_loop
-@@ -4254,7 +4313,8 @@ impl Device {
+@@ -4359,7 +4418,8 @@ impl Device {
                      && d.mipmap_level_count == 1
                      && d.array_length == 1
                      && plan.samples == vk::SampleCountFlags::TYPE_1

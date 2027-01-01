@@ -105,7 +105,7 @@ internal class HardwarePage(a: SettingsActivity) : SettingsPage(a) {
             }
         }, footer = text(when {
             enabled -> R.string.mic_mac_enabled
-            optedIn -> R.string.mic_revoked
+            optedIn -> R.string.mic_denied
             else -> R.string.mic_mac_disabled
         })))
     }

@@ -4,17 +4,22 @@
 
 #include <fcntl.h>
 #include <sys/random.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <string>
+#include <vector>
 
 #include "darwin.h"
 #include "log.h"
 #include "path.h"
 #include "proc.h"
+#include "sbpl.h"
 #include "shm.h"
 #include "trap.h"
 
@@ -203,9 +208,142 @@ bool profile_vault_denied(const char* host_path, int fd) {
 }
 
 
+// The process's own, kept across fork and exec (ikernel's memory is the process's): the
+// profile sandbox-exec was given, until it applies it (its text, or the file it names: read
+// then, when sandbox-exec has read it itself, and only a regular file: never a pipe's or
+// a device's data taken from it, nor an exec held up); the profiles applied, never freed (a
+// later apply adds one: g_applied is replaced, the old list kept for a check reading it).
+namespace {
+std::string* g_held;
+std::string* g_held_file;
+sbpl::Params* g_held_params;
+std::atomic<const std::vector<sbpl::Policy>*> g_applied{nullptr};
+std::atomic<int> g_denials_logged{0};
+
+void drop_held() {
+  delete g_held;
+  delete g_held_file;
+  delete g_held_params;
+  g_held = g_held_file = nullptr;
+  g_held_params = nullptr;
+}
+
+// The profile file `file` names (a guest path, as sandbox-exec was given it), if it is a
+// regular file: opened without waiting (a FIFO's writer), at most 1 MiB.
+bool read_profile_file(const std::string& file, std::string* text) {
+  char host[path::kMax];
+  if (path::resolve(file.c_str(), true, host) != 0) return false;
+  int fd = open(host, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+  if (fd < 0) return false;
+  struct stat st;
+  bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+  char buf[4096];
+  ssize_t n;
+  while (ok && (n = read(fd, buf, sizeof buf)) > 0 && text->size() < (1u << 20)) text->append(buf, static_cast<size_t>(n));
+  close(fd);
+  return ok;
+}
+}  // namespace
+
+void exec_profile(const char* guest_path, const char* const* argv) {
+  drop_held();
+  if (!guest_path || strcmp(guest_path, "/usr/bin/sandbox-exec") != 0 || !argv || !argv[0]) return;
+  std::string text, file;
+  sbpl::Params params;
+  bool have = false;
+  for (int i = 1; argv[i] && argv[i][0] == '-'; ++i) {
+    const char* o = argv[i];
+    if (strcmp(o, "--") == 0) break;
+    if (strcmp(o, "-p") == 0 && argv[i + 1]) {
+      text = argv[++i];
+      file.clear();
+      have = true;
+    } else if (strcmp(o, "-f") == 0 && argv[i + 1]) {
+      file = argv[++i];  // read when applied
+      text.clear();
+      have = true;
+    } else if (strcmp(o, "-D") == 0 && argv[i + 1]) {
+      const char* kv = argv[++i];
+      const char* eq = strchr(kv, '=');
+      if (eq) params.emplace_back(std::string(kv, eq), std::string(eq + 1));
+    } else if (strcmp(o, "-n") == 0 && argv[i + 1]) {
+      ++i;  // a named system profile: not one whose text is here
+    }
+  }
+  if (!have) return;
+  if (file.empty()) g_held = new std::string(std::move(text));
+  else g_held_file = new std::string(std::move(file));
+  g_held_params = new sbpl::Params(std::move(params));
+}
+
+void apply_profile() {
+  if (g_held_file) {
+    std::string text;
+    if (!read_profile_file(*g_held_file, &text)) {
+      logf("ikernel: sandbox-exec profile %s not read (not a regular file): its writes are not enforced",
+           g_held_file->c_str());
+      drop_held();
+      return;
+    }
+    g_held = new std::string(std::move(text));
+  }
+  if (!g_held) return;
+  sbpl::Policy policy;
+  std::string why;
+  if (!sbpl::parse(*g_held, g_held_params ? *g_held_params : sbpl::Params{}, &policy, &why)) {
+    logf("ikernel: sandbox-exec profile not read (%s): its writes are not enforced", why.c_str());
+  } else {
+    if (policy.unsupported)
+      logf("ikernel: sandbox-exec profile: %d file-write rule(s) with filters not enforced", policy.unsupported);
+    const std::vector<sbpl::Policy>* before = g_applied.load();
+    auto* now = new std::vector<sbpl::Policy>(before ? *before : std::vector<sbpl::Policy>{});
+    now->push_back(std::move(policy));
+    g_applied.store(now);
+  }
+  drop_held();
+}
+
+// The guest's name of a device node the resolver handed through to the host's (path.cpp:
+// /dev/X is the host's /dev/X, a PTY slave /dev/ttysNNN the host's /dev/pts/N), as a profile
+// names it: /dev/stdin, stdout and stderr as the descriptors they are (/dev/fd/N). Null for a
+// path that is not one.
+static const char* device_guest_path(const char* host_path, char* buf, size_t cap) {
+  if (!host_path || strncmp(host_path, "/dev/", 5) != 0) return nullptr;
+  const char* name = host_path + 5;
+  unsigned pt = 0;
+  bool digits = strncmp(name, "pts/", 4) == 0 && name[4];
+  for (const char* p = name + 4; digits && *p; ++p) {
+    if (*p < '0' || *p > '9' || pt > 1000000u) digits = false;
+    else pt = pt * 10 + static_cast<unsigned>(*p - '0');
+  }
+  if (digits) snprintf(buf, cap, "/dev/ttys%03u", pt);
+  else if (strcmp(name, "stdin") == 0) snprintf(buf, cap, "/dev/fd/0");
+  else if (strcmp(name, "stdout") == 0) snprintf(buf, cap, "/dev/fd/1");
+  else if (strcmp(name, "stderr") == 0) snprintf(buf, cap, "/dev/fd/2");
+  else return host_path;
+  return buf;
+}
+
+bool write_denied(const char* guest) {
+  const std::vector<sbpl::Policy>* applied = g_applied.load();
+  if (!applied || !guest) return false;
+  char dev[64];
+  if (const char* name = device_guest_path(guest, dev, sizeof dev)) guest = name;
+  for (const sbpl::Policy& p : *applied)
+    if (sbpl::write_denied(p, guest)) {
+      if (g_denials_logged.fetch_add(1) < 32) logf("ikernel: sandbox: deny file-write* %s", guest);
+      return true;
+    }
+  return false;
+}
+
 bool host_path_denied(const char* host_path, bool need_write) {
   const char* guest = guest_path_from_host(host_path);
-  if (!guest) return false;
+  if (!guest) {
+    // A device node (the host's, outside the root): only a profile's write rules apply to it.
+    return need_write && strncmp(host_path, "/dev/", 5) == 0 && write_denied(host_path);
+  }
+  if (need_write && write_denied(guest)) return true;
   if (should_deny_macos_sip_write(sip_guards_self(), guest, need_write)) return true;
   if (!g_shared || !g_shared->ready) return false;
   return evaluate_guest_path_denied(guest, need_write);
@@ -213,6 +351,7 @@ bool host_path_denied(const char* host_path, bool need_write) {
 
 bool guest_path_denied(const char* guest_path, bool need_write) {
   if (!guest_path || guest_path[0] != '/') return false;
+  if (need_write && write_denied(guest_path)) return true;
   if (should_deny_macos_sip_write(sip_guards_self(), guest_path, need_write)) return true;
   if (!g_shared || !g_shared->ready) return false;
   return evaluate_guest_path_denied(guest_path, need_write);
@@ -239,6 +378,7 @@ CheckResult check_path_for_pid(int32_t target_pid, const char* guest_path, bool 
       (d::g_macos_ssv && need_write && d::is_macos_sealed_guest_path(guest_path));
   if (self) {
     if (macos_write_denied) return CheckResult::kDeny;
+    if (need_write && write_denied(guest_path)) return CheckResult::kDeny;  // as a write would be
     if (!g_shared || !g_shared->ready) return CheckResult::kAllow;
     return evaluate_guest_path_denied(guest_path, need_write, test_existence)
                ? CheckResult::kDeny

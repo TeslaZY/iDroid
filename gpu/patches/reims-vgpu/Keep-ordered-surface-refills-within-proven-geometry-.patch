@@ -223,7 +223,7 @@ index a6dc44ef98f7b7e63733e3216b88d44511ebfd83..cf0e1955d11d67cd6527bb9a5e4cc29c
 +    }
 +}
 diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
-index 1515ab9c34d2cb40df70015570860bd97e2a2eed..c8fd807335a64b88a93249e8b56dd61d0d8cbc4a 100644
+index 4e20a48d8572f8433cd30697f44d653af158fc37..6175e4ca7165feba816e482d048b45118ec362d5 100644
 --- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
 +++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
 @@ -65,6 +65,19 @@ pub trait GpuResource<P: Platform>: Handle {
@@ -246,7 +246,7 @@ index 1515ab9c34d2cb40df70015570860bd97e2a2eed..c8fd807335a64b88a93249e8b56dd61d
      /// sel: contents
      /// The buffer's CPU address; core reads and writes through it (never NULL-checked).
      fn contents(&self) -> HostPtr;
-@@ -375,6 +388,11 @@ pub struct ImportedSurface<P: Platform> {
+@@ -386,6 +399,11 @@ pub struct ImportedSurface<P: Platform> {
  
  /// `MTLTexture` (with `MTLTextureSPI`).
  pub trait Texture<P: Platform>: GpuResource<P> {
@@ -258,7 +258,7 @@ index 1515ab9c34d2cb40df70015570860bd97e2a2eed..c8fd807335a64b88a93249e8b56dd61d
      /// sel: arrayLength
      fn array_length(&self) -> u64;
  
-@@ -653,6 +671,18 @@ pub enum RenderFunction {
+@@ -665,6 +683,18 @@ pub enum RenderFunction {
  
  /// `MTLRenderPipelineState` (with `MTLRenderPipelineStateSPI`).
  pub trait RenderPipeline: Handle {
@@ -278,7 +278,7 @@ index 1515ab9c34d2cb40df70015570860bd97e2a2eed..c8fd807335a64b88a93249e8b56dd61d
      /// `MTLResourceID._impl` (runtime `{MTLResourceID=Q}`).
      fn gpu_resource_id(&self) -> u64;
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform.rs b/crates/reims-vgpu-vulkan/src/rt_platform.rs
-index 5752bcbd051b5659f2b5b3e52f8714d51659ecd0..e4527a8ac03890a05edc31ef304f38184dfb2aa4 100644
+index f1d75d6495ba9ff36ea74e3bb4d4f49765a921c2..6cd4863c7bcc49527f38338480d5bf9f52db9b6c 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform.rs
 @@ -129,6 +129,8 @@ pub use function_table::{RtFunctionHandle, RtFunctionTable};
@@ -291,10 +291,10 @@ index 5752bcbd051b5659f2b5b3e52f8714d51659ecd0..e4527a8ac03890a05edc31ef304f3818
  pub use queue::RtQueue;
  pub use render::RtRenderEncoder;
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index 9d7f8320293f39f1186ad7b9ae86188f5e7963ed..36c06b2a9776b4f1c99701a5544bc48470f79b26 100644
+index 1d926dc0a3ddbed34bf821ca991acec1266c6b3f..4681ab44c01400e44706d2f519dbf4e86f2d2d62 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-@@ -4035,6 +4035,28 @@ impl GpuResource<RtPlatform> for RtObj<RtBuffer> {
+@@ -4039,6 +4039,28 @@ impl GpuResource<RtPlatform> for RtObj<RtBuffer> {
  }
  
  impl Buffer<RtPlatform> for RtObj<RtBuffer> {
@@ -324,10 +324,10 @@ index 9d7f8320293f39f1186ad7b9ae86188f5e7963ed..36c06b2a9776b4f1c99701a5544bc484
      /// no bytes of, answers the host's mapping of its pages (`KnownBlocks::contents_of`, interim
      /// until rt takes that mapping), and one in a copy's block the pages it copies.
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-index 3e34b0de59e39f1292c2907306ed9ebd9b084819..6fb29df831a9cc0afb0449028bec110aa6225614 100644
+index db6c1508f6566b494afc1fd6a75511c7e723031f..6b8d0c2a3fb5a4810dd58afbb2ba4b3de41c7b9d 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-@@ -2084,6 +2084,13 @@ mod base {
+@@ -2110,6 +2110,13 @@ mod base {
      #[cfg(test)]
      const UNGIVEN: u64 = 0x5a5a_5a5a_5a5a_5a5a;
  
@@ -341,7 +341,7 @@ index 3e34b0de59e39f1292c2907306ed9ebd9b084819..6fb29df831a9cc0afb0449028bec110a
      /// For each chunk of a copy's pages, the bytes the pages and the copy last agreed on, where a
      /// use that can write the copy has reached the chunk.
      pub(super) struct Base {
-@@ -2093,7 +2100,7 @@ mod base {
+@@ -2119,7 +2126,7 @@ mod base {
          /// [`WORDS`] written as it is given its base and never read before.
          words: Box<[MaybeUninit<u64>]>,
          /// By chunk, whether it was given its base: none until [`Self::room`].
@@ -350,7 +350,7 @@ index 3e34b0de59e39f1292c2907306ed9ebd9b084819..6fb29df831a9cc0afb0449028bec110a
          /// How many chunks were given theirs.
          made: usize,
      }
-@@ -2136,7 +2143,7 @@ mod base {
+@@ -2162,7 +2169,7 @@ mod base {
              if given.try_reserve_exact(self.chunks).is_err() {
                  return false;
              }
@@ -359,7 +359,7 @@ index 3e34b0de59e39f1292c2907306ed9ebd9b084819..6fb29df831a9cc0afb0449028bec110a
              self.words = words.into_boxed_slice();
              self.given = given.into_boxed_slice();
              true
-@@ -2161,7 +2168,19 @@ mod base {
+@@ -2187,7 +2194,19 @@ mod base {
  
          /// Whether `chunk` was given its base.
          pub(super) fn is_given(&self, chunk: usize) -> bool {
@@ -380,7 +380,7 @@ index 3e34b0de59e39f1292c2907306ed9ebd9b084819..6fb29df831a9cc0afb0449028bec110a
          }
  
          /// `chunk`'s base, where it was given one.
-@@ -2177,7 +2196,7 @@ mod base {
+@@ -2203,7 +2222,7 @@ mod base {
  
          /// Gives `chunk` its base, `bytes`, where it has none: whether it did. Its memory was taken
          /// before ([`Self::room`]).
@@ -389,7 +389,7 @@ index 3e34b0de59e39f1292c2907306ed9ebd9b084819..6fb29df831a9cc0afb0449028bec110a
              if chunk >= self.chunks || self.is_given(chunk) {
                  return false;
              }
-@@ -2188,7 +2207,11 @@ mod base {
+@@ -2214,7 +2233,11 @@ mod base {
                  *word = MaybeUninit::new(value);
              }
              if let Some(given) = self.given.get_mut(chunk) {
@@ -402,7 +402,7 @@ index 3e34b0de59e39f1292c2907306ed9ebd9b084819..6fb29df831a9cc0afb0449028bec110a
                  self.made += 1;
              }
              true
-@@ -2284,6 +2307,45 @@ impl Drop for Copied {
+@@ -2310,6 +2333,45 @@ impl Drop for Copied {
  }
  
  impl Copied {
@@ -448,7 +448,7 @@ index 3e34b0de59e39f1292c2907306ed9ebd9b084819..6fb29df831a9cc0afb0449028bec110a
      /// The block of rt's that holds the copy; `None` in the tests, whose memory is their own.
      pub(super) fn block(&self) -> Option<&rt::Block> {
          self.block.as_ref()
-@@ -2411,8 +2473,11 @@ impl Copied {
+@@ -2437,8 +2499,11 @@ impl Copied {
              // An unchanged chunk still needs its first writable snapshot (or a CPU-cached baseline
              // when `self.shadow_reads` is set because `self.copy` is uncached/WC). Give it
              // exactly the bytes this compare reads, even if the guest writes again.
@@ -462,7 +462,7 @@ index 3e34b0de59e39f1292c2907306ed9ebd9b084819..6fb29df831a9cc0afb0449028bec110a
              // SAFETY: the chunk lies in the pages and in their copy, both live for the sync.
              let home = unsafe { self.home.chunk_ptr(chunk) };
              let copy = unsafe { self.copy.as_ptr().add(at) };
-@@ -2468,7 +2533,7 @@ impl Copied {
+@@ -2494,7 +2559,7 @@ impl Copied {
                              hook(chunk);
                          }
                      });
@@ -471,7 +471,7 @@ index 3e34b0de59e39f1292c2907306ed9ebd9b084819..6fb29df831a9cc0afb0449028bec110a
                  }
              }
              if written != before {
-@@ -2909,6 +2974,43 @@ mod tests {
+@@ -2935,6 +3000,43 @@ mod tests {
          unsafe { Copied::new(home, len, kind, (copy, cap, None)) }
      }
  
@@ -1682,7 +1682,7 @@ index 6a80591416658f2bf249882302325f1f0a2d3c99..f197299cf30a19a8989e5d03dcc89a4e
          assert!(!third.is_next(), "next with the first not passed");
          drop(first);
 diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
-index 41cb30c657023d0359c7f771fdeb74787fa6b401..4a19ab5bc8ddd5c743640b215950b3a6d3a82b87 100644
+index 0f84f1e8dc1ad3432e118a15cf8047a38806713c..e570bf687bca95ac84e6a0a6a5a4c8cf3bba9253 100644
 --- a/crates/reims-vgpu/src/graphics/decode/mod.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
 @@ -5911,9 +5911,10 @@ impl<P: Platform> GraphicsDecoder<P> {
@@ -1697,7 +1697,7 @@ index 41cb30c657023d0359c7f771fdeb74787fa6b401..4a19ab5bc8ddd5c743640b215950b3a6
                  self.store(m.obj_id, entry);
                  Ok(())
              }
-@@ -6110,6 +6111,11 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -6130,6 +6131,11 @@ impl<P: Platform> GraphicsDecoder<P> {
                              }
                          }
                          entry.shape = shape;
@@ -1709,7 +1709,7 @@ index 41cb30c657023d0359c7f771fdeb74787fa6b401..4a19ab5bc8ddd5c743640b215950b3a6
                          // A present shows the texture over plane 0: the display's view of it
                          // lives with its entry (`ShownView`).
                          entry.shown_view = (m.plane == 0).then(Arc::default);
-@@ -6353,6 +6359,11 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -6373,6 +6379,11 @@ impl<P: Platform> GraphicsDecoder<P> {
          let mut entry = Entry::of(ObjHandle::Heap(heap)).over(span).counted(live);
          entry.listed = listed;
          entry.ram = ram;

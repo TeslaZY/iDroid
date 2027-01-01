@@ -72,7 +72,9 @@ int main() {
   fixture.addr = 1; fixture.mask = 0xffffff; fixture.published = true; fixture.flags = 0x0864;
   const int name[] = {4,17,0,2,1,0};
   unsigned char bytes[512] = {};
+  uint8_t gateway_family = 0;
   auto en0_route_size = [&]() -> uint64_t {
+    gateway_family = 0;
     uint64_t size = sizeof bytes;
     auto result = net_mib(name, 6, reinterpret_cast<uint64_t>(bytes), reinterpret_cast<uint64_t>(&size));
     if (result.err) return UINT64_MAX;
@@ -83,7 +85,11 @@ int main() {
       memcpy(&length, bytes + at, sizeof length);
       memcpy(&index, bytes + at + 4, sizeof index);
       if (length < 6 || length > size - at) return UINT64_MAX;
-      if (index == 4) return bytes[at + 2] == 5 && bytes[at + 3] == 4 ? length : UINT64_MAX;
+      if (index == 4) {
+        if (length < 92 + 16 + 2 || bytes[at + 2] != 5 || bytes[at + 3] != 4) return UINT64_MAX;
+        gateway_family = bytes[at + 92 + 16 + 1];
+        return length;
+      }
       at += length;
     }
     return 0;
@@ -130,7 +136,7 @@ int main() {
   fixture.gateway = 0;
   fixture.flags = 0x076d;
   fixture.published = true;
-  if (dump() != 144 || bytes[92 + 16 + 1] != 18 /* AF_LINK */) return 10;
+  if (en0_route_size() != 144 || gateway_family != 18 /* AF_LINK */) return 10;
   const int gw_flags[] = {4, 17, 0, 2, 2 /* NET_RT_FLAGS */, 2 /* RTF_GATEWAY */};
   uint64_t gw_size = sizeof bytes;
   if (net_mib(gw_flags, 6, reinterpret_cast<uint64_t>(bytes), reinterpret_cast<uint64_t>(&gw_size)).err || gw_size != 0)
@@ -152,13 +158,13 @@ int main() {
   fixture = {};
   fixture.addr = g_clat_addr.sin_addr.s_addr;
   fixture.published = false;
-  if (dump() != 144 || bytes[92 + 16 + 1] != 18 /* AF_LINK */ || g_netlink_attempts != 1) return 12;
+  if (en0_route_size() != 144 || gateway_family != 18 /* AF_LINK */ || g_netlink_attempts != 1) return 12;
   if (!net_en0_ipv4(&addr, &mask) || addr != g_clat_addr.sin_addr.s_addr ||
       mask != g_clat_mask.sin_addr.s_addr || g_netlink_attempts != 2) return 13;
   // An unpublished address not present on any host interface must still be dropped.
   g_netlink_attempts = 0;
   fixture.addr = htonl(0xc6336401u);  // 198.51.100.1 (TEST-NET-2)
-  if (dump() != 0 || g_netlink_attempts != 0) return 14;
+  if (en0_route_size() != 0 || g_netlink_attempts != 0) return 14;
   g_mock_ifaddrs = false;
   g_fail_netlink = false;
   puts("route interface replay: default and scoped addresses ok");
