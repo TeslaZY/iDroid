@@ -79,6 +79,7 @@ constexpr uint32_t kFrameMagic = 0x42464449;  // 'IDFB'
 constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
 constexpr uint32_t kCursorImageMagic = 0x42434449;  // 'IDCB'
 constexpr uint32_t kCursorPosMagic = 0x50434449;  // 'IDCP'
+constexpr uint32_t kScanoutSizeMagic = 0x53464449;  // 'IDFS': width, height, 0
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
 constexpr uint32_t kTrackpadMagic = 0x50544449;  // 'IDTP'
 constexpr uint32_t kPointerMagic = 0x54504449;  // 'IDPT'
@@ -143,12 +144,14 @@ uint32_t g_sensor_set_mask = 0;
 // The input process already watches sensor rates from other processes. The
 // same wakeup carries scanout changes if a separate compositor owns the panel.
 bool g_split_scanout = false;
+uint32_t g_scanout_width = 0, g_scanout_height = 0;  // under g_lock
 struct SharedPanel {
   std::atomic<uint32_t> us[kSensors + 1];
   std::atomic<uint32_t> motion_rate_epoch{0};
   std::atomic<uint32_t> set_mask{0};
   enum : uint32_t { kCopied = 1, kHostShown = 2 };
   std::atomic<uint32_t> pending{0};
+  std::atomic<uint64_t> scanout_size{0};
   std::atomic<uint32_t> gen{0};
 
   void notify() {
@@ -174,6 +177,11 @@ void* panel_watch_main(void*) {
     pthread_mutex_lock(&g_lock);
     // Only a batch made entirely of host-presented frames may be skipped
     // by clients that opted out with IDNP. A copied frame must wake both.
+    const uint64_t size = g_shared_panel->scanout_size.load(std::memory_order_acquire);
+    if (g_split_scanout) {
+      g_scanout_width = static_cast<uint32_t>(size >> 32);
+      g_scanout_height = static_cast<uint32_t>(size);
+    }
     uint32_t pictures = g_shared_panel->pending.exchange(0, std::memory_order_acquire);
     if (pictures) {
       ++g_changes;
@@ -201,6 +209,7 @@ struct PanelClient {
   bool sample_clock = false;  // a client on another clock asked for a time sample
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
   bool wants_cursor = false;  // opted into 'IDCB'/'IDCP' via 'IDCU' (under g_lock)
+  bool wants_scanout_size = false;  // opted into 'IDFS' via 'IDCU' word b (under g_lock)
   bool wants_color = false;  // opted into 'IDCX' via 'IDCO' (under g_lock)
   bool counted_visible = false;  // persistent display panel registered via IDCU/IDCO (under g_lock)
 };
@@ -392,6 +401,7 @@ void* touch_main(void* arg) {
         client->counted_visible = true;
         should_warm = panel_client_enter_locked();
       }
+      client->wants_scanout_size = (w[1] & 1) != 0;
       pthread_cond_broadcast(&g_cond);
       pthread_mutex_unlock(&g_lock);
       if (should_warm) start_panel_resume_warm();
@@ -642,6 +652,7 @@ void* serve_client(void* arg) {
   uint32_t sent_motion_epoch = desired_motion_rate_epoch();
   uint32_t sent_cursor_img = 0;
   uint32_t sent_cursor_pos = 0;
+  uint32_t sent_scanout_w = 0, sent_scanout_h = 0;
   uint32_t sent_color = 0;
   auto sensor_changed = [&]() {
     if (sent_sensor_us[kDeviceMotion] != 0 && sent_motion_epoch != desired_motion_rate_epoch()) {
@@ -662,6 +673,7 @@ void* serve_client(void* arg) {
     int sensor = 0;
     bool cursor_img = false;
     bool cursor_pos_changed = false;
+    bool scanout_changed = false;
     bool color_changed = false;
     float color[9];
     int scan_cap_fps = kMaxFps;
@@ -676,8 +688,10 @@ void* serve_client(void* arg) {
       cursor_pos_changed = !gone && !power_changed && !sensor && !cursor_img &&
                            client.wants_cursor && sent_cursor_pos != g_cursor_pos_seq;
       color_changed = client.wants_color && sent_color != g_color_seq;
+      scanout_changed = client.wants_scanout_size &&
+                        (sent_scanout_w != g_scanout_width || sent_scanout_h != g_scanout_height);
       if (gone || power_changed || client.sample_clock || sensor || cursor_img || cursor_pos_changed ||
-          color_changed || changed_pad() != kGamepads || changed_led() != kKeyboards) break;
+          color_changed || scanout_changed || changed_pad() != kGamepads || changed_led() != kKeyboards) break;
 
       if (g_changes == seen) {
         pthread_cond_wait(&g_cond, &g_lock);
@@ -737,6 +751,10 @@ void* serve_client(void* arg) {
       hdr[0] = kSensorRateMagic;
       hdr[1] = static_cast<uint32_t>(sensor);
       hdr[2] = wire_us;
+    } else if (scanout_changed) {
+      hdr[0] = kScanoutSizeMagic;
+      hdr[1] = sent_scanout_w = g_scanout_width;
+      hdr[2] = sent_scanout_h = g_scanout_height;
     } else if (cursor_img) {
       sent_cursor_img = g_cursor_img_seq;
       hdr[0] = kCursorImageMagic;
@@ -2365,6 +2383,24 @@ void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
 void share_scanout(bool (*lock)(Picture*), void (*unlock)()) {
   g_split_scanout = true;
   set_scanout(lock, unlock);
+}
+
+void scanout_size(uint32_t width, uint32_t height) {
+  if (!served()) return;
+  if (g_split_scanout && g_shared_panel) {
+    uint64_t size = (static_cast<uint64_t>(width) << 32) | height;
+    if (g_shared_panel->scanout_size.exchange(size, std::memory_order_acq_rel) != size)
+      g_shared_panel->notify();
+    return;
+  }
+  start();
+  pthread_mutex_lock(&g_lock);
+  if (width != g_scanout_width || height != g_scanout_height) {
+    g_scanout_width = width;
+    g_scanout_height = height;
+    pthread_cond_broadcast(&g_cond);
+  }
+  pthread_mutex_unlock(&g_lock);
 }
 
 void changed(bool shown_by_host) {

@@ -18,6 +18,7 @@ public final class MacDesktopTest {
     }
 
     public static void main(String[] args) {
+        testExternalRoute();
         // Default mode per Android API level
         check(MacDesktop.Mode.defaultModeForApi(26) == MacDesktop.Mode.MIRROR_SDK, "API 26");
         check(MacDesktop.Mode.defaultModeForApi(28) == MacDesktop.Mode.MIRROR_SDK, "API 28");
@@ -355,5 +356,34 @@ public final class MacDesktopTest {
 
         cfg.mode = MacDesktop.Mode.EXTERNAL_DISPLAY;
         checkEq(MacDesktop.buildCommand(cfg, 1080, 2400, 420, 35, allCodecs), "", "EXTERNAL_DISPLAY empty command");
+    }
+
+    private static void testExternalRoute() {
+        MacDesktop.Config cfg = new MacDesktop.Config();
+        check(MacDesktop.ExternalRoute.allowed(cfg, true), "prefer a task on a monitor");
+        check(!MacDesktop.ExternalRoute.allowed(cfg, false), "honor local trackpad preference");
+        cfg.enabled = true;
+        for (MacDesktop.Mode mode : MacDesktop.Mode.values()) {
+            cfg.mode = mode;
+            checkEq(MacDesktop.ExternalRoute.allowed(cfg, true), mode == MacDesktop.Mode.EXTERNAL_DISPLAY,
+                    "preserve scrcpy routing " + mode);
+        }
+        MacDesktop.ExternalRoute route = new MacDesktop.ExternalRoute();
+        checkEq(route.decide(0, -1, true, true), MacDesktop.ExternalRoute.Action.LOCAL, "no monitor");
+        checkEq(route.decide(0, 7, true, false), MacDesktop.ExternalRoute.Action.WAIT, "not resumed");
+        checkEq(route.decide(0, 7, true, true), MacDesktop.ExternalRoute.Action.MOVE, "attach");
+        checkEq(route.decide(0, 7, true, true), MacDesktop.ExternalRoute.Action.WAIT, "refresh during move");
+        route.verified();
+        checkEq(route.decide(0, 7, true, true), MacDesktop.ExternalRoute.Action.PRESENT, "OEM ignored move");
+        checkEq(route.decide(0, 7, true, true), MacDesktop.ExternalRoute.Action.PRESENT, "no retry loop");
+        checkEq(route.decide(0, 8, true, true), MacDesktop.ExternalRoute.Action.MOVE, "replacement monitor");
+        checkEq(route.decide(8, 9, true, true), MacDesktop.ExternalRoute.Action.LOCAL, "already on monitor");
+        checkEq(route.decide(8, -1, true, false), MacDesktop.ExternalRoute.Action.LOCAL, "focus on tablet");
+        checkEq(route.decide(0, 8, false, true), MacDesktop.ExternalRoute.Action.PRESENT, "trackpad mode");
+        checkEq(route.decide(0, 8, true, true), MacDesktop.ExternalRoute.Action.MOVE, "reattach");
+        checkEq(route.decide(0, -1, true, true), MacDesktop.ExternalRoute.Action.LOCAL, "unplug during move");
+        checkEq(route.decide(0, 8, true, true), MacDesktop.ExternalRoute.Action.MOVE, "reused display ID");
+        route.reset();
+        checkEq(route.decide(0, 8, true, true), MacDesktop.ExternalRoute.Action.MOVE, "fresh start");
     }
 }

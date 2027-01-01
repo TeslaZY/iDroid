@@ -230,7 +230,7 @@ internal class DisplayPage(a: SettingsActivity) : SettingsPage(a) {
         return Section(
             header = text(R.string.phone_display),
             footer = text(R.string.settings_mac_resolution_help),
-            items = listOf(
+            items = listOfNotNull(
                 ChoiceItem(
                     text(R.string.settings_mac_orientation), elsewhere ?: text(turned.label),
                     { orientations.map { Option(text(it.label)) } }, turned.ordinal, enabled = elsewhere == null,
@@ -240,6 +240,10 @@ internal class DisplayPage(a: SettingsActivity) : SettingsPage(a) {
                     text(R.string.settings_mac_resolution), elsewhere ?: sizes[cap].label, { sizes }, cap,
                     enabled = elsewhere == null, keywords = "display resolution scale dpi native 4k 分辨率 缩放 显示 原生",
                 ) { Device.MacResolutionCap.fromMaxWidth(caps[it]).save(a); a.changed() },
+                if (ExternalDisplay.supportsIndependent(a)) switch(
+                    R.string.settings_mac_external_independent, ExternalDisplay.INDEPENDENT,
+                    unset = true, keywords = "independent external monitor 独立外屏",
+                ) else null,
             ),
         )
     }

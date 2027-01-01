@@ -291,6 +291,8 @@
     <string name="settings_mac_capture_keys_needs_bridge">Needs the privileged bridge (Shizuku or Root) below. Until then Android keeps Win/Command, Alt-Tab, Ctrl-Space and other system shortcuts for itself.</string>
     <string name="mac_bar_handle_desc">Open Mac controls bar</string>
     <string name="settings_mac_resolution">Display resolution</string>
+    <string name="settings_mac_external_independent">Run macOS on the external display</string>
+    <string name="settings_mac_external_independent_detail">Use other Android apps on the built-in screen. Turn off to use it as a trackpad. Reconnect the display to apply.</string>
     <string name="settings_mac_resolution_auto_detail">Auto (%1$s)</string>
     <string name="settings_mac_resolution_native_detail">Native (%1$s)</string>
     <string name="settings_mac_resolution_native_note">Full screen pixels (up to 4096 px); uses more GPU and memory</string>

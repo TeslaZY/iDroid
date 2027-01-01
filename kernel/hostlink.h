@@ -96,8 +96,9 @@
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
 //     no use for. With u32 0, every picture again;
 //   hardware cursor layer opt-in: u32 'IDCU', u32 enable (1: send 'IDCB'/'IDCP' cursor
-//     packets to this client, 0: omit them), then zeros. Clients that never send 'IDCU'
-//     do not receive cursor packets;
+//     packets to this client, 0: omit them), u32 flags, then zeros. Bit 0 of flags
+//     requests 'IDFS' records (width, height, 0) when the scanout size changes.
+//     Clients that never send 'IDCU' receive neither cursor nor scanout size records;
 //   display colour opt-in: u32 'IDCO', u32 enable (1: send 'IDCX', 0: omit), then zeros.
 // All little-endian. The process whose framebuffer or digitizer client comes first
 // (backboardd) serves the socket.
@@ -325,6 +326,8 @@ void set_scanout(bool (*lock)(Picture*), void (*unlock)());
 // The input service owns the socket. The compositor forwards changes for
 // copied frames and settled screenshots, preserving per-client IDNP choices.
 void share_scanout(bool (*lock)(Picture*), void (*unlock)());
+// Publish the desktop source raster to the panel without reading its pixels.
+void scanout_size(uint32_t width, uint32_t height);
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it. The others get the link's next picture even if it is the last
 // one they were sent: they dropped that for the host's.

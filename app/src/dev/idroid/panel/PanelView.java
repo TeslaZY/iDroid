@@ -283,8 +283,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private long readyAt, framesAtReady, framesSeen, lastFrameAt, firstFrameAt;
     private long linkFrames;           // guarded by lock: the ones the link brought
     // The host pictures' size the rectangle was made for (0 where it is not made for them: the
-    // link's frames, a watch, no link). Main thread's; the link's reads it and posts back.
+    // link's frames, a watch, no link).
     private volatile long laidOutSize;
+    private int macScanoutWidth, macScanoutHeight;  // guarded by lock
     private final RectF screen = new RectF();
     private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
     private int exclusionLeftW, exclusionRightW;
@@ -538,6 +539,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (mac && this.link != link) cancelContacts(SystemClock.uptimeMillis() * 1000000L);
         int q;
         synchronized (lock) {
+            if (this.link != link) macScanoutWidth = macScanoutHeight = 0;
             this.link = link;
             q = quarterTurns;
         }
@@ -893,22 +895,26 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         if (vision != null && (width != surfaceWidth || height != surfaceHeight)) cancelVisionInput();
         boolean hasExternal;
-        synchronized (lock) {
-            hasExternal = externalHolder != null;
-            surfaceCleared = false;
-            surfaceWidth = width;
-            surfaceHeight = height;
-            settleFrames = hasExternal ? 0 : SETTLE_FRAMES;
-            settleRetried = false;
-            if (hasExternal) trackpadDrawn = false;
-        }
-        if (!hasExternal) {
-            if (!watch && !mac && getWidth() > 0 && getHeight() > 0) layoutScreen(getWidth(), getHeight());
-            else layoutScreen(width, height);
+        synchronized (drawLock) {
+            synchronized (lock) {
+                hasExternal = externalHolder != null;
+                surfaceCleared = false;
+                surfaceWidth = width;
+                surfaceHeight = height;
+                settleFrames = hasExternal ? 0 : SETTLE_FRAMES;
+                settleRetried = false;
+                if (hasExternal) trackpadDrawn = false;
+            }
+            if (!hasExternal) {
+                if (!watch && !mac && getWidth() > 0 && getHeight() > 0) layoutScreen(getWidth(), getHeight());
+                else layoutScreen(width, height);
+            }
         }
         draw();
-        removeCallbacks(settle);
-        if (!hasExternal) postOnAnimation(settle);
+        if (!hasExternal) {
+            removeCallbacks(settle);
+            postOnAnimation(settle);
+        }
     }
 
     /**
@@ -921,7 +927,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private void settleSurface() {
         boolean more;
         synchronized (lock) {
-            if (!surfaceReady || settleFrames == 0) return;
+            if ((!surfaceReady && externalHolder == null) || settleFrames == 0) return;
             more = --settleFrames > 0;
         }
         draw();
@@ -953,10 +959,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             synchronized (lock) {
                 surfaceReady = false;
                 surfaceWidth = surfaceHeight = 0;
-                settleFrames = 0;
-                surfaceCleared = false;
                 trackpadDrawn = false;
                 hasExternal = externalHolder != null;
+                if (!hasExternal) {
+                    settleFrames = 0;
+                    surfaceCleared = false;
+                }
             }
             if (!hasExternal) {
                 color.target(null);
@@ -980,7 +988,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         SurfaceHolder holder = view != null ? view.getHolder() : null;
         SurfaceView activeView;
         android.view.Surface activeSurface;
-        int layoutW, layoutH;
         boolean targetChanged, routingChanged;
         synchronized (drawLock) {
             synchronized (lock) {
@@ -992,6 +999,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 externalWidth = width;
                 externalHeight = height;
                 surfaceCleared = false;
+                settleFrames = (holder != null || surfaceReady) ? SETTLE_FRAMES : 0;
                 if (routingChanged && remote != null) {  // the remote magnifies only this screen's picture
                     zoom = 1f;
                     zoomX = zoomY = 0.5f;
@@ -1000,13 +1008,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     trackpadDrawn = false;
                     activeView = view;
                     activeSurface = holder.getSurface();
-                    layoutW = width > 0 ? width : getWidth();
-                    layoutH = height > 0 ? height : getHeight();
                 } else {
                     activeView = this;
                     activeSurface = surfaceReady ? getHolder().getSurface() : null;
-                    layoutW = getWidth();
-                    layoutH = getHeight();
                 }
             }
             if (routingChanged) {
@@ -1021,11 +1025,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 color.target(activeSurface != null ? activeView : null);
                 if (activeSurface != null) syncCursorLayer();
             }
+            layoutActiveSurface();
         }
-        if (layoutW > 0 && layoutH > 0) layoutScreen(layoutW, layoutH);
-        placeLayer();
         if (targetChanged) applyRateNow();
         draw();
+        removeCallbacks(settle);
+        postOnAnimation(settle);
         keepMoving();
     }
 
@@ -1040,7 +1045,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void setAboveNavigationBar(boolean above) {
         if (aboveNavigationBar == above) return;
         aboveNavigationBar = above;
-        if (getWidth() > 0 && getHeight() > 0) layoutScreen(getWidth(), getHeight());
+        synchronized (drawLock) {
+            if (externalHolder == null) layoutActiveSurface();
+        }
     }
 
     /** The panel's rectangle, centered in the view. */
@@ -1050,7 +1057,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int panelWidth = 0, panelHeight = 0;
         long hostSize = 0;  // the host's, where the layout is made for it
         synchronized (lock) {
-            if (frame != null) {
+            if (macScanoutWidth > 0 && macScanoutHeight > 0) {
+                // The GPU relay's buffer keeps its boot size even when WindowServer's
+                // desktop changes size. Fit the desktop's aspect inside the Android view.
+                panelWidth = macScanoutWidth;
+                panelHeight = macScanoutHeight;
+                aspect = (float) panelWidth / panelHeight;
+            } else if (frame != null) {
                 aspect = (float) frame.getWidth() / frame.getHeight();
                 panelWidth = frame.getWidth();
                 panelHeight = frame.getHeight();
@@ -1533,8 +1546,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                             posted = false;
                         }
                         synchronized (lock) {
-                            boolean sized = watch || mac || externalHolder != null
-                                    || (width == surfaceWidth && height == surfaceHeight);
+                            boolean sized = externalHolder != null
+                                    ? width == externalWidth && height == externalHeight
+                                    : watch || (width == surfaceWidth && height == surfaceHeight);
                             surfaceCleared = posted && cleared && sized && settleFrames == 0;
                         }
                     }
@@ -1791,19 +1805,50 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     /**
      * Lays the panel out again where the host's pictures are a size the rectangle was not made
-     * for. The main thread's: the link calls it through DisplayLink.onFrameSize, and a draw does
-     * it too, for a picture that came while the view was drawing.
+     * for. The link posts through DisplayLink.onFrameSize, and a draw does it too, for a picture
+     * that came while the view was drawing.
      */
     void layoutByFrameSize() {
-        long size = DisplayLink.frameSize();
-        if (size == 0 || size == laidOutSize || watch) return;
+        if (watch) return;
+        synchronized (drawLock) {
+            long size = DisplayLink.frameSize();
+            if (size == 0 || size == laidOutSize) return;
+            synchronized (lock) {
+                if (macScanoutWidth > 0) return;
+            }
+            layoutActiveSurface();
+        }
+    }
+
+    /** Uses the current target's last surface size. Called with drawLock held. */
+    private void layoutActiveSurface() {
         int w, h;
         synchronized (lock) {
-            w = externalHolder != null && externalWidth > 0 ? externalWidth : getWidth();
-            h = externalHolder != null && externalHeight > 0 ? externalHeight : getHeight();
+            if (externalHolder != null) {
+                w = externalWidth;
+                h = externalHeight;
+            } else if (mac && surfaceWidth > 0 && surfaceHeight > 0) {
+                w = surfaceWidth;
+                h = surfaceHeight;
+            } else {
+                w = getWidth();
+                h = getHeight();
+            }
         }
-        if (w <= 0 || h <= 0) return;
-        layoutScreen(w, h);
+        if (w > 0 && h > 0) layoutScreen(w, h);
+    }
+
+    @Override
+    public void onScanoutSize(PanelLink source, int width, int height) {
+        if (!mac) return;
+        synchronized (drawLock) {
+            synchronized (lock) {
+                if (source != link || (width == macScanoutWidth && height == macScanoutHeight)) return;
+                macScanoutWidth = width;
+                macScanoutHeight = height;
+            }
+            layoutActiveSurface();
+        }
     }
 
     /** Syncs SurfaceFlinger colour transform with the GPU layer's baked display colour matrix. */
@@ -1971,10 +2016,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     public boolean onFrame(int width, int height, ByteBuffer pixels) {
         if (skipLinkFrame()) return false;
-        boolean resized = false;
         // Keep a bitmap immutable until the canvas that references it is posted.
         synchronized (drawLock) {
             if (skipLinkFrame()) return false; // GPU may have taken over while waiting
+            boolean resized = false;
             Bitmap next;
             int epoch;
             synchronized (lock) {
@@ -1992,14 +2037,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 if (epoch != layerEpoch) return false; // the GPU took over during the copy
                 frame = next;
             }
-        }
-        if (resized) {
-            int lw, lh;
-            synchronized (lock) {
-                lw = externalHolder != null && externalWidth > 0 ? externalWidth : getWidth();
-                lh = externalHolder != null && externalHeight > 0 ? externalHeight : getHeight();
-            }
-            if (lw > 0 && lh > 0) layoutScreen(lw, lh);
+            if (resized) layoutActiveSurface();
         }
         draw();
         return true;

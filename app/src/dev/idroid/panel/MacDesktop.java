@@ -26,6 +26,43 @@ final class MacDesktop {
 
     private MacDesktop() { }
 
+    // A display can report dozens of mode/refresh changes during attachment. Request a
+    // task move once, then verify its actual destination before falling back to Presentation.
+    static final class ExternalRoute {
+        enum Action { LOCAL, MOVE, WAIT, PRESENT }
+        private int attempted = -1;
+        private boolean pending;
+
+        static boolean allowed(Config cfg, boolean enabled) {
+            return enabled && (!cfg.enabled || !cfg.mode.usesScrcpy());
+        }
+
+        Action decide(int current, int target, boolean independent, boolean resumed) {
+            if (current != 0 || target <= 0) {
+                reset();
+                return Action.LOCAL;
+            }
+            if (attempted != target) reset();
+            if (!independent) {
+                reset();
+                return Action.PRESENT;
+            }
+            if (pending) return Action.WAIT;
+            if (attempted == target) return Action.PRESENT;
+            if (!resumed) return Action.WAIT;
+            attempted = target;
+            pending = true;
+            return Action.MOVE;
+        }
+
+        void verified() { pending = false; }
+
+        void reset() {
+            attempted = -1;
+            pending = false;
+        }
+    }
+
     enum HostOs {
         MACOS("macOS", "scrcpy", "brew install scrcpy && brew install --cask android-platform-tools", "ralt"),
         WINDOWS("Windows", "scrcpy.exe", "winget install Genymobile.scrcpy", "rctrl"),

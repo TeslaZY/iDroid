@@ -161,6 +161,14 @@ the rate so a sleeping host resets. Older kernels that ignore the trailing `u32`
 continue to treat `IDDM` as a normal sample (expiring after the FastPath window
 until movement resumes); older hosts always send `0` and keep live delivery.
 
+### Panel scanout geometry
+
+The panel client can request scanout dimensions by setting bit 0 of the third
+word of its `IDCU` record. The kernel replies with a 16-byte `IDFS` record
+containing width, height and a reserved zero, and sends another when the raster
+changes. The reply does not carry pixel data. Clients that do not set the bit
+receive the existing frame and cursor records as before.
+
 ### Unknown records
 
 - **L10. On the panel link, a record a peer does not know is passed over** and the

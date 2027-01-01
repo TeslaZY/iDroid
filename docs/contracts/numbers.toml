@@ -58,6 +58,11 @@ link = "panel"
 dir = "out"
 what = "a hardware cursor position"
 [[magic]]
+tag = "IDFS"
+link = "panel"
+dir = "out"
+what = "scanout width and height, requested by IDCU flag bit 0"
+[[magic]]
 tag = "IDCX"
 link = "panel"
 dir = "out"

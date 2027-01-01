@@ -3332,11 +3332,13 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   // surface is pinned, before releasing the old one. IDNP is per client.
   if (g_shared_front) g_shared_front->store(surface_id);
   bool notify_missed = false;
+  bool resized = false;
   if (changed) {
     uint32_t old;
     {
       std::lock_guard<std::mutex> hold(g_front.lock);
       old = g_front.id;
+      resized = picture.width != g_front.picture.width || picture.height != g_front.picture.height;
       g_front.id = surface_id;
       g_front.picture = picture;
       g_front.retired = false;
@@ -3364,6 +3366,7 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
     hostlink::changed(true);
     g_link_took_over.store(true);
   }
+  if (resized && identity::mac()) hostlink::scanout_size(picture.width, picture.height);
   if (!on_host) hostlink::changed();
   // The host's screen tells of its swaps itself (carry_frame_info); of any other nothing does,
   // nor of those an older host shows.
