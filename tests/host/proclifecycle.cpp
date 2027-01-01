@@ -170,10 +170,7 @@ void process_gone(int32_t pid) {
 }
 #endif
 namespace idroid::memobj { void port_gone(uint64_t) { fatal("unexpected memory entry"); } }
-namespace idroid::gpu {
-void event_port_gone(uint64_t) { fatal("unexpected GPU event"); }
-uint64_t task_gpu_ns(int) { return 0; }
-}
+namespace idroid::gpu { void event_port_gone(uint64_t) { fatal("unexpected GPU event"); } }
 
 namespace {
 namespace p = idroid::proc;

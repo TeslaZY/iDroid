@@ -99,6 +99,7 @@ int wait_until(uint64_t) { return 0; }
 }
 namespace gpu {
 void event_port_gone(uint64_t) {}
+uint64_t task_gpu_ns(int) { return 0; }
 bool is_watched_writable(uint64_t, uint64_t) { return false; }
 void on_protect(uint64_t, uint64_t, int) {}
 void on_unmap(uint64_t, uint64_t) {}
