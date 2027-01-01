@@ -22,7 +22,7 @@ public class PanelFrames {
  volatile boolean gpu, painting;
  int layerEpoch; boolean showDuringCopy;
  final AtomicInteger copies=new AtomicInteger();
- Bitmap frame=new Bitmap(); long linkFrames; int externalWidth,externalHeight;
+ Bitmap frame=new Bitmap(); long linkFrames; int externalWidth,externalHeight,surfaceWidth,surfaceHeight;
  long linkBaseline, layerFramesAtBoot;
  final Object vision=new Object(), remote=null;
  boolean connected, visionSceneStarted, bootShown, failed, ready, mac, homeView;
@@ -131,7 +131,8 @@ class PanelFallbackPublicationTest(unittest.TestCase):
     def test_real_on_frame_wait_and_handoff(self):
         source=(ROOT/"app/src/dev/idroid/panel/PanelView.java").read_text()
         methods=block(source,"private boolean skipLinkFrame(")+"\n"+block(source,"public boolean onFrame(")
-        for signature in ("private boolean visionHasFrame(", "private boolean up(", "private float shown(",
+        for signature in ("private void layoutActiveSurface(", "private boolean visionHasFrame(",
+                          "private boolean up(", "private float shown(",
                           "void clearFailure(", "void onLayerShown("):
             methods+="\n"+block(source,signature)
         with tempfile.TemporaryDirectory() as d:

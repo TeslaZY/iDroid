@@ -342,6 +342,7 @@ void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
   g_front_unlock = unlock;
 }
 void share_scanout(bool (*lock)(Picture*), void (*unlock)()) { set_scanout(lock, unlock); }
+void scanout_size(uint32_t, uint32_t) {}
 static void (*g_changed_hook)() = nullptr;
 void changed(bool shown_by_host) {
   // The GPU host's picture, or that the link's clients dropped its last one for that: no picture of the link's.

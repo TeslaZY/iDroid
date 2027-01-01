@@ -54,12 +54,14 @@ static uint64_t answer_value=0,answer_out1=0;
 static unsigned waits=0,hides=0,view_posts=0,scans=0,scanouts=0;
 static bool wait_ok=true,hide_ok=true;
 static std::function<void()> recovery_probe;
+namespace identity { bool mac(){return false;} }
 namespace hostlink {
-struct Picture { unsigned surface=0; };
+struct Picture { unsigned surface=0, width=0, height=0; };
 int g_refresh_hz=120;
 unsigned resends=0;  // the link's next picture goes to its clients though it is the last one
 void changed(bool shown_by_host=false){if(shown_by_host)++resends;else ++scans;}
 template<class A,class B> void set_scanout(A,B){++scanouts;}
+void scanout_size(uint32_t,uint32_t){assert(false && "non-Mac swap published scanout dimensions");}
 }
 namespace iosurface {
 struct Props{};
