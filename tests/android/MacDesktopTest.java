@@ -93,7 +93,11 @@ public final class MacDesktopTest {
         checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, false, 1440, 1800, 2880, 320)),
                 "1440x900@144", "local mode applies local cap on built-in display");
         checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, true, 1440, 3840, 2160, 300)),
-                "2560x1440@300", "external monitor ignores local cap");
+                "3840x2160@300", "external monitor ignores local cap");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, true, 1440, 5120, 2880, 160)),
+                "3840x2160@220", "external 5K scales to UHD at HiDPI");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, true, 1440, 1920, 1080, 160)),
+                "1920x1080@160", "smaller external monitor keeps the original mode");
         MacDesktop.Config desktopOn = new MacDesktop.Config();
         desktopOn.enabled = true;
         desktopOn.preset = MacDesktop.Preset.FHD_16_9;
@@ -109,7 +113,7 @@ public final class MacDesktopTest {
         checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, false, 1440, 1800, 2880, 320, true)),
                 "900x1440@144", "portrait on local display");
         checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, true, 1440, 3840, 2160, 300, true)),
-                "2560x1440@300", "external display overrides portrait");
+                "3840x2160@300", "external display overrides portrait");
         checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(desktopOn, false, 1440, 1800, 2880, 320, true)),
                 "1920x1080@160", "Desktop overrides portrait");
         // Chooser deduplication and selection on different display sizes
@@ -146,7 +150,7 @@ public final class MacDesktopTest {
         checkEq(MacDesktop.panelSpec(MacDesktop.resolveLocalGeometry(MacDesktop.LOCAL_NATIVE_CAP, 1345, 2999, 460)),
                 "2998x1344@460", "native odd dimensions round down to even pixels");
         checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, true, MacDesktop.LOCAL_NATIVE_CAP, 3840, 2160, 300)),
-                "2560x1440@300", "external monitor ignores local Native choice");
+                "3840x2160@300", "external monitor ignores local Native choice");
         checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(desktopOn, false, MacDesktop.LOCAL_NATIVE_CAP, 2512, 3840, 480)),
                 "1920x1080@160", "desktop mode overrides local Native choice");
 
