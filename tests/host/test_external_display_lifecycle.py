@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-EXT_DISP = ROOT / "app/src/dev/idroid/panel/ExternalDisplay.java"
+PANEL = ROOT / "app/src/dev/idroid/panel"
 
 STUBS = {
     "android/annotation/TargetApi.java": """
@@ -16,14 +16,38 @@ public @interface TargetApi { int value(); }
 """,
     "android/app/Activity.java": """
 package android.app;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
+import android.os.Bundle;
 import android.view.Display;
 import android.view.WindowManager;
 public class Activity extends Context {
+    public ComponentName getComponentName() { return new ComponentName(); }
+    public void startActivity(Intent intent, Bundle options) {}
     public boolean isFinishing() { return false; }
     public boolean isDestroyed() { return false; }
     public Display getDisplay() { return new Display(Display.DEFAULT_DISPLAY); }
     public WindowManager getWindowManager() { return new WindowManager(); }
+}
+""",
+    "android/app/ActivityManager.java": """
+package android.app;
+import android.content.Context;
+import android.content.Intent;
+public class ActivityManager {
+    public static final int LOCK_TASK_MODE_NONE = 0;
+    public int getLockTaskModeState() { return LOCK_TASK_MODE_NONE; }
+    public boolean isActivityStartAllowedOnDisplay(Context c, int displayId, Intent intent) { return false; }
+}
+""",
+    "android/app/ActivityOptions.java": """
+package android.app;
+import android.os.Bundle;
+public class ActivityOptions {
+    public static ActivityOptions makeBasic() { return new ActivityOptions(); }
+    public ActivityOptions setLaunchDisplayId(int displayId) { return this; }
+    public Bundle toBundle() { return new Bundle(); }
 }
 """,
     "android/app/Presentation.java": """
@@ -66,14 +90,50 @@ public interface DialogInterface {
 """,
     "android/content/Context.java": """
 package android.content;
+import android.content.pm.PackageManager;
 import android.hardware.display.DisplayManager;
 public class Context {
+    public static final int MODE_PRIVATE = 0;
     public DisplayManager dm;
+    public PackageManager getPackageManager() { return new PackageManager(); }
+    public SharedPreferences getSharedPreferences(String name, int mode) {
+        return (key, defValue) -> defValue;
+    }
     @SuppressWarnings("unchecked")
     public <T> T getSystemService(Class<T> cls) {
         if (cls == DisplayManager.class) return (T) dm;
         return null;
     }
+}
+""",
+    "android/content/ActivityNotFoundException.java": """
+package android.content;
+public class ActivityNotFoundException extends RuntimeException {}
+""",
+    "android/content/ComponentName.java": """
+package android.content;
+public class ComponentName {}
+""",
+    "android/content/Intent.java": """
+package android.content;
+public class Intent {
+    public static final int FLAG_ACTIVITY_NEW_TASK = 0x10000000;
+    public static final int FLAG_ACTIVITY_SINGLE_TOP = 0x20000000;
+    public static Intent makeMainActivity(ComponentName component) { return new Intent(); }
+    public Intent addFlags(int flags) { return this; }
+}
+""",
+    "android/content/SharedPreferences.java": """
+package android.content;
+public interface SharedPreferences {
+    boolean getBoolean(String key, boolean defValue);
+}
+""",
+    "android/content/pm/PackageManager.java": """
+package android.content.pm;
+public class PackageManager {
+    public static final String FEATURE_ACTIVITIES_ON_SECONDARY_DISPLAYS = "android.software.activities_on_secondary_displays";
+    public boolean hasSystemFeature(String feature) { return false; }
 }
 """,
     "android/graphics/Color.java": """
@@ -91,6 +151,14 @@ public class ColorDrawable { public ColorDrawable(int c) {} }
     "android/util/DisplayMetrics.java": """
 package android.util;
 public class DisplayMetrics { public int widthPixels = 1920; public int heightPixels = 1080; }
+""",
+    "android/util/Log.java": """
+package android.util;
+public class Log {
+    public static int i(String tag, String message) { return 0; }
+    public static int w(String tag, String message) { return 0; }
+    public static int w(String tag, String message, Throwable error) { return 0; }
+}
 """,
     "android/view/PointerIcon.java": """
 package android.view;
@@ -279,6 +347,7 @@ public interface WindowInsetsController {
 package android.view;
 public class WindowManager {
     public static class InvalidDisplayException extends RuntimeException {}
+    public static class BadTokenException extends RuntimeException {}
     public static class LayoutParams {
         public static final int MATCH_PARENT = -1;
         public static final int FLAG_KEEP_SCREEN_ON = 128;
@@ -307,8 +376,15 @@ public class FrameLayout extends View {
 package dev.idroid.panel;
 import android.content.Context;
 enum Device {
-    PHONE, TV;
+    PHONE, TV, MAC;
     static Device current(Context c) { return PHONE; }
+}
+""",
+    "dev/idroid/panel/MacDesktopPrefs.java": """
+package dev.idroid.panel;
+import android.content.Context;
+final class MacDesktopPrefs {
+    static MacDesktop.Config load(Context c) { return new MacDesktop.Config(); }
 }
 """,
     "dev/idroid/panel/PanelView.java": """
@@ -402,7 +478,8 @@ class ExternalDisplayLifecycleTest(unittest.TestCase):
             harness = src / "dev/idroid/panel/ExternalDisplayLifecycleHarness.java"
             harness.parent.mkdir(parents=True, exist_ok=True)
             harness.write_text(HARNESS, encoding="utf-8")
-            sources = [str(p) for p in src.rglob("*.java")] + [str(EXT_DISP)]
+            sources = [str(p) for p in src.rglob("*.java")]
+            sources.extend(str(PANEL / name) for name in ("ExternalDisplay.java", "MacDesktop.java"))
             compile_res = subprocess.run(
                 [javac, "--release", "8", "-encoding", "UTF-8", "-Xlint:-options", "-nowarn",
                  "-d", str(classes), *sources],
